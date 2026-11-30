@@ -211,10 +211,10 @@
   <input name="api_token" type="password" autocomplete="off" placeholder="{% if tc.api_token %}•••• сохранён (пусто = не менять){% else %}Bearer для /api/v1/probe{% endif %}" style="max-width:420px">
   {{ m.check('clear_api_token', False, 'Сбросить API-токен') }}
   <div class="hint">
-    Без токена проверяются только <b>публичные списки</b> блокировок (<code>GET /api/v1/check</code>).
-    С токеном дополнительно читается SSE <code>/probe</code> — вердикты <code>tspu_block</code>, <code>sni_block</code> и др.
+    Без токена проверяются только <b>публичные списки РКН</b> — это <b>не</b> ТСПУ, колонка не будет «ок».
+    С токеном читается SSE <code>/probe</code> (сканеры: <code>tspu_block</code>, <code>sni_block</code>…).
     Токен: <a href="https://cheburcheck.ru/kb/api" target="_blank" rel="noopener">документация API</a>.
-    Уведомления о смене статуса — в Telegram → «TSPU: блокировка / разблокировка».
+    Блокировка домена <b>всегда</b> шлётся админам в Telegram, даже если галочка TSPU выключена.
     Колонка TSPU и кнопка «Проверить сейчас» — на странице Nodes.
   </div>
   {% if tc.last_run_at %}<div class="dim small mt">Последний запуск: {{ tc.last_run_at }}{% if tc.last_error %} · <span class="badge warn" title="{{ tc.last_error }}">ошибки</span>{% endif %}</div>{% endif %}
@@ -237,7 +237,7 @@
   {{ m.check('notify_quota', tg.notify_quota, 'Истечение срока / исчерпание трафика / авто-сброс') }}
   {{ m.check('notify_iplimit', tg.notify_iplimit, 'Блокировки по лимиту IP') }}
   {{ m.check('notify_nodes', tg.notify_nodes if tg.notify_nodes is defined else True, 'Ноды: online/offline, sync, update, provision, promote, любые изменения') }}
-  {{ m.check('notify_tspu', tg.notify_tspu if tg.notify_tspu is defined else True, 'TSPU: блокировка / разблокировка домена ноды (Cheburcheck)') }}
+  {{ m.check('notify_tspu', tg.notify_tspu if tg.notify_tspu is defined else True, 'TSPU: разблокировка домена (блокировка приходит админам всегда)') }}
   {{ m.check('notify_outbounds', tg.notify_outbounds if tg.notify_outbounds is defined else True, 'Outbounds: disconnect / connect и высокие потери пакетов') }}
   {{ m.check('notify_changes', tg.notify_changes if tg.notify_changes is defined else True, 'Изменения: кто (логин+IP) и что сделал — клиенты, inbounds, outbounds, settings, DoH…') }}
   {{ m.check('notify_updates', tg.notify_updates if tg.notify_updates is defined else True, 'Обновления: новая версия Xray или панели на GitHub') }}

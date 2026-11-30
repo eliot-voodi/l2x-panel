@@ -1688,16 +1688,19 @@ def _local_node_label() -> str:
     return host or role or ""
 
 
-def _tg_admin(text: str, *, flag: str = "notify_changes", actor: str | None = None) -> None:
+def _tg_admin(text: str, *, flag: str = "notify_changes", actor: str | None = None, force: bool = False) -> None:
     """Send HTML message to Telegram admins if the given notify flag is on.
 
     Always append which local node (host · role) executed the action.
     For notify_changes / notify_nodes also append who (login) and from which IP
     when the action came from a panel session (or an inherited background job).
+    ``force=True`` sends even if the notify flag is off (TSPU ban).
     """
     try:
         s = _bot_settings()
-        if not s.get("enabled") or not s.get(flag, True):
+        if not s.get("enabled"):
+            return
+        if not force and not s.get(flag, True):
             return
         node = _local_node_label()
         if node:
@@ -1777,6 +1780,7 @@ def _tg_tspu_events(events: list[dict]) -> None:
                 f"🚫 TSPU: нода <b>{name}</b> — домен заблокирован\n"
                 f"<code>{domain}</code>{extra}{link_line}",
                 flag="notify_tspu",
+                force=True,
             )
         elif typ == "tspu_unblocked":
             _tg_admin(

@@ -30,6 +30,11 @@ INTERVAL_CHOICES: list[tuple[int, str]] = [
 
 # Dynamic probe verdicts that mean «blocked for users in RU»
 BLOCK_VERDICTS = frozenset({"tspu_block", "sni_block", "dns_spoofing", "cdn_block"})
+SOFT_VERDICTS = frozenset({"ok", "uncertain", "whitelist", "cdn_unblocked"})
+# Cheburcheck UI marks ЗАБЛОКИРОВАН when many scanners report tspu_block (e.g. 32/45),
+# not when a single probe flakes.
+TSPU_MIN_HITS = 3
+TSPU_MIN_RATIO = 0.15
 
 
 def default_settings() -> dict:
@@ -106,6 +111,7 @@ def ensure_node_fields(node: dict) -> None:
     node.setdefault("tspu_checked_at", "")
     node.setdefault("tspu_error", "")
     node.setdefault("tspu_verdicts", [])
+    node.setdefault("tspu_counts", {})
 
 
 def _http_json(url: str, *, headers: dict | None = None, timeout: float = 25.0) -> dict:
@@ -143,7 +149,7 @@ def _http_sse(url: str, *, headers: dict | None = None, timeout: float = 90.0) -
             if text.startswith(":"):
                 continue
             if text.startswith("event:"):
-                event_name = text[6:].strip() or "message"
+                event_name = (text[6:].strip() or "message").lower()
                 continue
             if text.startswith("data:"):
                 data_lines.append(text[5:].lstrip())
@@ -199,7 +205,45 @@ def check_lists(target: str, *, timeout: float = 25.0) -> dict[str, Any]:
     }
 
 
-def probe_dynamic(check_id: str, api_token: str, *, timeout: float = 90.0) -> dict[str, Any]:
+def _verdicts_from_probe_obj(obj: dict) -> list[str]:
+    found: list[str] = []
+
+    def _add(raw) -> None:
+        if isinstance(raw, str):
+            raw = [raw]
+        if not isinstance(raw, list):
+            return
+        for v in raw:
+            vs = str(v or "").strip().lower()
+            if vs:
+                found.append(vs)
+
+    _add(obj.get("verdicts"))
+    for hr in obj.get("host_results") or []:
+        if isinstance(hr, dict):
+            _add(hr.get("verdicts"))
+    dns = obj.get("dns")
+    if isinstance(dns, dict) and (dns.get("spoofed") or dns.get("spoofing")):
+        found.append("dns_spoofing")
+    return found
+
+
+def _probe_blocked(counts: dict[str, int]) -> bool:
+    """Match Cheburcheck headline: TSPU/SNI majority, not a single flaky scanner."""
+    total = int(counts.get("results") or 0)
+    tspu = int(counts.get("tspu") or 0)
+    sni = int(counts.get("sni") or 0)
+    dns = int(counts.get("dns") or 0)
+    if tspu >= TSPU_MIN_HITS or sni >= TSPU_MIN_HITS or dns >= TSPU_MIN_HITS:
+        return True
+    if total and (tspu / total) >= TSPU_MIN_RATIO:
+        return True
+    if total and ((sni + dns) / total) >= TSPU_MIN_RATIO:
+        return True
+    return False
+
+
+def probe_dynamic(check_id: str, api_token: str, *, timeout: float = 180.0) -> dict[str, Any]:
     """GET /probe/?id=… — needs Bearer token. Aggregates SSE verdicts."""
     token = (api_token or "").strip()
     cid = (check_id or "").strip()
@@ -226,28 +270,76 @@ def probe_dynamic(check_id: str, api_token: str, *, timeout: float = 90.0) -> di
 
     verdicts: list[str] = []
     results = 0
+    n_tspu = n_sni = n_dns = n_cdn = n_ok = 0
     for name, obj in events:
-        if name != "result":
+        if name not in ("result", "message"):
+            continue
+        if not isinstance(obj, dict):
+            continue
+        got = _verdicts_from_probe_obj(obj)
+        if not got and "probe_id" not in obj:
             continue
         results += 1
-        for v in obj.get("verdicts") or []:
-            vs = str(v or "").strip().lower()
-            if vs and vs not in verdicts:
-                verdicts.append(vs)
+        uniq = set(got)
+        for v in uniq:
+            if v not in verdicts:
+                verdicts.append(v)
+        if "tspu_block" in uniq:
+            n_tspu += 1
+        if "sni_block" in uniq:
+            n_sni += 1
+        if "dns_spoofing" in uniq:
+            n_dns += 1
+        if "cdn_block" in uniq or obj.get("cdn_unblocked"):
+            n_cdn += 1
+        if uniq and uniq.issubset(SOFT_VERDICTS):
+            n_ok += 1
+    counts = {
+        "results": results,
+        "tspu": n_tspu,
+        "sni": n_sni,
+        "dns": n_dns,
+        "cdn": n_cdn,
+        "ok": n_ok,
+    }
     block_hits = [v for v in verdicts if v in BLOCK_VERDICTS]
+    blocked = _probe_blocked(counts)
+    if results == 0:
+        return {
+            "ok": False,
+            "error": "probe: нет ответов сканеров",
+            "results": 0,
+            "verdicts": verdicts,
+            "counts": counts,
+        }
     return {
         "ok": True,
         "results": results,
         "verdicts": verdicts,
-        "blocked": bool(block_hits),
+        "counts": counts,
+        "blocked": blocked,
         "block_hits": block_hits,
-        "tspu": "tspu_block" in verdicts,
-        "sni": "sni_block" in verdicts,
+        "tspu": n_tspu > 0,
+        "sni": n_sni > 0,
     }
 
 
+def _counts_detail(counts: dict | None) -> str:
+    if not isinstance(counts, dict):
+        return ""
+    tspu = int(counts.get("tspu") or 0)
+    total = int(counts.get("results") or 0)
+    sni = int(counts.get("sni") or 0)
+    parts = []
+    if total:
+        parts.append(f"ТСПУ {tspu}/{total}")
+    if sni:
+        parts.append(f"SNI {sni}")
+    return ", ".join(parts)
+
+
 def check_target(target: str, *, api_token: str = "", use_probe: bool = True) -> dict[str, Any]:
-    """Full check: lists always; dynamic probe when token present."""
+    """Full check: RKN lists + dynamic TSPU probe (required for «ок»)."""
     lists = check_lists(target)
     if not lists.get("ok"):
         return {
@@ -256,88 +348,140 @@ def check_target(target: str, *, api_token: str = "", use_probe: bool = True) ->
             "blocked": None,
             "detail": lists.get("error") or "check failed",
             "verdicts": [],
+            "counts": {},
             "lists": lists,
             "probe": None,
         }
 
-    probe = None
+    lists_blocked = bool(lists.get("blocked"))
     token = (api_token or "").strip()
+    probe = None
     if use_probe and token and lists.get("id"):
         probe = probe_dynamic(str(lists["id"]), token)
-        if not probe.get("ok") and not probe.get("skipped"):
-            # lists ok but probe failed — still report lists; mark soft error in detail
-            blocked = bool(lists.get("blocked"))
-            detail = "список" if blocked else "ок"
-            if probe.get("error"):
-                detail = f"{detail}; probe: {probe['error']}"
-            return {
-                "ok": True,
-                "status": "blocked" if blocked else "ok",
-                "blocked": blocked,
-                "detail": detail,
-                "verdicts": [],
-                "lists": lists,
-                "probe": probe,
-            }
 
-    blocked = bool(lists.get("blocked"))
     verdicts: list[str] = []
+    counts: dict[str, int] = {}
     reasons: list[str] = []
-    if blocked:
-        reasons.append("список")
+    blocked = lists_blocked
+    if lists_blocked:
+        reasons.append("РКН")
+
     if probe and probe.get("ok"):
         verdicts = list(probe.get("verdicts") or [])
+        counts = dict(probe.get("counts") or {})
         if probe.get("blocked"):
             blocked = True
-            if probe.get("tspu"):
-                reasons.append("ТСПУ")
-            if probe.get("sni"):
+            extra = _counts_detail(counts)
+            reasons.append(extra or "ТСПУ")
+            if probe.get("sni") and "SNI" not in " ".join(reasons):
                 reasons.append("SNI")
-            for h in probe.get("block_hits") or []:
-                if h not in ("tspu_block", "sni_block") and h not in reasons:
-                    reasons.append(h.replace("_", " "))
-    detail = ", ".join(reasons) if reasons else ("ок" if not blocked else "блок")
+        elif not blocked:
+            extra = _counts_detail(counts)
+            reasons.append(extra or "ок")
+        status = "blocked" if blocked else "ok"
+        detail = ", ".join(x for x in reasons if x) or ("ок" if not blocked else "блок")
+        return {
+            "ok": True,
+            "status": status,
+            "blocked": blocked,
+            "detail": detail,
+            "verdicts": verdicts,
+            "counts": counts,
+            "lists": lists,
+            "probe": probe,
+        }
+
+    # Probe required to call a domain «ок». Lists-only clean ≠ not TSPU-blocked.
+    if lists_blocked:
+        return {
+            "ok": True,
+            "status": "blocked",
+            "blocked": True,
+            "detail": "РКН",
+            "verdicts": [],
+            "counts": {},
+            "lists": lists,
+            "probe": probe,
+        }
+    if not use_probe:
+        why = "probe выключен"
+    elif not token:
+        why = "нет API-токена Cheburcheck — ТСПУ не проверен"
+    elif probe and probe.get("skipped"):
+        why = probe.get("error") or "probe пропущен"
+    elif probe and not probe.get("ok"):
+        return {
+            "ok": False,
+            "status": "error",
+            "blocked": None,
+            "detail": str(probe.get("error") or "probe failed"),
+            "verdicts": [],
+            "counts": {},
+            "lists": lists,
+            "probe": probe,
+        }
+    else:
+        why = "probe не запущен"
     return {
         "ok": True,
-        "status": "blocked" if blocked else "ok",
-        "blocked": blocked,
-        "detail": detail,
-        "verdicts": verdicts,
+        "status": "unchecked",
+        "blocked": False,
+        "detail": f"списки чистые; {why}",
+        "verdicts": [],
+        "counts": {},
         "lists": lists,
         "probe": probe,
     }
 
 
 def apply_result(node: dict, result: dict) -> dict | None:
-    """Write result onto node. Returns a change event dict if blocked flipped, else None."""
+    """Write result onto node. Notify on entering blocked (including first check)."""
     ensure_node_fields(node)
     prev = node.get("tspu_blocked")
-    if not result.get("ok") and result.get("status") == "error":
+    status = str(result.get("status") or "")
+    if status == "error" or (not result.get("ok") and status != "unchecked"):
         node["tspu_status"] = "error"
         node["tspu_error"] = str(result.get("detail") or "error")[:400]
         node["tspu_checked_at"] = now_iso()
         # do not flip tspu_blocked on hard errors — avoid false TG spam
         return None
 
-    blocked = bool(result.get("blocked"))
+    blocked = bool(result.get("blocked")) and status == "blocked"
+    if status == "unchecked":
+        node["tspu_status"] = "unchecked"
+        node["tspu_blocked"] = False
+        node["tspu_detail"] = str(result.get("detail") or "")[:200]
+        node["tspu_verdicts"] = []
+        node["tspu_counts"] = result.get("counts") or {}
+        node["tspu_error"] = ""
+        node["tspu_checked_at"] = now_iso()
+        return None
+
     node["tspu_status"] = "blocked" if blocked else "ok"
     node["tspu_blocked"] = blocked
     node["tspu_detail"] = str(result.get("detail") or "")[:200]
     node["tspu_verdicts"] = list(result.get("verdicts") or [])[:20]
+    node["tspu_counts"] = result.get("counts") or {}
     node["tspu_error"] = ""
     node["tspu_checked_at"] = now_iso()
 
-    if prev is None:
-        return None  # first baseline — no notify
-    if bool(prev) == blocked:
-        return None
-    return {
-        "type": "tspu_blocked" if blocked else "tspu_unblocked",
-        "name": node.get("name") or node.get("id") or "node",
-        "domain": node_domain(node),
-        "detail": node.get("tspu_detail") or "",
-        "node_id": node.get("id") or "",
-    }
+    if blocked and prev is not True:
+        return {
+            "type": "tspu_blocked",
+            "name": node.get("name") or node.get("id") or "node",
+            "domain": node_domain(node),
+            "detail": node.get("tspu_detail") or "",
+            "node_id": node.get("id") or "",
+        }
+    if (not blocked) and prev is True:
+        return {
+            "type": "tspu_unblocked",
+            "name": node.get("name") or node.get("id") or "node",
+            "domain": node_domain(node),
+            "detail": node.get("tspu_detail") or "",
+            "node_id": node.get("id") or "",
+        }
+    return None
 
 
 def due(cfg: dict, now: float | None = None) -> bool:

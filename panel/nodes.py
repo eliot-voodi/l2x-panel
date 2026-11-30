@@ -52,6 +52,7 @@ def ensure_list(store: dict) -> list[dict]:
         n.setdefault("tspu_checked_at", "")
         n.setdefault("tspu_error", "")
         n.setdefault("tspu_verdicts", [])
+        n.setdefault("tspu_counts", {})
         n.setdefault("ssh_user", "")
         n.setdefault("ssh_port", 22)
         n.setdefault("ssh_hostkey_fp", "")
