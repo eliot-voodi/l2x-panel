@@ -1,8 +1,8 @@
 {% extends "base.html" %}
 {% import "_macros.html" as m %}
 {% import "_icons.html" as ic %}
-{% block title %}Nodes · {{ app_name }}{% endblock %}
-{% block page_title %}Nodes{% endblock %}
+{% block title %}Узлы · {{ app_name }}{% endblock %}
+{% block page_title %}Узлы{% endblock %}
 {% block page_sub %}{% if is_master %}Мастер: SSH-установка нод, sync, outbound, зеркало, передача роли{% else %}Режим агента — конфиг приходит с мастера{% endif %}{% endblock %}
 {% block top_actions %}
 {% if is_master %}
@@ -63,7 +63,6 @@
   .nodes-desk .nd-more-panel input[type=text] {
     width: 7rem; padding: .2rem .35rem; font-size: .72rem;
   }
-  .nodes-desk .nd-title-form input { width: 100%; max-width: 8.5rem; padding: .15rem .3rem; font-size: .7rem }
   .nodes-desk td .mono { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: block }
   .nodes-help summary, .nodes-uq summary { cursor: pointer; font-weight: 650 }
   .nodes-mobile { display: none }
@@ -106,12 +105,6 @@
 </style>
 {% endblock %}
 {% block content %}
-{% if is_master %}
-<div class="tabs">
-  <a href="{{ bp }}/nodes" class="{% if nodes_tab != 'cores' %}active{% endif %}">{{ ic.icon('globe') }} Узлы</a>
-  <a href="{{ bp }}/cores" class="{% if nodes_tab == 'cores' %}active{% endif %}">{{ ic.icon('cpu') }} Ядра</a>
-</div>
-{% endif %}
 <details class="card nodes-help">
   <summary>Как это работает</summary>
   <div class="hint mt">
@@ -245,13 +238,6 @@
         <td>
           <b>{{ n.name }}</b>
           <div class="dim small mono">{{ n.id[:8] }}</div>
-          <form method="post" action="{{ bp }}/nodes/{{ n.id }}/user_title" class="nd-title-form mt"
-                title="Имя в подписке у клиента">
-            <div class="flex" style="gap:.25rem;align-items:center;margin-top:.25rem">
-              <input name="user_title" value="{{ n.user_title or '' }}" placeholder="{{ n.name }}">
-              <button class="btn ghost sm" style="padding:.15rem .35rem;font-size:.68rem">OK</button>
-            </div>
-          </form>
         </td>
         <td class="small">
           <span class="mono" title="{{ n.domain or n.url }}">{{ n.domain or n.url }}</span>
@@ -438,11 +424,6 @@
           </div>
           {% if n.last_error %}<div class="badge err err" title="{{ n.last_error }}">{{ n.last_error[:120] }}</div>{% endif %}
           {% if n.last_warning %}<div class="badge warn" title="{{ n.last_warning }}">{{ n.last_warning[:120] }}</div>{% endif %}
-          <form method="post" action="{{ bp }}/nodes/{{ n.id }}/user_title" class="flex" style="gap:.5rem;margin:.5rem 0;align-items:center">
-            <span class="dim small">У пользователя</span>
-            <input name="user_title" value="{{ n.user_title or '' }}" placeholder="{{ n.name }}" style="flex:1;padding:.35rem .5rem;font-size:.8rem">
-            <button class="btn ghost sm">OK</button>
-          </form>
           <form method="post" action="{{ bp }}/nodes/{{ n.id }}/schedule" class="flex" style="gap:.5rem;margin:.5rem 0 .75rem;align-items:center">
             <span class="dim small">Расписание</span>
             <select name="sync_interval_min" style="flex:1;padding:.35rem .5rem;font-size:.8rem" onchange="this.form.submit()">

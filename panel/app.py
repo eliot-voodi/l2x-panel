@@ -381,6 +381,11 @@ def _normalize_store(data: dict) -> bool:
     if "inbound" in data:
         data.pop("inbound", None)
         dirty = True
+    try:
+        if nodes_mod.heal_direct_node_outbounds(data):
+            dirty = True
+    except Exception:
+        pass
     return dirty
 
 
@@ -6004,6 +6009,9 @@ def outbound_action(tag: str, action: str, request: Request):
             if not o:
                 clone_error = "Outbound не найден"
             elif action == "toggle":
+                if o.get("enabled", True) and nodes_mod.is_protected_direct_outbound(store, o):
+                    flash(request, "Direct-ноду нельзя выключить как outbound — снимите Direct на Узлах", "error")
+                    return go(_safe_next(form.get("next"), _core_editor_back(request, "outbounds") or "/outbounds"))
                 o["enabled"] = not o.get("enabled", True)
                 if o.get("kind") == "node" and o.get("node_id"):
                     n = next(
@@ -6015,6 +6023,9 @@ def outbound_action(tag: str, action: str, request: Request):
                             n["as_outbound"] = True
                         nodes_mod.upsert_node_outbound(store, n)
             elif action == "sub":
+                if nodes_mod.is_protected_direct_outbound(store, o) and o.get("in_sub", True):
+                    flash(request, "Direct-нода должна оставаться в подписке", "error")
+                    return go(_safe_next(form.get("next"), _core_editor_back(request, "outbounds") or "/outbounds"))
                 o["in_sub"] = not o.get("in_sub", True)
                 # Subscription flag only — Xray dial set unchanged
                 need_xray = False
@@ -9034,6 +9045,11 @@ def core_edit_page(core_id: str, request: Request):
     elif isinstance(store.get("balancers"), dict):
         route_store["balancers"] = store["balancers"]
     route_ob_tags = xray.all_outbound_tags(route_store)
+    node_ib_rows = nodes_mod.node_inbound_inventory(store, core_id=core_id)
+    bal_choices = nodes_mod.balancer_member_choices(store, core_id=core_id)
+    pick_tags = list(dict.fromkeys(
+        list(route_ob_tags) + [str(c.get("tag") or "") for c in bal_choices if c.get("tag")]
+    ))
     return page(
         request, "core_edit.html", active="cores",
         core=core,
@@ -9048,20 +9064,33 @@ def core_edit_page(core_id: str, request: Request):
         core_tab=tab,
         core_tabs=CORE_EDITOR_TABS,
         preview_inbounds=preview_ibs,
-        preview_outbounds=preview_outs,
+        preview_outbounds=[o for o in preview_outs if o.get("kind") != "node"],
+        node_inbounds=node_ib_rows,
+        balancer_choices=bal_choices,
         preview_routes=list(view.get("routes") or []),
         preview_balancers=bals,
         preview_dns=dns,
         preview_xray=xs,
         template_patch_text=patch_text,
-        outbound_tags=route_ob_tags,
-        outbounds=route_ob_tags,
+        outbound_tags=pick_tags,
+        outbounds=pick_tags,
         view_store=route_store,
         store=route_store,
         route_clients=route_clients,
         route_source_ips=route_source_ips,
         has_applied=bool(core.get("applied_snapshot")),
         applied_at=core.get("applied_at") or "",
+        fleet_nodes=[
+            {
+                "id": n.get("id"),
+                "title": nodes_mod.node_user_title(n),
+                "tag": nodes_mod.node_outbound_tag(n),
+                "online": bool(n.get("online")),
+                "enabled": n.get("enabled", True),
+            }
+            for n in (store.get("nodes") or [])
+            if isinstance(n, dict) and n.get("id") and n.get("enabled", True)
+        ],
         core_next_inbounds=_core_back(core_id, "inbounds"),
         core_next_outbounds=_core_back(core_id, "outbounds"),
         core_next_routing=_core_back(core_id, "routing"),
@@ -9197,6 +9226,30 @@ async def cores_panel_action(core_id: str, tab: str, action: str, request: Reque
             core["updated_at"] = cores_mod.now_iso()
             flash(request, f"Каскад: {'вкл' if core['cascade'] else 'выкл'}", "info")
             return go(back)
+        if tab == "outbounds" and action == "from-node":
+            nid = str(form.get("node_id") or "").strip()
+            n0 = next((x for x in (store.get("nodes") or []) if str(x.get("id") or "") == nid), None)
+            if not n0:
+                flash(request, "Нода не найдена", "error")
+                return go(back)
+            if not n0.get("enabled", True):
+                flash(request, "Нода выключена — включите её на странице Узлы", "error")
+                return go(back)
+            n0["as_outbound"] = True
+            nodes_mod.upsert_node_outbound(store, n0)
+            tag0 = nodes_mod.node_outbound_tag(n0)
+            mo = store.setdefault("outbounds_custom", [])
+            o0 = next(
+                (x for x in mo if x.get("node_id") == n0.get("id") or str(x.get("tag") or "") == tag0),
+                None,
+            )
+            if o0:
+                o0["enabled"] = True
+                nodes_mod.upsert_node_outbound(store, n0)
+                flash(request, f"Outbound «{o0.get('tag') or tag0}» добавлен из ноды {n0.get('name')}", "info")
+            else:
+                flash(request, "Не удалось собрать outbound для этой ноды", "error")
+            return go(back)
         # Node outbounds always on master — handle here when editing a snapshot core
         if tab == "outbounds" and action in ("toggle", "delete", "sub") and not inherit:
             tag0 = str(form.get("tag") or "").strip()
@@ -9205,6 +9258,9 @@ async def cores_panel_action(core_id: str, tab: str, action: str, request: Reque
             o0 = next((x for x in mo if str(x.get("tag") or "") == tag0), None)
             if o0 and o0.get("kind") == "node":
                 if action == "toggle":
+                    if o0.get("enabled", True) and nodes_mod.is_protected_direct_outbound(store, o0):
+                        flash(request, "Direct-ноду нельзя выключить как outbound — снимите Direct на Узлах", "error")
+                        return go(back)
                     o0["enabled"] = not o0.get("enabled", True)
                     if o0.get("node_id"):
                         n0 = next(
@@ -9219,6 +9275,9 @@ async def cores_panel_action(core_id: str, tab: str, action: str, request: Reque
                 elif action == "delete":
                     flash(request, "Outbound ноды нельзя удалить — выключите ноду", "error")
                 else:
+                    if nodes_mod.is_protected_direct_outbound(store, o0) and o0.get("in_sub", True):
+                        flash(request, "Direct-нода должна оставаться в подписке", "error")
+                        return go(back)
                     o0["in_sub"] = not o0.get("in_sub", True)
                     flash(request, f"{tag0}: подписка {'вкл' if o0.get('in_sub', True) else 'выкл'}", "info")
                 return go(back)
@@ -9291,6 +9350,9 @@ async def cores_panel_action(core_id: str, tab: str, action: str, request: Reque
                     flash(request, f"Outbound «{tag or '?'}» не найден", "error")
                     return go(back)
                 if action == "toggle":
+                    if o.get("enabled", True) and nodes_mod.is_protected_direct_outbound(store, o):
+                        flash(request, "Direct-ноду нельзя выключить как outbound — снимите Direct на Узлах", "error")
+                        return go(back)
                     o["enabled"] = not o.get("enabled", True)
                     if o.get("kind") == "node" and o.get("node_id"):
                         n = next(
@@ -9310,6 +9372,9 @@ async def cores_panel_action(core_id: str, tab: str, action: str, request: Reque
                     outs[:] = [x for x in outs if str(x.get("tag") or "") != tag]
                     flash(request, f"{tag} удалён", "info")
                 else:
+                    if nodes_mod.is_protected_direct_outbound(store, o) and o.get("in_sub", True):
+                        flash(request, "Direct-нода должна оставаться в подписке", "error")
+                        return go(back)
                     o["in_sub"] = not o.get("in_sub", True)
                     flash(request, f"{tag}: подписка {'вкл' if o.get('in_sub', True) else 'выкл'}", "info")
             elif action == "save":
@@ -9487,11 +9552,7 @@ async def cores_panel_action(core_id: str, tab: str, action: str, request: Reque
                 b["fallback"] = "none" if raw_fb.lower() in ("none", "-", "off") else (raw_fb or "direct")
                 getlist = getattr(form, "getlist", None)
                 members = [str(x) for x in (getlist("members") if callable(getlist) else [])]
-                all_custom = {o["tag"] for o in store.get("outbounds_custom") or [] if o.get("enabled", True) and o.get("tag")}
-                if not members or set(members) == all_custom:
-                    b["members"] = []
-                else:
-                    b["members"] = members
+                b["members"] = members
                 if key == "least_load":
                     b["expected"] = max(1, _int(form.get("expected"), 1))
                     b["max_rtt"] = str(form.get("max_rtt") or "1s")
@@ -10922,6 +10983,12 @@ async def nodes_action(node_id: str, action: str, request: Request):
                 for o in store.get("outbounds_custom") or []:
                     if o.get("node_id") == node.get("id") or o.get("tag") == nodes_mod.node_outbound_tag(node):
                         o.pop("last_test", None)
+                        if node.get("direct_connect"):
+                            o["enabled"] = True
+                            o["in_sub"] = True
+                            o["direct_connect"] = True
+                if node.get("direct_connect"):
+                    nodes_mod.upsert_node_outbound(store, node)
                 label = f"direct connect {'вкл' if node['direct_connect'] else 'выкл'}"
             elif action == "outbound":
                 node["as_outbound"] = not node.get("as_outbound")

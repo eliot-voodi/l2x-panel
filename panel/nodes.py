@@ -123,6 +123,64 @@ def uses_direct_connect(node: dict | None) -> bool:
     return bool(node.get("as_outbound"))
 
 
+def node_for_outbound(store: dict, outbound: dict | None) -> dict | None:
+    if not isinstance(outbound, dict):
+        return None
+    nid = outbound.get("node_id")
+    nodes = store.get("nodes") or []
+    if nid:
+        found = next((n for n in nodes if isinstance(n, dict) and n.get("id") == nid), None)
+        if found is not None:
+            return found
+    tag = str(outbound.get("tag") or "")
+    if not tag:
+        return None
+    return next((n for n in nodes if isinstance(n, dict) and node_outbound_tag(n) == tag), None)
+
+
+def is_protected_direct_outbound(store: dict, outbound: dict | None) -> bool:
+    """Direct-connect node stub must stay enabled — auto-disable hid it from clients."""
+    node = node_for_outbound(store, outbound)
+    if uses_direct_connect(node):
+        return True
+    if isinstance(outbound, dict) and outbound.get("direct_connect"):
+        if node and node.get("enabled", True) and node.get("direct_connect") and node.get("as_outbound"):
+            return True
+    return False
+
+
+def heal_direct_node_outbounds(store: dict) -> bool:
+    """Re-enable Direct node outbounds and create a missing stub.
+
+    ``upsert_node_outbound`` used to insert every node disabled; Direct nodes
+    then vanished from subscription/balancers while inbounds on the agent
+    stayed empty of user traffic.
+    """
+    dirty = False
+    nodes = [n for n in (store.get("nodes") or []) if isinstance(n, dict)]
+    customs = store.setdefault("outbounds_custom", [])
+    seen: set[str] = set()
+    for o in customs:
+        if not isinstance(o, dict):
+            continue
+        if not is_protected_direct_outbound(store, o):
+            continue
+        n = node_for_outbound(store, o)
+        if n and n.get("id"):
+            seen.add(str(n.get("id")))
+        if not o.get("enabled") or o.get("in_sub") is False or not o.get("direct_connect"):
+            o["enabled"] = True
+            o["in_sub"] = True
+            o["direct_connect"] = True
+            dirty = True
+    for n in nodes:
+        if not uses_direct_connect(n) or not n.get("id") or str(n.get("id")) in seen:
+            continue
+        upsert_node_outbound(store, n)
+        dirty = True
+    return dirty
+
+
 # Routing tag: on Direct agents dials master backhaul; on master resolves to local freedom.
 MASTER_EGRESS_TAG = "master"
 MASTER_BACKHAUL_TAG = "master-backhaul"
@@ -2018,16 +2076,27 @@ def upsert_node_outbound(store: dict, node: dict) -> None:
                 "config": cfg,
             }
 
+    # Direct-connect: clients dial the node host. Auto-disabled stubs hid the
+    # node from subscription / balancers and made its inbounds look "dead".
+    if kind == "direct" and node.get("as_outbound"):
+        entry["enabled"] = True
+        if existing is None:
+            entry["in_sub"] = True
+
     if existing:
         existing.clear()
         existing.update(entry)
         # New sync never forces enable — keep prior flags (already in entry)
         if isinstance(keep_test, dict) and keep_test.get("ok") is True:
             existing["last_test"] = keep_test
+        if kind == "direct" and node.get("as_outbound"):
+            existing["enabled"] = True
     else:
-        # Auto-added: always off until the admin enables on Исходящие
-        entry["enabled"] = False
-        entry["in_sub"] = False
+        # Auto-added tunnel/bridge stubs stay off until enabled on Исходящие.
+        # Direct nodes are live exits — they start enabled.
+        if kind != "direct":
+            entry["enabled"] = False
+            entry["in_sub"] = False
         customs.append(entry)
 
 
@@ -2040,6 +2109,161 @@ def sync_all_node_outbounds(store: dict) -> None:
         o for o in (store.get("outbounds_custom") or [])
         if o.get("kind") != "node" or o.get("node_id") in ids
     ]
+    heal_direct_node_outbounds(store)
+
+
+def node_inbound_inventory(store: dict, *, core_id: str | None = None) -> list[dict]:
+    """Inbounds actually shipped to nodes (per assigned core) + matching node outbound.
+
+    One row per node inbound so the core Outbounds tab shows which config is
+    written on which node — not a synthetic ``node_*`` stub mixed with customs.
+    """
+    try:
+        import cores as cores_mod
+    except Exception:
+        cores_mod = None  # type: ignore
+    sys_tags = set(_SYSTEM_INBOUND_TAGS) | {"api"}
+    rows: list[dict] = []
+    core_names = {}
+    if cores_mod:
+        try:
+            cores_mod.ensure_cores(store)
+            core_names = {
+                str(c.get("id") or ""): str(c.get("name") or "")
+                for c in (store.get("cores") or [])
+                if isinstance(c, dict)
+            }
+        except Exception:
+            core_names = {}
+    want = str(core_id or "").strip()
+    for n in ensure_list(store):
+        if not n.get("id"):
+            continue
+        nid = str(n.get("id"))
+        n_core = str(n.get("core_id") or "")
+        if want and n_core and n_core != want:
+            # Still list nodes of other cores — their inbounds are what is written there.
+            pass
+        ibs: list[dict] = []
+        if cores_mod:
+            try:
+                view = cores_mod.store_view_for_node(store, n)
+                ibs = [
+                    i for i in (view.get("inbounds") or [])
+                    if isinstance(i, dict)
+                    and not i.get("_system")
+                    and str(i.get("tag") or "") not in sys_tags
+                ]
+            except Exception:
+                ibs = []
+        ob_tag = node_outbound_tag(n)
+        ob = next(
+            (
+                o for o in (store.get("outbounds_custom") or [])
+                if isinstance(o, dict)
+                and (o.get("node_id") == n.get("id") or str(o.get("tag") or "") == ob_tag)
+            ),
+            None,
+        )
+        host = node_public_domain(n) or str(n.get("domain") or "")
+        base = {
+            "node_id": nid,
+            "node_name": str(n.get("name") or ""),
+            "node_title": node_user_title(n),
+            "domain": host,
+            "online": n.get("online"),
+            "enabled": n.get("enabled", True),
+            "last_sync": n.get("last_sync") or "",
+            "last_ok": bool(n.get("last_ok")),
+            "last_error": str(n.get("last_error") or ""),
+            "core_id": n_core,
+            "core_name": core_names.get(n_core) or "",
+            "this_core": bool(want) and n_core == want,
+            "ob_tag": ob_tag,
+            "ob_enabled": bool(ob and ob.get("enabled")),
+            "ob_in_sub": bool(ob and ob.get("in_sub", True)),
+            "direct": bool(n.get("direct_connect")),
+            "as_outbound": bool(n.get("as_outbound")),
+        }
+        if not ibs:
+            rows.append({
+                **base,
+                "ib_tag": "",
+                "ib_id": "",
+                "protocol": "",
+                "port": "",
+                "network": "",
+                "security": "",
+                "ib_enabled": False,
+                "empty": True,
+            })
+            continue
+        for ib in ibs:
+            stream = ib.get("stream") if isinstance(ib.get("stream"), dict) else {}
+            rows.append({
+                **base,
+                "ib_tag": str(ib.get("tag") or ""),
+                "ib_id": ib.get("id") or "",
+                "protocol": str(ib.get("protocol") or ""),
+                "port": ib.get("port") or "",
+                "network": str(stream.get("network") or "raw"),
+                "security": str(stream.get("security") or "none"),
+                "ib_enabled": ib.get("enabled", True) is not False,
+                "empty": False,
+            })
+    counts: dict[str, int] = {}
+    for r in rows:
+        t = str(r.get("ib_tag") or "")
+        if t:
+            counts[t] = counts.get(t, 0) + 1
+    for r in rows:
+        ib = str(r.get("ib_tag") or "")
+        if not ib:
+            r["proxy_tag"] = ""
+            continue
+        if counts.get(ib, 0) > 1:
+            slug = re.sub(r"[^A-Za-z0-9]+", "", r.get("node_title") or r.get("node_name") or "")[:16] or "node"
+            r["proxy_tag"] = f"{ib}-{slug}"
+        else:
+            r["proxy_tag"] = ib
+    return rows
+
+
+def balancer_member_choices(store: dict, *, core_id: str | None = None) -> list[dict]:
+    """Tags selectable as balancer members / route outbounds.
+
+    Inbound-on-node proxy tags (Happ JSON) plus custom and ``node_*`` exits.
+    New inbound tags appear automatically; the UI leaves them unchecked.
+    """
+    out: list[dict] = []
+    seen: set[str] = set()
+    for r in node_inbound_inventory(store, core_id=core_id):
+        tag = str(r.get("proxy_tag") or r.get("ib_tag") or "").strip()
+        if not tag or r.get("empty") or tag in seen:
+            continue
+        seen.add(tag)
+        node = r.get("node_title") or r.get("node_name") or ""
+        out.append({
+            "tag": tag,
+            "label": f"{node} · {r.get('ib_tag')}" if node else tag,
+            "kind": "inbound",
+            "enabled": False,
+        })
+    for o in store.get("outbounds_custom") or []:
+        if not isinstance(o, dict):
+            continue
+        tag = str(o.get("tag") or "").strip()
+        if not tag or tag in seen:
+            continue
+        seen.add(tag)
+        kind = "node" if o.get("kind") == "node" else "custom"
+        out.append({
+            "tag": tag,
+            "label": str(o.get("remark") or tag),
+            "kind": kind,
+            "enabled": bool(o.get("enabled", True)),
+        })
+    return out
 
 
 def remove_node_from_store(store: dict, node_id: str) -> dict | None:

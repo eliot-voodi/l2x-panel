@@ -105,7 +105,7 @@ def _normalize_engine(raw: Any) -> str:
     return "xray"
 
 
-def snapshot_from_master(store: dict, *, name: str = "Default", remark: str = "") -> dict:
+def snapshot_from_master(store: dict, *, name: str = "Мастер", remark: str = "") -> dict:
     """Capture current master slices into a new core profile."""
     try:
         import xray_runtime as xray
@@ -117,7 +117,7 @@ def snapshot_from_master(store: dict, *, name: str = "Default", remark: str = ""
     xs = copy.deepcopy(store.get("xray_settings") or {})
     return {
         "id": _new_id(),
-        "name": (name or "Default").strip() or "Default",
+        "name": (name or "Мастер").strip() or "Мастер",
         "remark": (remark or "").strip(),
         "engine": "xray",
         "type": "xray",
@@ -144,7 +144,7 @@ def snapshot_from_master(store: dict, *, name: str = "Default", remark: str = ""
 
 def refresh_core_from_master(store: dict, core: dict) -> dict:
     """Replace core slices with a fresh master snapshot (keeps id/name/tags)."""
-    snap = snapshot_from_master(store, name=str(core.get("name") or "Default"), remark=str(core.get("remark") or ""))
+    snap = snapshot_from_master(store, name=str(core.get("name") or "Мастер"), remark=str(core.get("remark") or ""))
     for key in CORE_SLICES:
         core[key] = snap[key]
     core["inherit_master"] = False
@@ -213,7 +213,7 @@ def ensure_cores(store: dict) -> list[dict]:
         c.setdefault("updated_at", c.get("created_at") or now_iso())
 
     if not cores:
-        default = snapshot_from_master(store, name="Default", remark="Авто: снимок настроек мастера")
+        default = snapshot_from_master(store, name="Мастер", remark="Ядро мастер-ноды")
         default["inherit_master"] = True
         default["is_default"] = True
         default["sort_order"] = 0
@@ -227,6 +227,14 @@ def ensure_cores(store: dict) -> list[dict]:
         if not any(c.get("is_default") for c in cores if isinstance(c, dict)):
             cores[0]["is_default"] = True
         default_id = next((c["id"] for c in cores if c.get("is_default")), cores[0].get("id"))
+        for c in cores:
+            if not isinstance(c, dict) or not c.get("is_default"):
+                continue
+            nm = str(c.get("name") or "").strip()
+            if nm in ("Default", "default"):
+                c["name"] = "Мастер"
+            if not str(c.get("remark") or "").strip() and nm in ("Default", "default", "Мастер"):
+                c["remark"] = "Ядро мастер-ноды"
         for n in store.get("nodes") or []:
             if not isinstance(n, dict):
                 continue

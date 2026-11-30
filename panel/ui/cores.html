@@ -4,17 +4,7 @@
 {% block title %}Ядра · {{ app_name }}{% endblock %}
 {% block page_title %}Ядра{% endblock %}
 {% block page_sub %}Профили Xray для нод (PasarGuard CoreConfig): config, exclude, fallbacks, policy{% endblock %}
-{% block top_actions %}
-{% if is_master %}
-<a class="btn ghost" href="{{ bp }}/nodes">{{ ic.icon('globe') }} Узлы</a>
-{% endif %}
-{% endblock %}
 {% block content %}
-
-<div class="tabs">
-  <a href="{{ bp }}/nodes" class="{% if nodes_tab != 'cores' %}active{% endif %}">{{ ic.icon('globe') }} Узлы</a>
-  <a href="{{ bp }}/cores" class="{% if nodes_tab == 'cores' %}active{% endif %}">{{ ic.icon('cpu') }} Ядра</a>
-</div>
 
 {% if not is_master %}
 <div class="card"><div class="badge warn">Ядра управляются только на master.</div></div>
@@ -26,7 +16,7 @@
     <b>Ядро</b> — именованный CoreConfig: срезы панели + <code>exclude_inbound_tags</code>,
     <code>fallbacks_inbound_tags</code>, JSON <code>config</code>, <code>statsUserOnline</code>.
     Нода при Sync получает назначенное ядро. SSH-установка через мастер без изменений.
-    Default-ядро нельзя удалить.
+    Ядро <b>мастер-ноды</b> нельзя удалить.
   </div>
 </details>
 
@@ -52,7 +42,7 @@
         <tr>
           <td>
             <a href="{{ bp }}/cores/{{ c.id }}"><b>{{ c.name }}</b></a>
-            {% if s.is_default %}<span class="badge ok">default</span>{% endif %}
+            {% if s.is_default %}<span class="badge ok">мастер-нода</span>{% endif %}
             {% if c.remark %}<div class="dim small">{{ c.remark }}</div>{% endif %}
             <div class="dim small mono">{{ c.id }}</div>
           </td>
@@ -95,7 +85,7 @@
               </form>
               <form method="post" action="{{ bp }}/cores/{{ c.id }}/delete"
                     onsubmit="return confirm('Удалить ядро «{{ c.name }}»?')">
-                <button class="btn danger sm" {% if s.is_default or items|length <= 1 %}disabled title="Default / последнее нельзя удалить"{% endif %}>{{ ic.icon('trash') }}</button>
+                <button class="btn danger sm" {% if s.is_default or items|length <= 1 %}disabled title="Мастер-ноду / последнее ядро нельзя удалить"{% endif %}>{{ ic.icon('trash') }}</button>
               </form>
             </div>
           </td>

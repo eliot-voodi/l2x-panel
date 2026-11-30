@@ -9,7 +9,7 @@
         <option value="" {% if core_scope_master %}selected{% endif %}>Мастер (live) — схема трафика</option>
         {% for c in cores_list %}
         <option value="{{ c.id }}" {% if active_core_id == c.id %}selected{% endif %}>
-          {{ c.name }}{% if c.inherit_master %} · наследует{% endif %}{% if c.is_default %} · default{% endif %}
+          {{ c.name }}{% if c.inherit_master %} · наследует{% endif %}{% if c.is_default %} · мастер-нода{% endif %}
         </option>
         {% endfor %}
       </select>
