@@ -37,7 +37,7 @@
     pre { background: var(--code); border: 1px solid var(--border); border-radius: 10px; padding: .8rem; overflow: auto; max-height: 70vh; white-space: pre-wrap; word-break: break-all }
 
     .layout { display: flex; min-height: 100vh; min-height: 100dvh }
-    .sidebar { width: 248px; flex-shrink: 0; background: var(--bg-2); border-right: 1px solid var(--border); padding: 1rem .75rem;
+    .sidebar { width: 268px; flex-shrink: 0; background: var(--bg-2); border-right: 1px solid var(--border); padding: 1rem .75rem;
       position: sticky; top: 0; height: 100vh; height: 100dvh; overflow-y: auto; display: flex; flex-direction: column; gap: .2rem;
       -webkit-overflow-scrolling: touch }
     .sidebar-backdrop { display: none }
@@ -217,20 +217,23 @@
     <div class="nav-group">{{ t('Пользователи') }}</div>
     <a class="nav-link {% if active=='clients' %}active{% endif %}" href="{{ bp }}/clients">{{ ic.icon('users') }}{{ t('Клиенты') }}</a>
     <a class="nav-link {% if active=='groups' %}active{% endif %}" href="{{ bp }}/groups">{{ ic.icon('layers') }}Группы</a>
-    <a class="nav-link {% if active=='migrate' %}active{% endif %}" href="{{ bp }}/clients/migrate">{{ ic.icon('inbox') }}Миграция</a>
-    <a class="nav-link {% if active=='bans' %}active{% endif %}" href="{{ bp }}/bans">{{ ic.icon('shield') }}Баны IP</a>
-    <div class="nav-group">{{ t('Сеть') }}</div>
-    <a class="nav-link {% if active=='schema' %}active{% endif %}" href="{{ bp }}/schema">{{ ic.icon('activity') }}{{ t('Схема трафика') }}</a>
+    <a class="nav-link {% if active=='migrate' %}active{% endif %}" href="{{ bp }}/clients/migrate">{{ ic.icon('inbox') }}Миграция клиентов</a>
+    <a class="nav-link {% if active=='bans' %}active{% endif %}" href="{{ bp }}/bans">{{ ic.icon('shield') }}Баны IP клиентов</a>
+    <div class="nav-group">{{ t('Серверы') }}</div>
+    <a class="nav-link {% if active=='cores' %}active{% endif %}" href="{{ bp }}/cores">{{ ic.icon('cpu') }}Конфигурации (ядра)</a>
+    <a class="nav-link {% if active=='nodes' %}active{% endif %}" href="{{ bp }}/nodes">{{ ic.icon('globe') }}Узлы</a>
+    <a class="nav-link {% if active=='settings_node' %}active{% endif %}" href="{{ bp }}/settings-node">{{ ic.icon('link') }}Управление узлами</a>
+    <a class="nav-link {% if active=='console' %}active{% endif %}" href="{{ bp }}/console">{{ ic.icon('activity') }}Console</a>
+    <a class="nav-link {% if active=='yacloud' %}active{% endif %}" href="{{ bp }}/yacloud">{{ ic.icon('cloud') }}YA.cloud</a>
+    <div class="nav-group">{{ t('Службы') }}</div>
     <a class="nav-link {% if active=='doh' %}active{% endif %}" href="{{ bp }}/doh">{{ ic.icon('shield') }}DoH / Pi-hole</a>
     <a class="nav-link {% if active=='settings' and request.query_params.get('tab')=='masterdns' %}active{% endif %}" href="{{ bp }}/settings?tab=masterdns">{{ ic.icon('globe') }}MasterDNS</a>
-    <a class="nav-link {% if active=='nodes' %}active{% endif %}" href="{{ bp }}/nodes">{{ ic.icon('globe') }}Nodes</a>
-    <a class="nav-link {% if active=='yacloud' %}active{% endif %}" href="{{ bp }}/yacloud">{{ ic.icon('cloud') }}YA.cloud</a>
-    <a class="nav-link {% if active=='settings_node' %}active{% endif %}" href="{{ bp }}/settings-node">{{ ic.icon('link') }}Settings Node</a>
+    <div class="nav-group">{{ t('Поиск неисправностей') }}</div>
+    <a class="nav-link {% if active=='schema' %}active{% endif %}" href="{{ bp }}/schema">{{ ic.icon('activity') }}{{ t('Схема трафика') }}</a>
     <div class="nav-group">{{ t('Система') }}</div>
-    <a class="nav-link {% if active=='console' %}active{% endif %}" href="{{ bp }}/console">{{ ic.icon('activity') }}Console</a>
     <a class="nav-link {% if active=='xray' %}active{% endif %}" href="{{ bp }}/xray">{{ ic.icon('cpu') }}{{ t('Xray') }}</a>
     <a class="nav-link {% if active=='logs' %}active{% endif %}" href="{{ bp }}/logs">{{ ic.icon('file') }}{{ t('Логи') }}</a>
-    <a class="nav-link {% if active=='settings' %}active{% endif %}" href="{{ bp }}/settings">{{ ic.icon('gear') }}{{ t('Настройки') }}</a>
+    <a class="nav-link {% if active=='settings' and request.query_params.get('tab')!='masterdns' %}active{% endif %}" href="{{ bp }}/settings">{{ ic.icon('gear') }}{{ t('Настройки') }}</a>
     <div class="sidebar-footer">
       <div class="flex between small muted" style="padding:0 .7rem">
         <span>{{ user }}</span>

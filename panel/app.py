@@ -3980,7 +3980,7 @@ async def inbounds_page(request: Request):
         rows.append({**ib, "n_clients": n_clients, "used": xray.inbound_used_bytes(ib),
                      "ok": xray.inbound_access_ok(ib), "lint": lint})
     xtest = await run_in_threadpool(inbound_lint.xray_dry_test, store)
-    return page(request, "inbounds.html", active="nodes", items=rows, store=store, xtest=xtest,
+    return page(request, "inbounds.html", active="cores", items=rows, store=store, xtest=xtest,
                 **_cores_scope_ctx(request))
 
 
@@ -4041,7 +4041,7 @@ def inbound_new(request: Request):
     except Exception:
         lint_issues = []
     nxt = _safe_next(request.query_params.get("next"), _core_editor_back(request, "inbounds") or "/inbounds")
-    return page(request, "inbound_edit.html", active="nodes", ib=ib, is_new=True, store=store,
+    return page(request, "inbound_edit.html", active="cores", ib=ib, is_new=True, store=store,
                 certs=ops.list_certs(), lint_issues=lint_issues, form_next=nxt,
                 **_cores_scope_ctx(request))
 
@@ -4060,7 +4060,7 @@ def inbound_edit(ib_id: int, request: Request):
     except Exception:
         lint_issues = []
     nxt = _safe_next(request.query_params.get("next"), _core_editor_back(request, "inbounds") or "/inbounds")
-    return page(request, "inbound_edit.html", active="nodes", ib=ib, is_new=False, store=store,
+    return page(request, "inbound_edit.html", active="cores", ib=ib, is_new=False, store=store,
                 certs=ops.list_certs(), lint_issues=lint_issues, form_next=nxt,
                 **_cores_scope_ctx(request))
 
@@ -5542,7 +5542,7 @@ def outbounds_page(request: Request):
     custom = {o["tag"]: {"config": o.get("config") or {}, "remark": o.get("remark") or "", "country": o.get("country") or ""}
               for o in store["outbounds_custom"]}
     nxt = _safe_next(request.query_params.get("next"), _core_editor_back(request, "outbounds") or "")
-    return page(request, "outbounds.html", active="nodes", items=rows, nord_countries=[], custom=custom,
+    return page(request, "outbounds.html", active="cores", items=rows, nord_countries=[], custom=custom,
                 dialer_tags=[r["tag"] for r in rows], ss_methods=P.SS_METHODS, fingerprints=P.FINGERPRINTS,
                 pia=_pia_account_view(), form_next=nxt or "", **_cores_scope_ctx(request))
 
@@ -6078,7 +6078,7 @@ def balancers_page(request: Request):
     store = _config_store(request)
     bals = xray.ensure_balancers(store)
     active = {k: xray.balancer_member_tags(store, b) for k, b in bals.items()}
-    return page(request, "balancers.html", active="nodes", balancers=bals, active_members=active,
+    return page(request, "balancers.html", active="cores", balancers=bals, active_members=active,
                 custom=store["outbounds_custom"], watchdog_sec=WATCHDOG_INTERVAL, store=store,
                 default_balancer_labels=xray.BALANCER_LABELS, **_cores_scope_ctx(request))
 
@@ -6238,7 +6238,7 @@ def routing_page(request: Request):
     issues_by_name: dict[str, list] = {}
     for iss in route_issues:
         issues_by_name.setdefault(str(iss.get("name") or ""), []).append(iss)
-    return page(request, "routing.html", active="nodes", routes=store["routes"], store=store,
+    return page(request, "routing.html", active="cores", routes=store["routes"], store=store,
                 route_missing={r.get("name"): xray.route_missing_geo(r) for r in store["routes"]},
                 ext_missing=xray.missing_ext_geo(store),
                 outbounds=xray.all_outbound_tags(store), presets=xray.ROUTE_PRESETS,
@@ -8934,7 +8934,7 @@ def cores_page(request: Request):
             "summary": summ,
         })
     return page(
-        request, "cores.html", active="nodes",
+        request, "cores.html", active="cores",
         items=rows,
         is_master=nodes_mod.is_master(store),
         nodes_tab="cores",
@@ -9035,7 +9035,7 @@ def core_edit_page(core_id: str, request: Request):
         route_store["balancers"] = store["balancers"]
     route_ob_tags = xray.all_outbound_tags(route_store)
     return page(
-        request, "core_edit.html", active="nodes",
+        request, "core_edit.html", active="cores",
         core=core,
         summary=cores_mod.core_summary(core),
         usage=usage,
