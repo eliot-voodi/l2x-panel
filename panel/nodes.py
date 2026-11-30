@@ -123,64 +123,6 @@ def uses_direct_connect(node: dict | None) -> bool:
     return bool(node.get("as_outbound"))
 
 
-def node_for_outbound(store: dict, outbound: dict | None) -> dict | None:
-    if not isinstance(outbound, dict):
-        return None
-    nid = outbound.get("node_id")
-    nodes = store.get("nodes") or []
-    if nid:
-        found = next((n for n in nodes if isinstance(n, dict) and n.get("id") == nid), None)
-        if found is not None:
-            return found
-    tag = str(outbound.get("tag") or "")
-    if not tag:
-        return None
-    return next((n for n in nodes if isinstance(n, dict) and node_outbound_tag(n) == tag), None)
-
-
-def is_protected_direct_outbound(store: dict, outbound: dict | None) -> bool:
-    """Direct-connect node stub must stay enabled — auto-disable hid it from clients."""
-    node = node_for_outbound(store, outbound)
-    if uses_direct_connect(node):
-        return True
-    if isinstance(outbound, dict) and outbound.get("direct_connect"):
-        if node and node.get("enabled", True) and node.get("direct_connect") and node.get("as_outbound"):
-            return True
-    return False
-
-
-def heal_direct_node_outbounds(store: dict) -> bool:
-    """Re-enable Direct node outbounds and create a missing stub.
-
-    ``upsert_node_outbound`` used to insert every node disabled; Direct nodes
-    then vanished from subscription/balancers while inbounds on the agent
-    stayed empty of user traffic.
-    """
-    dirty = False
-    nodes = [n for n in (store.get("nodes") or []) if isinstance(n, dict)]
-    customs = store.setdefault("outbounds_custom", [])
-    seen: set[str] = set()
-    for o in customs:
-        if not isinstance(o, dict):
-            continue
-        if not is_protected_direct_outbound(store, o):
-            continue
-        n = node_for_outbound(store, o)
-        if n and n.get("id"):
-            seen.add(str(n.get("id")))
-        if not o.get("enabled") or o.get("in_sub") is False or not o.get("direct_connect"):
-            o["enabled"] = True
-            o["in_sub"] = True
-            o["direct_connect"] = True
-            dirty = True
-    for n in nodes:
-        if not uses_direct_connect(n) or not n.get("id") or str(n.get("id")) in seen:
-            continue
-        upsert_node_outbound(store, n)
-        dirty = True
-    return dirty
-
-
 # Routing tag: on Direct agents dials master backhaul; on master resolves to local freedom.
 MASTER_EGRESS_TAG = "master"
 MASTER_BACKHAUL_TAG = "master-backhaul"
@@ -2076,27 +2018,17 @@ def upsert_node_outbound(store: dict, node: dict) -> None:
                 "config": cfg,
             }
 
-    # Direct-connect: clients dial the node host. Auto-disabled stubs hid the
-    # node from subscription / balancers and made its inbounds look "dead".
-    if kind == "direct" and node.get("as_outbound"):
-        entry["enabled"] = True
-        if existing is None:
-            entry["in_sub"] = True
-
     if existing:
         existing.clear()
         existing.update(entry)
         # New sync never forces enable — keep prior flags (already in entry)
         if isinstance(keep_test, dict) and keep_test.get("ok") is True:
             existing["last_test"] = keep_test
-        if kind == "direct" and node.get("as_outbound"):
-            existing["enabled"] = True
     else:
-        # Auto-added tunnel/bridge stubs stay off until enabled on Исходящие.
-        # Direct nodes are live exits — they start enabled.
-        if kind != "direct":
-            entry["enabled"] = False
-            entry["in_sub"] = False
+        # Auto-added: off until the admin enables on Исходящие.
+        # Disabled exits are not in Xray; unmatched routing falls through to ``direct``.
+        entry["enabled"] = False
+        entry["in_sub"] = False
         customs.append(entry)
 
 
@@ -2109,7 +2041,6 @@ def sync_all_node_outbounds(store: dict) -> None:
         o for o in (store.get("outbounds_custom") or [])
         if o.get("kind") != "node" or o.get("node_id") in ids
     ]
-    heal_direct_node_outbounds(store)
 
 
 def node_inbound_inventory(store: dict, *, core_id: str | None = None) -> list[dict]:

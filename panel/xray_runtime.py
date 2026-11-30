@@ -571,11 +571,11 @@ def outbound_loss_pct(o: dict) -> float | None:
 
 def custom_outbound_status(o: dict, *, max_loss_pct: float | None = None) -> str:
     """UI status: enabled + successful probe → connected; fail → disconnected; high loss → degraded."""
+    if not o.get("enabled", True):
+        return "disabled"
     # Direct-connect entries are judged by node reachability, not bridge hairpin probe
     if o.get("direct_connect") or o.get("kind") == "local_direct":
         return "connected"
-    if not o.get("enabled", True):
-        return "disabled"
     lt = o.get("last_test")
     if isinstance(lt, dict) and lt.get("ok") is False:
         return "disconnected"
@@ -591,8 +591,6 @@ def custom_outbound_status(o: dict, *, max_loss_pct: float | None = None) -> str
 
 def custom_outbound_healthy(o: dict, *, max_loss_pct: float | None = None) -> bool:
     """Standalone custom may appear in subscription (hide on probe fail / high loss)."""
-    if o.get("direct_connect") or o.get("kind") == "local_direct":
-        return True
     if not o.get("enabled", True):
         return False
     lt = o.get("last_test")
@@ -768,7 +766,7 @@ def balancer_auto_pool(store: dict) -> list[str]:
     out: list[str] = []
     seen: set[str] = set()
     for o in store.get("outbounds_custom") or []:
-        if not o.get("enabled", True) and not (o.get("direct_connect") or o.get("kind") == "local_direct"):
+        if not o.get("enabled", True):
             continue
         tag = o.get("tag")
         if not tag or tag in seen:
@@ -784,14 +782,7 @@ def balancer_member_tags(store: dict, balancer: dict, *, healthy_only: bool = Fa
     if not members:
         pool_list = balancer_auto_pool(store)
     else:
-        custom = {
-            o["tag"] for o in store.get("outbounds_custom") or []
-            if o.get("tag") and (
-                o.get("enabled", True)
-                or o.get("direct_connect")
-                or o.get("kind") == "local_direct"
-            )
-        }
+        custom = {o["tag"] for o in store.get("outbounds_custom") or [] if o.get("enabled", True)}
         pool_list = [t for t in members if t in custom]
     if not healthy_only or not sub_health_settings(store)["hide_unhealthy"]:
         return pool_list
@@ -2536,11 +2527,7 @@ def subscription_entries(store: dict, client: dict, *, ignore_quota: bool = Fals
         return []
     in_sub_customs = {
         o["tag"] for o in store.get("outbounds_custom") or []
-        if o.get("tag") and (
-            (o.get("enabled", True) and o.get("in_sub", True))
-            or o.get("direct_connect")
-            or o.get("kind") == "local_direct"
-        )
+        if o.get("enabled", True) and o.get("in_sub", True) and o.get("tag")
     }
     default = client_default_outbound(store, client)
     if balancer_by_tag(store, default):
@@ -4289,6 +4276,7 @@ def build_config(store: dict) -> dict:
                     **_route_target(store, ob, known_outbounds=known_outbounds),
                 })
     rules.extend(per_inbound_rules)
+    # No matching route / all custom outbounds off → exit locally (node or master IP).
     rules.append({"type": "field", "network": "tcp,udp", "outboundTag": "direct"})
 
     # AsIs + forced sniffing/routeOnly: routing sees sniffed domain AND original IP
