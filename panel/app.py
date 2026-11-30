@@ -10769,6 +10769,9 @@ async def nodes_action(node_id: str, action: str, request: Request):
 
     # --- quick local mutations (no network) ---
     if action in ("delete", "toggle", "token", "schedule", "user_title", "core"):
+        deleted_name = ""
+        need_tunnel_resync = False
+        tg_msg = ""
         with mutate() as store:
             nodes = nodes_mod.ensure_list(store)
             node = next((n for n in nodes if n["id"] == node_id), None)
@@ -10776,24 +10779,34 @@ async def nodes_action(node_id: str, action: str, request: Request):
                 flash(request, "Нода не найдена", "error")
                 return go("/nodes")
             if action == "delete":
-                nm = node.get("name") or node_id
-                nodes.remove(node)
-                nodes_mod.sync_all_node_outbounds(store)
-                _tg_admin(f"🗑 Нода <b>{tgbot.escape(nm)}</b> удалена", flag="notify_nodes")
-                flash(request, "Нода удалена", "info")
+                deleted_name = str(node.get("name") or node_id)
+                need_tunnel_resync = bool(
+                    str(node.get("tunnel_mode") or "") == "l2x_udp"
+                    or node.get("nat")
+                    or node.get("rv_mode")
+                )
+                # Local-only remove — never SSH/HTTP to unreachable agent (that froze the panel)
+                nodes_mod.remove_node_from_store(store, node_id)
+                # Drop in-flight push targeting this node
+                try:
+                    if NODES_JOB.get("id") and str(NODES_JOB.get("node_id") or "") == node_id:
+                        NODES_JOB.clear()
+                except Exception:
+                    pass
+                flash(request, f"Нода «{deleted_name}» удалена", "info")
+                tg_msg = f"🗑 Нода <b>{tgbot.escape(deleted_name)}</b> удалена"
             elif action == "toggle":
                 node["enabled"] = not node.get("enabled", True)
                 nodes_mod.upsert_node_outbound(store, node)
                 state = "вкл" if node["enabled"] else "выкл"
-                _tg_admin(f"🖥 Нода <b>{tgbot.escape(node['name'])}</b>: {state}", flag="notify_nodes")
+                tg_msg = f"🖥 Нода <b>{tgbot.escape(node['name'])}</b>: {state}"
                 flash(request, f"{node['name']}: {state}", "info")
             elif action == "schedule":
                 mins = nodes_mod.normalize_sync_interval(form.get("sync_interval_min"))
                 node["sync_interval_min"] = mins
                 label = nodes_mod.sync_interval_label(mins)
-                _tg_admin(
-                    f"⏱ Нода <b>{tgbot.escape(node['name'])}</b>: расписание sync — {tgbot.escape(label)}",
-                    flag="notify_nodes",
+                tg_msg = (
+                    f"⏱ Нода <b>{tgbot.escape(node['name'])}</b>: расписание sync — {tgbot.escape(label)}"
                 )
                 flash(request, f"{node['name']}: расписание sync — {label}", "info")
             elif action == "user_title":
@@ -10817,15 +10830,33 @@ async def nodes_action(node_id: str, action: str, request: Request):
                     flash(request, "Token слишком короткий", "error")
                     return go("/nodes")
                 node["token"] = new_tok
-                _tg_admin(
-                    f"🔑 Нода <b>{tgbot.escape(node['name'])}</b>: token обновлён",
-                    flag="notify_nodes",
-                )
+                tg_msg = f"🔑 Нода <b>{tgbot.escape(node['name'])}</b>: token обновлён"
                 flash(request, f"{node['name']}: token обновлён — нажмите Sync", "info")
+        if tg_msg:
+            threading.Thread(
+                target=_tg_admin, kwargs={"text": tg_msg, "flag": "notify_nodes"}, daemon=True,
+            ).start()
         if action == "delete":
-            _apply_xray(_load_store())
+            # Background only: never block UI / STORE_LOCK on xray -test or tunneld restart
+            def _bg_after_node_delete(*, tunnel: bool = need_tunnel_resync) -> None:
+                try:
+                    if tunnel:
+                        with STORE_LOCK:
+                            st = _load_store()
+                            # Rewrite tunneld.yaml without the removed peer (no binary download)
+                            try:
+                                nodes_mod.sync_tunneld_for_fleet(st, ensure_bins=False)
+                            except Exception:
+                                pass
+                    _apply_xray(_load_store(), xray_only=True)
+                except Exception:
+                    pass
+            threading.Thread(target=_bg_after_node_delete, daemon=True, name="node-delete-apply").start()
         elif action == "user_title":
-            _apply_xray(_load_store(), xray_only=True)
+            threading.Thread(
+                target=lambda: _apply_xray(_load_store(), xray_only=True),
+                daemon=True, name="node-title-apply",
+            ).start()
         return go("/nodes")
 
     # --- outbound / mirror / sync: flip flags under lock, push in background ---

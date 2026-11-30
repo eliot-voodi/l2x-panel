@@ -936,9 +936,15 @@ def render_tunnel_yaml(
     )
 
 
-def sync_tunneld_for_fleet(store: dict) -> dict:
-    """Rewrite tunneld.yaml when fleet UDP profile requires public UDP listen."""
-    bins = ensure_tunnel_binaries(publish_agent=True)
+def sync_tunneld_for_fleet(store: dict, *, ensure_bins: bool = True) -> dict:
+    """Rewrite tunneld.yaml when fleet UDP profile requires public UDP listen.
+
+    ``ensure_bins=False`` — only rewrite yaml + restart (use after node delete so we
+    never block the panel on a GitHub/apt binary download).
+    """
+    bins: dict = {"ok": True, "skipped": True}
+    if ensure_bins:
+        bins = ensure_tunnel_binaries(publish_agent=True)
     bundle = export_tunnel_bundle()
     if not bundle.get("psk") or not bundle.get("token"):
         return {"ok": False, "error": "tunneld.yaml missing psk/token", "skipped": True, "bins": bins}
@@ -948,6 +954,7 @@ def sync_tunneld_for_fleet(store: dict) -> dict:
     if not body:
         return {"ok": False, "error": "render failed", "bins": bins}
     path = Path("/etc/l2x-tunnel/tunneld.yaml")
+    unchanged = False
     try:
         old = path.read_text(encoding="utf-8") if path.exists() else ""
         unchanged = body == old
@@ -2033,6 +2040,88 @@ def sync_all_node_outbounds(store: dict) -> None:
         o for o in (store.get("outbounds_custom") or [])
         if o.get("kind") != "node" or o.get("node_id") in ids
     ]
+
+
+def remove_node_from_store(store: dict, node_id: str) -> dict | None:
+    """Remove a node locally — no SSH / HTTP to the agent (safe when unreachable).
+
+    Cleans ``outbounds_custom``, balancer members, and remaps dangling route /
+    client outbound tags that pointed at this node's exit.
+    Returns the removed node dict (or None).
+    """
+    nodes = ensure_list(store)
+    node = next((n for n in nodes if n.get("id") == node_id), None)
+    if not node:
+        return None
+    tag = node_outbound_tag(node)
+    nodes[:] = [n for n in nodes if n.get("id") != node_id]
+
+    # Drop this node's outbound stub(s)
+    store["outbounds_custom"] = [
+        o for o in (store.get("outbounds_custom") or [])
+        if not (
+            (o.get("kind") == "node" and o.get("node_id") == node_id)
+            or str(o.get("tag") or "") == tag
+        )
+    ]
+    sync_all_node_outbounds(store)
+
+    # Balancer members
+    bals = store.get("balancers") or {}
+    if isinstance(bals, dict):
+        for b in bals.values():
+            if not isinstance(b, dict):
+                continue
+            mem = b.get("members")
+            if isinstance(mem, list) and tag in mem:
+                b["members"] = [m for m in mem if m != tag]
+            fb = str(b.get("fallback") or "").strip()
+            if fb == tag:
+                b["fallback"] = "direct"
+
+    # Routes / clients that targeted this node → direct (avoid dangling tags)
+    for r in store.get("routes") or []:
+        if not isinstance(r, dict):
+            continue
+        if str(r.get("outbound") or r.get("outbound_tag") or "") == tag:
+            r["outbound"] = "direct"
+            r.pop("outbound_tag", None)
+    for c in store.get("clients") or []:
+        if not isinstance(c, dict):
+            continue
+        if str(c.get("outbound") or "") == tag:
+            c["outbound"] = "direct"
+        ats = c.get("allowed_tags")
+        if isinstance(ats, list) and tag in ats:
+            c["allowed_tags"] = [t for t in ats if t != tag]
+
+    # Core snapshots may also list the outbound — scrub members only (light touch)
+    for core in store.get("cores") or []:
+        if not isinstance(core, dict) or core.get("inherit_master"):
+            continue
+        outs = core.get("outbounds_custom")
+        if isinstance(outs, list):
+            core["outbounds_custom"] = [
+                o for o in outs
+                if not (
+                    (isinstance(o, dict) and o.get("kind") == "node" and o.get("node_id") == node_id)
+                    or (isinstance(o, dict) and str(o.get("tag") or "") == tag)
+                )
+            ]
+        bals_c = core.get("balancers")
+        if isinstance(bals_c, dict):
+            for b in bals_c.values():
+                if not isinstance(b, dict):
+                    continue
+                mem = b.get("members")
+                if isinstance(mem, list) and tag in mem:
+                    b["members"] = [m for m in mem if m != tag]
+        for r in core.get("routes") or []:
+            if isinstance(r, dict) and str(r.get("outbound") or r.get("outbound_tag") or "") == tag:
+                r["outbound"] = "direct"
+                r.pop("outbound_tag", None)
+
+    return node
 
 
 def _agent_safe_clients(
