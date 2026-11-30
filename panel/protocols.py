@@ -1638,27 +1638,38 @@ def _endpoint_to_named_outbound(ep: dict, tag: str) -> dict:
 
 
 def _transport_rank(ep: dict) -> tuple:
-    """Ascella-like preference: Reality Vision → HY2 → XHTTP TLS → XHTTP Reality → WS → rest."""
+    """Prefer stable :443 fronts over deprecated path transports.
+
+    Reality Vision → HY2 → RAW/TCP TLS (nginx/Xray front) → gRPC TLS →
+    XHTTP TLS → XHTTP Reality → WS → other Reality → rest.
+
+    WS used to rank above RAW TLS, so Happ JSON profiles showed VLESS/WS
+    first and delay-checked ``/ws`` (nginx 404 without Upgrade) while the
+    working RAW inbound sat unused.
+    """
     proto = str(ep.get("protocol") or "")
     net = str(ep.get("net") or "")
     sec = str(ep.get("security") or "")
     mode = str(ep.get("mode") or "")
     flow = str(ep.get("flow") or "")
     port = int(ep.get("port") or 0)
+    pref443 = 0 if port in (443, 8443) else 1
     if proto == "hysteria" or net == "hysteria":
         return (1, 0, port)
     if net in ("raw", "tcp") and sec == "reality" and flow:
-        # Prefer non-2053 / lower exotic ports after canonical 443/8443
-        pref = 0 if port in (443, 8443) else 1
-        return (0, pref, port)
+        return (0, pref443, port)
+    if net in ("raw", "tcp") and sec == "tls":
+        return (2, pref443, port)
+    if net == "grpc" and sec in ("tls", "reality"):
+        return (3, pref443, port)
     if net == "xhttp" and sec == "tls":
-        return (2, 0 if mode == "packet-up" else 1, port)
+        return (4, 0 if mode == "packet-up" else 1, port)
     if net == "xhttp" and sec == "reality":
-        return (3, 0, port)
-    if net == "ws":
-        return (4, 0, port)
-    if sec == "reality":
         return (5, 0, port)
+    if net == "ws":
+        return (6, 0, port)
+    if sec == "reality":
+        return (7, 0, port)
     return (9, 0, port)
 
 

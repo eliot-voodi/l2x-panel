@@ -773,10 +773,10 @@ def _location(loc: dict) -> str:
             "        grpc_set_header X-Forwarded-For $remote_addr;\n"
             "    }"
         )
-    # ws / httpupgrade
+    # ws / httpupgrade — do not 404 when Upgrade is missing (Happ/JSON delay
+    # checks GET the path and treat 404 as a dead node). Xray answers 4xx.
     return (
         f"    location = {path} {{\n"
-        "        if ($http_upgrade = \"\") { return 404; }\n"
         f"        proxy_pass http://127.0.0.1:{port};\n"
         "        proxy_http_version 1.1;\n"
         "        proxy_set_header Upgrade $http_upgrade;\n"
@@ -820,7 +820,6 @@ def _location_user_path(loc: dict) -> str:
         return ""
     return (
         f"    location ~ {re_pat} {{\n"
-        "        if ($http_upgrade = \"\") { return 404; }\n"
         f"        rewrite ^ {path} break;\n"
         f"        proxy_pass http://127.0.0.1:{port};\n"
         "        proxy_http_version 1.1;\n"
