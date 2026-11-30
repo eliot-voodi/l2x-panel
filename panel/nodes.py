@@ -2672,7 +2672,7 @@ def build_payload(store: dict, node: dict, build_config) -> dict:
         inbounds = remap_inbounds_for_host(
             inbounds,
             new_host=node_dom,
-            old_hosts=master_public_domains(store),
+            old_hosts=fleet_public_domains(store),
         )
     # Ensure bridge inbound exists on agent when used as outbound
     if bridge_on:
@@ -4442,6 +4442,18 @@ def master_public_domains(store: dict) -> set[str]:
     return out
 
 
+def fleet_public_domains(store: dict) -> set[str]:
+    """Master + every node's public hostname — rewrite these to the target node domain."""
+    out = master_public_domains(store)
+    for n in store.get("nodes") or []:
+        if not isinstance(n, dict):
+            continue
+        d = node_public_domain(n)
+        if d:
+            out.add(d)
+    return out
+
+
 def remap_inbounds_for_host(
     inbounds: list | None,
     *,
@@ -4463,12 +4475,38 @@ def remap_inbounds_for_host(
         sh = _normalize_domain(ib.get("share_host") or "")
         if sh and sh != new_host:
             old.add(sh)
+        stream = ib.get("stream") if isinstance(ib.get("stream"), dict) else {}
+        for key in ("ws", "httpupgrade", "xhttp", "splithttp"):
+            cfg = stream.get(key)
+            if isinstance(cfg, dict):
+                h = _normalize_domain(cfg.get("host") or "")
+                if h and h != new_host:
+                    old.add(h)
+        grpc = stream.get("grpc")
+        if isinstance(grpc, dict):
+            h = _normalize_domain(grpc.get("authority") or "")
+            if h and h != new_host:
+                old.add(h)
+        for key in ("raw", "tcp"):
+            cfg = stream.get(key)
+            if isinstance(cfg, dict):
+                for p in str(cfg.get("http_host") or "").split(","):
+                    h = _normalize_domain(p.strip())
+                    if h and h != new_host:
+                        old.add(h)
     old.discard("")
     old.discard(new_host)
 
     def _swap(val: str) -> str:
         dn = _normalize_domain(val)
         return new_host if dn and dn in old else val
+
+    def _fill(val: str) -> str:
+        """Empty or another panel/node host → this node. Keep camouflage (ya.ru, …)."""
+        raw = str(val or "").strip()
+        if not raw:
+            return new_host
+        return _swap(raw)
 
     out = json.loads(json.dumps(inbounds or []))
     for ib in out:
@@ -4481,7 +4519,9 @@ def remap_inbounds_for_host(
             continue
         tls = stream.get("tls")
         if isinstance(tls, dict):
-            if tls.get("server_name"):
+            if (stream.get("security") or "none") == "tls":
+                tls["server_name"] = _fill(str(tls.get("server_name") or ""))
+            elif tls.get("server_name"):
                 tls["server_name"] = _swap(str(tls.get("server_name") or ""))
             # Absolute cert paths often embed the master domain
             # (/etc/l2xpanel/certs/msk.ro0t.dev.crt) — rewrite for the node or nginx -t fails.
@@ -4513,16 +4553,19 @@ def remap_inbounds_for_host(
                     reality["dest"] = f"{new_host}:{port or '443'}"
         for key in ("ws", "httpupgrade", "xhttp", "splithttp"):
             cfg = stream.get(key)
-            if isinstance(cfg, dict) and cfg.get("host"):
-                cfg["host"] = _swap(str(cfg.get("host") or ""))
+            if isinstance(cfg, dict):
+                cfg["host"] = _fill(str(cfg.get("host") or ""))
         for key in ("raw", "tcp"):
             cfg = stream.get(key)
-            if isinstance(cfg, dict) and cfg.get("http_host"):
+            if isinstance(cfg, dict):
                 parts = [p.strip() for p in str(cfg.get("http_host") or "").split(",")]
-                cfg["http_host"] = ",".join(_swap(p) if p else p for p in parts)
+                if any(parts):
+                    cfg["http_host"] = ",".join(_fill(p) if p else p for p in parts)
+                elif (cfg.get("header") or "none") == "http":
+                    cfg["http_host"] = new_host
         grpc = stream.get("grpc")
-        if isinstance(grpc, dict) and grpc.get("authority"):
-            grpc["authority"] = _swap(str(grpc.get("authority") or ""))
+        if isinstance(grpc, dict):
+            grpc["authority"] = _fill(str(grpc.get("authority") or ""))
         for ep in ib.get("external_proxies") or []:
             if not isinstance(ep, dict) or not ep.get("address"):
                 continue

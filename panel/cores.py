@@ -704,6 +704,21 @@ def nodes_for_core(store: dict, core_id: str) -> list[dict]:
     return [n for n in (store.get("nodes") or []) if isinstance(n, dict) and n.get("core_id") == cid]
 
 
+def core_node_domain(store: dict, core_id: str) -> str:
+    """Public hostname of the first enabled node on this core (for lint / placeholders)."""
+    try:
+        import nodes as nodes_mod
+    except Exception:
+        return ""
+    for n in nodes_for_core(store, core_id):
+        if not isinstance(n, dict) or not n.get("enabled", True):
+            continue
+        d = nodes_mod.node_public_domain(n)
+        if d:
+            return d
+    return ""
+
+
 def config_json_text(core: dict) -> str:
     cfg = core.get("config") if isinstance(core.get("config"), dict) else {}
     if not cfg:

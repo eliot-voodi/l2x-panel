@@ -650,12 +650,29 @@ def _cores_scope_ctx(request: Request) -> dict:
     cores = list(store.get("cores") or [])
     cid = str(request.session.get(cores_mod.EDIT_CORE_SESSION) or "").strip()
     active = cores_mod.core_by_id(store, cid) if cid else None
+    node_dom = cores_mod.core_node_domain(store, cid) if cid else ""
     return {
         "cores_list": cores,
         "active_core_id": (active or {}).get("id") or "",
         "active_core_name": (active or {}).get("name") or "",
         "core_scope_master": not bool(active),
+        "core_node_domain": node_dom,
     }
+
+
+def _lint_store(request: Request) -> dict:
+    """Inbound lint/check against this core's slices and the assigned node domain."""
+    store = deepcopy(_config_store(request))
+    cid = str(request.session.get(cores_mod.EDIT_CORE_SESSION) or _EDIT_CORE_CV.get() or "").strip()
+    host = cores_mod.core_node_domain(store, cid) if cid else ""
+    if not host:
+        return store
+    settings = dict(store.get("settings") or {})
+    panel = dict(settings.get("panel") or {})
+    panel["public_host"] = host
+    settings["panel"] = panel
+    store["settings"] = settings
+    return store
 
 
 # Inbounds / Outbounds / Routing / Balancers live under Cores (not main sidebar).
@@ -3954,12 +3971,18 @@ def _inbound_form_to_model(form, ib: dict) -> str | None:
     xray.ensure_inbound_keys(ib)
     mode = P.front_mode(ib)
     share = ib["share_host"] or front.public_domain({"settings": SETTINGS_CACHE}) or public_host()
+    cid = str(_EDIT_CORE_CV.get() or "").strip()
+    if cid:
+        try:
+            share = ib["share_host"] or cores_mod.core_node_domain(_load_store(), cid) or share
+        except Exception:
+            pass
     if mode == "http" and not front.is_domain(share):
         return f"Для {st['network']} задайте публичный домен в Настройках или URL share"
     if P.is_direct(ib) and ib["port"] in front.legacy_sub_ports({"settings": SETTINGS_CACHE}):
         return f"Порт {ib['port']} слушает nginx (старые ссылки подписок) — выберите другой"
-    if mode == "raw" and not front.public_domain({"settings": SETTINGS_CACHE}):
-        return "RAW на :443 работает через публичный домен — задайте его в Настройки → Панель"
+    if mode == "raw" and not (share if cid else front.public_domain({"settings": SETTINGS_CACHE})):
+        return "RAW на :443 работает через публичный домен — задайте его в Настройки → Панель или назначьте ноду ядру"
     if mode == "http" and not front.PATH_RE.match(P.front_http_path(ib)):
         return "Путь/serviceName: только латиница, цифры и /_.~-"
     return None
@@ -3969,7 +3992,7 @@ def _inbound_form_to_model(form, ib: dict) -> str | None:
 async def inbounds_page(request: Request):
     if redir := _require_core_net(request):
         return redir
-    store = _config_store(request)
+    store = _lint_store(request)
     rows = []
     for ib in store["inbounds"]:
         n_clients = sum(1 for c in store["clients"] if ib in xray.client_inbounds(store, c))
@@ -4008,7 +4031,7 @@ async def inbound_check(request: Request):
     if redir := _require(request):
         return JSONResponse({"ok": False, "error": "auth"}, status_code=401)
     form = await request.form()
-    store = deepcopy(_load_store())
+    store = _lint_store(request)
 
     def _run() -> dict:
         ib, issues = _inbound_check_model(store, form)
@@ -4031,7 +4054,7 @@ async def inbound_check(request: Request):
 def inbound_new(request: Request):
     if redir := _require_core_net(request):
         return redir
-    store = _config_store(request)
+    store = _lint_store(request)
     proto = request.query_params.get("protocol") or "vless"
     port = xray.free_inbound_port(store)
     ib = P.default_inbound(proto, port, f"{proto}-{port}")
@@ -4050,7 +4073,7 @@ def inbound_new(request: Request):
 def inbound_edit(ib_id: int, request: Request):
     if redir := _require_core_net(request):
         return redir
-    store = _config_store(request)
+    store = _lint_store(request)
     ib = xray.inbound_by_id(store, ib_id)
     if not ib:
         flash(request, "Inbound не найден", "error")
@@ -4088,14 +4111,15 @@ async def inbound_save(request: Request):
             err = "Такой tag уже есть"
         if not err and any(i is not ib and int(i["port"]) == int(ib["port"]) for i in store["inbounds"]):
             err = f"Порт {ib['port']} уже занят другим inbound"
+        plan_store = _lint_store(request)
+        plan_store["inbounds"] = [i for i in store["inbounds"] if i is not ib] + [ib]
         if not err:
-            others = [i for i in store["inbounds"] if i is not ib]
-            problems = front.plan({"inbounds": [*others, ib]})["problems"]
+            problems = front.plan(plan_store)["problems"]
             mine = [p for p in problems if p.startswith(f"{ib['tag']}:") or ib["share_host"] and p.startswith(ib["share_host"])]
             if mine:
                 err = mine[0]
         if not err:
-            bad = [i for i in inbound_lint.inbound_issues(store, ib) if i["level"] == inbound_lint.ERROR]
+            bad = [i for i in inbound_lint.inbound_issues(plan_store, ib) if i["level"] == inbound_lint.ERROR]
             if bad:
                 err = "Исправьте: " + "; ".join(i["msg"] for i in bad[:3])
         ib_back = _safe_next(form.get("next"), "") or (

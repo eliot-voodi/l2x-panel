@@ -94,10 +94,10 @@
         </select>
       </div>
       <div><label class="f">URL share (домен)</label>
-        <input name="share_host" id="share_host" value="{{ ib.share_host }}" placeholder="{{ public_host }} (публичный домен)">
+        <input name="share_host" id="share_host" value="{{ ib.share_host }}" placeholder="{{ core_node_domain or public_host }}{% if core_node_domain %} (домен ноды){% else %} (публичный домен){% endif %}">
       </div>
     </div>
-    <div class="hint" id="front_hint"></div>
+    <div class="hint" id="front_hint">{% if core_node_domain %}Пустые Host / Authority / URL share подставляются как <b>{{ core_node_domain }}</b> на ноде — не копируйте домен с другого сервера.{% endif %}</div>
     <div class="mt">{{ m.check('enabled', ib.enabled, t('Включён')) }}</div>
     {% if is_new %}
     <div class="mt">{{ m.check('propagate_users', False, 'Раздать всем клиентам / группам') }}</div>
@@ -231,7 +231,7 @@
     <div class="row">
       <div><label class="f">Header</label><select name="raw_header"><option value="none">none</option><option value="http" {% if st.raw.header == 'http' %}selected{% endif %}>http (obfs)</option></select></div>
       <div><label class="f">HTTP Method</label><input name="raw_method" value="{{ st.raw.http_method or 'GET' }}"></div>
-      <div><label class="f">HTTP Host</label><input name="raw_host" value="{{ st.raw.http_host }}"></div>
+      <div><label class="f">HTTP Host</label><input name="raw_host" value="{{ st.raw.http_host }}" placeholder="{{ core_node_domain or '' }}"></div>
       <div><label class="f">HTTP Path</label><input name="raw_path" value="{{ st.raw.http_path }}"></div>
     </div>
     <label class="f">HTTP headers (Key: Value)</label>
@@ -240,7 +240,7 @@
   <div data-net="ws">
     <div class="row">
       <div><label class="f">Path</label><input name="ws_path" value="{{ st.ws.path }}"></div>
-      <div><label class="f">Host</label><input name="ws_host" value="{{ st.ws.host }}"></div>
+      <div><label class="f">Host</label><input name="ws_host" value="{{ st.ws.host }}" placeholder="{{ core_node_domain or '' }}"></div>
       <div><label class="f">Heartbeat, с</label><input name="ws_heartbeat" type="number" min="0" value="{{ st.ws.heartbeat or 10 }}" title="Ping каждые N с — держит одно длинное WS. 0 = 10 с по умолчанию."></div>
     </div>
     <label class="f">Headers (Key: Value)</label>
@@ -250,7 +250,7 @@
   <div data-net="grpc">
     <div class="row">
       <div><label class="f">serviceName</label><input name="grpc_service" value="{{ st.grpc.service_name }}"></div>
-      <div><label class="f">Authority</label><input name="grpc_authority" value="{{ st.grpc.authority or '' }}"></div>
+      <div><label class="f">Authority</label><input name="grpc_authority" value="{{ st.grpc.authority or '' }}" placeholder="{{ core_node_domain or '' }}"></div>
       <div>{{ m.check('grpc_multi', st.grpc.multi_mode, 'multiMode') }}</div>
     </div>
     <div class="row">
@@ -263,7 +263,7 @@
   <div data-net="httpupgrade">
     <div class="row">
       <div><label class="f">Path</label><input name="hu_path" value="{{ st.httpupgrade.path }}"></div>
-      <div><label class="f">Host</label><input name="hu_host" value="{{ st.httpupgrade.host }}"></div>
+      <div><label class="f">Host</label><input name="hu_host" value="{{ st.httpupgrade.host }}" placeholder="{{ core_node_domain or '' }}"></div>
     </div>
     <label class="f">Headers (Key: Value)</label>
     <textarea name="hu_headers" class="mono" rows="2">{{ st.httpupgrade.headers or '' }}</textarea>
@@ -271,7 +271,7 @@
   <div data-net="xhttp">
     <div class="row">
       <div><label class="f">Path</label><input name="xh_path" value="{{ xh.path }}"></div>
-      <div><label class="f">Host</label><input name="xh_host" value="{{ xh.host }}"></div>
+      <div><label class="f">Host</label><input name="xh_host" value="{{ xh.host }}" placeholder="{{ core_node_domain or '' }}"></div>
       <div><label class="f">Mode</label><select name="xh_mode">{% for x in P.XH_MODES %}<option {% if x == (xh.mode or 'auto') %}selected{% endif %}>{{ x }}</option>{% endfor %}</select></div>
     </div>
     <div class="row">
@@ -482,6 +482,7 @@
   var RESERVED = {{ P.RESERVED_PORTS|list|tojson }};
   var HTTP_NETS = {{ P.FRONT_HTTP_NETWORKS|list|tojson }};
   var FRONT_PROTOS = {{ P.FRONT_PROTOCOLS|list|tojson }};
+  var NODE_DOM = {{ (core_node_domain or '')|tojson }};
   function syncFront() {
     var p = document.getElementById('protocol').value;
     var n = document.getElementById('network').value;
@@ -518,6 +519,9 @@
       hint.textContent = (p === 'vless' || p === 'trojan')
         ? 'raw на :443: TLS снимает Xray сертификатом публичного домена, остальное уходит в nginx (один такой inbound).'
         : 'raw без TLS для этого протокола не публикуется через nginx — включите «Напрямую на порт».';
+    }
+    if (NODE_DOM && !direct) {
+      hint.innerHTML += ' Пустые URL share / Host / Authority → домен ноды <code>' + NODE_DOM + '</code>.';
     }
   }
   document.getElementById('share_host').addEventListener('input', syncFront);

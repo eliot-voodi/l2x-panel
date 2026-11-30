@@ -2856,6 +2856,11 @@ def _dial_targets_for_inbound(
     except Exception:
         explicit = str(ib.get("share_host") or "").strip().lower()
 
+    try:
+        fleet_hosts = nodes_mod.fleet_public_domains(store) or set(master_hosts)
+    except Exception:
+        fleet_hosts = set(master_hosts)
+
     cid = _core_id_for_inbound(store, ib)
     nodes = _nodes_for_core_id(store, cid)
     targets: list[tuple[str, dict | None, dict | None]] = []
@@ -2878,7 +2883,7 @@ def _dial_targets_for_inbound(
         remapped = None
         try:
             remapped_list = nodes_mod.remap_inbounds_for_host(
-                [ib], new_host=dom, old_hosts=master_hosts,
+                [ib], new_host=dom, old_hosts=fleet_hosts,
             )
             remapped = remapped_list[0] if remapped_list else None
         except Exception:
@@ -2894,14 +2899,14 @@ def _dial_targets_for_inbound(
 
     # No multi-node dial targets: keep legacy explicit share_host / single-node behaviour
     node = _node_for_inbound_core(store, ib)
-    if explicit and explicit not in master_hosts:
+    if explicit and explicit not in fleet_hosts:
         return [(explicit, None, node)]
     if _subscription_should_dial_node(node):
         dom = nodes_mod.node_public_domain(node) or ""
         if dom and dom not in master_hosts:
             try:
                 remapped_list = nodes_mod.remap_inbounds_for_host(
-                    [ib], new_host=dom, old_hosts=master_hosts,
+                    [ib], new_host=dom, old_hosts=fleet_hosts,
                 )
                 return [(dom, (remapped_list[0] if remapped_list else None), node)]
             except Exception:
@@ -3043,7 +3048,8 @@ def client_endpoints(
                 if remap_to and nodes_mod is not None:
                     try:
                         remapped = nodes_mod.remap_inbounds_for_host(
-                            [ib_base], new_host=remap_to, old_hosts=master_hosts,
+                            [ib_base], new_host=remap_to,
+                            old_hosts=nodes_mod.fleet_public_domains(store) or master_hosts,
                         )
                         if remapped:
                             ib_use = remapped[0]
