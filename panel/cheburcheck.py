@@ -6,6 +6,7 @@ Probe: GET /api/v1/probe/?id=…  (Bearer API token; SSE verdicts include tspu_b
 from __future__ import annotations
 
 import json
+import socket
 import time
 from datetime import datetime, timezone
 from typing import Any
@@ -35,6 +36,10 @@ SOFT_VERDICTS = frozenset({"ok", "uncertain", "whitelist", "cdn_unblocked"})
 # not when a single probe flakes.
 TSPU_MIN_HITS = 3
 TSPU_MIN_RATIO = 0.15
+# Cheburcheck scanners trickle in; do not score until this wait (same as the site UI).
+PROBE_WAIT_SEC = 30.0
+PROBE_MAX_SEC = 180.0
+PROBE_IDLE_SEC = 20.0
 
 
 def default_settings() -> dict:
@@ -124,8 +129,15 @@ def _http_json(url: str, *, headers: dict | None = None, timeout: float = 25.0) 
     return data
 
 
-def _http_sse(url: str, *, headers: dict | None = None, timeout: float = 90.0) -> list[tuple[str, dict]]:
-    """Read named SSE events until event=done or stream ends."""
+def _http_sse(
+    url: str,
+    *,
+    headers: dict | None = None,
+    min_sec: float = PROBE_WAIT_SEC,
+    max_sec: float = PROBE_MAX_SEC,
+    idle_sec: float = PROBE_IDLE_SEC,
+) -> list[tuple[str, dict]]:
+    """Read SSE at least ``min_sec`` (do not stop on early ``done``), up to ``max_sec``."""
     req = Request(
         url,
         headers={
@@ -135,12 +147,24 @@ def _http_sse(url: str, *, headers: dict | None = None, timeout: float = 90.0) -
         },
     )
     events: list[tuple[str, dict]] = []
-    with urlopen(req, timeout=timeout) as resp:
+    started = time.monotonic()
+    with urlopen(req, timeout=idle_sec) as resp:
         event_name = "message"
         data_lines: list[str] = []
         while True:
-            line = resp.readline()
+            elapsed = time.monotonic() - started
+            if elapsed >= max_sec:
+                break
+            try:
+                line = resp.readline()
+            except (TimeoutError, socket.timeout, OSError):
+                if elapsed >= min_sec:
+                    break
+                continue
             if not line:
+                remain = min_sec - (time.monotonic() - started)
+                if remain > 0:
+                    time.sleep(remain)
                 break
             try:
                 text = line.decode("utf-8", "replace").rstrip("\r\n")
@@ -164,9 +188,13 @@ def _http_sse(url: str, *, headers: dict | None = None, timeout: float = 90.0) -
                 if not isinstance(obj, dict):
                     obj = {"value": obj}
                 events.append((event_name, obj))
-                if event_name == "done":
+                # Early ``done`` is often cached/incomplete — keep listening until min_sec.
+                if event_name == "done" and (time.monotonic() - started) >= min_sec:
                     break
                 event_name = "message"
+    remain = min_sec - (time.monotonic() - started)
+    if remain > 0:
+        time.sleep(remain)
     return events
 
 
@@ -243,8 +271,8 @@ def _probe_blocked(counts: dict[str, int]) -> bool:
     return False
 
 
-def probe_dynamic(check_id: str, api_token: str, *, timeout: float = 180.0) -> dict[str, Any]:
-    """GET /probe/?id=… — needs Bearer token. Aggregates SSE verdicts."""
+def probe_dynamic(check_id: str, api_token: str, *, timeout: float = PROBE_MAX_SEC) -> dict[str, Any]:
+    """GET /probe/?id=… — needs Bearer token. Aggregates SSE verdicts after ≥30s."""
     token = (api_token or "").strip()
     cid = (check_id or "").strip()
     if not token:
@@ -256,7 +284,8 @@ def probe_dynamic(check_id: str, api_token: str, *, timeout: float = 180.0) -> d
         events = _http_sse(
             url,
             headers={"Authorization": f"Bearer {token}"},
-            timeout=timeout,
+            min_sec=PROBE_WAIT_SEC,
+            max_sec=float(timeout or PROBE_MAX_SEC),
         )
     except HTTPError as exc:
         body = ""
@@ -271,11 +300,14 @@ def probe_dynamic(check_id: str, api_token: str, *, timeout: float = 180.0) -> d
     verdicts: list[str] = []
     results = 0
     n_tspu = n_sni = n_dns = n_cdn = n_ok = 0
-    for name, obj in events:
-        if name not in ("result", "message"):
-            continue
-        if not isinstance(obj, dict):
-            continue
+    scored = [
+        (name, obj) for name, obj in events
+        if name in ("result", "message") and isinstance(obj, dict)
+    ]
+    live = [(n, o) for n, o in scored if not o.get("cached")]
+    if live:
+        scored = live
+    for name, obj in scored:
         got = _verdicts_from_probe_obj(obj)
         if not got and "probe_id" not in obj:
             continue
