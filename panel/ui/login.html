@@ -13,7 +13,8 @@
 {% endblock %}
 {% block bare %}
 <div class="auth">
-  <form class="card auth-card" method="post" action="{{ bp }}/login" autocomplete="on">
+  <form class="card auth-card" method="post" action="{{ bp }}/login" autocomplete="on" data-nav="full">
+    {% if csrf_token %}<input type="hidden" name="csrf_token" value="{{ csrf_token }}">{% endif %}
     <div class="brand"><div class="logo">L2X</div>{{ app_name }}</div>
     {% if error %}<div class="err">{{ error }}</div>{% endif %}
     <label class="f">{{ t('Логин') }} <span class="req">*</span></label>

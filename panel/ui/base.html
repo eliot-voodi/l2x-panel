@@ -306,6 +306,7 @@
 <script>setTimeout(function () { var t = document.getElementById('toast'); if (t) t.remove(); }, 7000);</script>
 {% endif %}
 <script>
+  window.BP = {{ bp|tojson }};
   (function () {
     var meta = document.querySelector('meta[name="csrf-token"]');
     var tok = meta ? meta.getAttribute('content') : '';
@@ -363,6 +364,48 @@
   function closeNav() { setNav(false); }
   document.addEventListener('keydown', function (e) { if (e.key === 'Escape') closeNav(); });
   window.addEventListener('resize', function () { if (window.innerWidth > 860) closeNav(); });
+  /* Toggle / delete / reset: stay on page via fetch (no jump to 303 URL). */
+  document.addEventListener('submit', function (e) {
+    var form = e.target;
+    if (!form || form.tagName !== 'FORM') return;
+    if (form.getAttribute('data-nav') === 'full') return;
+    var method = (form.getAttribute('method') || 'get').toLowerCase();
+    if (method !== 'post') return;
+    var submitter = e.submitter || document.activeElement;
+    var action = '';
+    if (submitter && submitter.form === form) {
+      action = submitter.getAttribute('formaction') || '';
+    }
+    if (!action) action = form.getAttribute('action') || '';
+    var path = (action || '').split('?')[0];
+    if (/subjson/i.test(path)) return;
+    var local = form.getAttribute('data-local') === '1'
+      || (submitter && submitter.getAttribute && submitter.getAttribute('data-local') === '1');
+    if (!local && !/(^|\/)(toggle|sub|up|down|delete|enable|disable|from-node|reset|clear_ips|clear_hwids|regen_sub|regen_uuid)(\/|$)/i.test(path)
+        && !/\/(panel\/)?(inbounds|outbounds|routing|clients|nodes|groups|cores)\/[^/]+\/(toggle|delete|sub|up|down|reset)/i.test(path)
+        && !/\/cores\/[^/]+\/panel\/(inbounds|outbounds|routing)\/(toggle|delete|sub|up|down)/i.test(path)) {
+      return;
+    }
+    e.preventDefault();
+    var btn = (submitter && submitter.tagName === 'BUTTON') ? submitter
+      : form.querySelector('button:not([disabled]), input[type=submit]');
+    if (btn) btn.disabled = true;
+    var fd = new FormData(form, submitter || undefined);
+    var url = action || window.location.href;
+    fetch(url, { method: 'POST', body: fd, credentials: 'same-origin', redirect: 'manual' })
+      .then(function (r) {
+        if (r.status === 403 || r.status === 401) {
+          window.location.href = (window.BP || '') + '/login';
+          return;
+        }
+        /* Stay on current list URL — ignore Location from 303 (wrong tab / missing bp). */
+        window.location.reload();
+      })
+      .catch(function () {
+        if (btn) btn.disabled = false;
+        alert('Сеть: не удалось выполнить действие. Обновите страницу.');
+      });
+  });
   /* Required fields: highlight + alert if HTML5 validation skipped / empty */
   document.addEventListener('submit', function (e) {
     var form = e.target;

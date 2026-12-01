@@ -770,29 +770,30 @@ def _apply_xray(
             staged = front.stage(store)
             if not staged["ok"]:
                 return {"ok": False, "error": staged["error"], "verified": False}
-        result = xray.apply_config(
-            runtime, xray_only=xray_only, clients_only=prefer_clients_only,
-        )
-        if not result.get("ok"):
-            if not xray_only:
-                front.rollback(staged)
-            if persist:
-                _save_store(store, kind="mutate")
-            return result
-        if xray_only:
-            pass
-        elif hold_front_commit:
-            result = {**result, "_front_staged": staged}
-            if staged.get("problems"):
-                result["warning"] = "; ".join(staged["problems"])
-        else:
-            fr = front.commit(staged, defer_reload_sec=defer_front_reload)
-            if not fr["ok"]:
-                result = {**result, "ok": False, "error": fr["error"]}
-            elif staged.get("problems"):
-                result = {**result, "warning": "; ".join(staged["problems"])}
+    # xray -test / restart must NOT hold STORE_LOCK — login and toggles froze on it.
+    result = xray.apply_config(
+        runtime, xray_only=xray_only, clients_only=prefer_clients_only,
+    )
+    if not result.get("ok"):
+        if not xray_only:
+            front.rollback(staged)
         if persist:
             _save_store(store, kind="mutate")
+        return result
+    if xray_only:
+        pass
+    elif hold_front_commit:
+        result = {**result, "_front_staged": staged}
+        if staged.get("problems"):
+            result["warning"] = "; ".join(staged["problems"])
+    else:
+        fr = front.commit(staged, defer_reload_sec=defer_front_reload)
+        if not fr["ok"]:
+            result = {**result, "ok": False, "error": fr["error"]}
+        elif staged.get("problems"):
+            result = {**result, "warning": "; ".join(staged["problems"])}
+    if persist:
+        _save_store(store, kind="mutate")
     if result.get("ok") and not xray_only:
         direct_ports = [
             int(ib.get("port") or 0) for ib in runtime.get("inbounds") or []
@@ -1122,7 +1123,21 @@ class CsrfMiddleware:
                         end = val.find(b"\r\n")
                         got = val[:end].decode("utf-8", "replace") if end >= 0 else ""
 
-        if path == "/login" or session.get("user"):
+        if path == "/login":
+            # Login: require token only when session already has one (fresh cookie
+            # after GET /login). Empty session → accept and mint (password managers).
+            if session.get("csrf_token"):
+                if not sec.csrf_ok(session, got):
+                    resp = PlainTextResponse("CSRF rejected", status_code=403)
+
+                    async def _empty():
+                        return {"type": "http.request", "body": b"", "more_body": False}
+
+                    await resp(scope, _empty, send)
+                    return
+            else:
+                sec.ensure_csrf(session)
+        elif session.get("user"):
             if not sec.csrf_ok(session, got):
                 resp = PlainTextResponse("CSRF rejected", status_code=403)
 
@@ -3461,19 +3476,28 @@ def login(request: Request, username: str = Form(...), password: str = Form(...)
         fails.append(time.time())
         _login_fail[ip] = fails
         if _bot_settings().get("notify_login"):
-            BOT.send(f"⚠️ Неудачный вход в панель: {username} с {ip}")
+            threading.Thread(
+                target=BOT.send, args=(f"⚠️ Неудачный вход в панель: {username} с {ip}",),
+                daemon=True, name="login-tg",
+            ).start()
         return page(request, "login.html", error="Неверный логин, пароль или код 2FA",
                     totp_enabled=security_cfg.get("totp_enabled"), status_code=401)
     _login_fail.pop(ip, None)
-    hours = _float(_settings()["panel"].get("session_hours"), 12) or 12
+    hours = _float((SETTINGS_CACHE.get("panel") or _settings().get("panel") or {}).get("session_hours"), 12) or 12
     # Rotate session id material on login
     request.session.clear()
     sec.ensure_csrf(request.session)
     request.session["user"] = username
     request.session["exp"] = time.time() + hours * 3600
     if _bot_settings().get("notify_login"):
-        BOT.send(f"🔐 Вход в панель: {username} с {ip}")
-    webhooks.fire(_settings(), "login", {"user": username, "ip": ip})
+        threading.Thread(
+            target=BOT.send, args=(f"🔐 Вход в панель: {username} с {ip}",),
+            daemon=True, name="login-tg",
+        ).start()
+    try:
+        webhooks.fire(_settings(), "login", {"user": username, "ip": ip})
+    except Exception:
+        pass
     return go("/")
 
 
@@ -4220,7 +4244,10 @@ def inbound_action(ib_id: int, action: str, request: Request):
         else:
             flash(request, "Неизвестное действие", "error")
             return go("/inbounds")
-    result = _apply_xray_after_config()
+    if _editing_core():
+        result = {"ok": True, "skipped_core_edit": True}
+    else:
+        result = _apply_xray_bg(name=f"inbound-{action}", xray_only=False)
     _tg_change(f"📥 Inbound <b>{tgbot.escape(tag)}</b>: {what}")
     if result.get("skipped_core_edit"):
         flash(request, f"Inbound {tag}: {action} (в ядре)", "info")
@@ -5180,10 +5207,18 @@ def client_action(email: str, action: str, request: Request):
             flash(request, "Неизвестное действие", "error")
             return go("/clients")
     need_xray = action not in ("regen_sub", "clear_ips", "clear_hwids")
-    result = _apply_xray(_load_store(), clients_only=True) if need_xray else {"ok": True}
-    # Always fan-out user record (enabled/uuid/limits/delete) so nodes stay current
-    if action not in ("clear_ips", "clear_hwids"):
-        _push_clients_after_save("client-action")
+    # Background apply — sync xray -test held STORE_LOCK and froze login/UI.
+    if need_xray:
+        result = _apply_xray_bg(
+            clients_only=True,
+            push_clients=action not in ("clear_ips", "clear_hwids"),
+            push_reason="client-action",
+            name=f"client-{action}",
+        )
+    else:
+        result = {"ok": True}
+        if action not in ("clear_ips", "clear_hwids"):
+            _push_clients_after_save("client-action")
     _tg_change(f"👤 Клиент <b>{tgbot.escape(email)}</b>: {what}")
     flash(request, *_ok_msg(f"{email}: {action}", result))
     if action == "delete":
@@ -6094,7 +6129,13 @@ def outbound_action(tag: str, action: str, request: Request):
         _tg_change(f"📤 Outbound <b>{tgbot.escape(tag)}</b>: в подписке вкл/выкл")
         flash(request, f"{tag}: sub", "info")
         return go(ob_back)
-    xr = _apply_xray_after_config(xray_only=True) if need_xray else {"ok": True}
+    if need_xray:
+        if _editing_core():
+            xr = {"ok": True, "skipped_core_edit": True}
+        else:
+            xr = _apply_xray_bg(xray_only=True, name=f"outbound-{action}")
+    else:
+        xr = {"ok": True}
     labels = {
         "delete": "удалён", "toggle": "вкл/выкл",
     }
@@ -9620,10 +9661,9 @@ async def cores_panel_action(core_id: str, tab: str, action: str, request: Reque
             flash(request, "Неизвестная вкладка/действие", "error")
             return go(back)
 
-    # Live master Xray: inherit cores edit store slices; default snapshot
-    # (мастер-нода «снимок») still owns the panel's Xray routing.
+    # Do not block the browser on xray -test / restart (that froze login and toggles).
     if apply_live:
-        _apply_xray(_load_store(), xray_only=True)
+        ops.start_job("xray-live", lambda: _apply_xray(_load_store(), xray_only=True))
     return go(back)
 
 
