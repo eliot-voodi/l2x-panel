@@ -744,7 +744,13 @@ def _apply_xray(
     xray_only = bool(xray_only or clients_only)
     ns = (store.get("settings") or {}).get("nodes") or {}
     is_agent = bool(ns.get("agent_enabled") and (ns.get("role") or "") == "agent")
-    runtime = nodes_mod.agent_runtime_store(store) if is_agent else store
+    if is_agent:
+        runtime = nodes_mod.agent_runtime_store(store)
+    else:
+        try:
+            runtime = cores_mod.store_view_for_master(store)
+        except Exception:
+            runtime = store
     with STORE_LOCK:
         xray.ensure_inbounds(runtime)
         staged = {"ok": True, "skipped": True, "changed": False, "problems": [], "error": ""}
@@ -2869,7 +2875,11 @@ def _sync_xray_config() -> None:
             store = _load_store()
             for c in store.get("clients") or []:
                 xray.ensure_client(c)
-            wanted = xray.build_config(store)
+            try:
+                view = cores_mod.store_view_for_master(store) if nodes_mod.is_master(store) else store
+            except Exception:
+                view = store
+            wanted = xray.build_config(view)
         current = json.loads(xray.XRAY_CONFIG.read_text(encoding="utf-8")) if xray.XRAY_CONFIG.exists() else None
         if current != wanted:
             _apply_xray(_load_store())
@@ -9224,6 +9234,9 @@ async def cores_panel_action(core_id: str, tab: str, action: str, request: Reque
         form = {}
     tab = tab if tab in {t[0] for t in CORE_EDITOR_TABS} else "general"
     back = _core_back(core_id, tab)
+    inherit = False
+    apply_live = False
+    target_id = core_id
 
     # edit_core_id: mutate core slices; inherit cores edit master live
     with mutate(edit_core_id="", history_section="cores", history_note=f"panel {tab}/{action}") as store:
@@ -9233,6 +9246,7 @@ async def cores_panel_action(core_id: str, tab: str, action: str, request: Reque
             flash(request, "Ядро не найдено", "error")
             return go("/cores")
         inherit = bool(core.get("inherit_master"))
+        apply_live = inherit or bool(core.get("is_default"))
         target_id = "" if inherit else core_id
         # Cascade is core metadata (not a network slice)
         if tab == "outbounds" and action == "cascade":
@@ -9606,8 +9620,9 @@ async def cores_panel_action(core_id: str, tab: str, action: str, request: Reque
             flash(request, "Неизвестная вкладка/действие", "error")
             return go(back)
 
-    # Master xray only when editing inherit/live master
-    if inherit:
+    # Live master Xray: inherit cores edit store slices; default snapshot
+    # (мастер-нода «снимок») still owns the panel's Xray routing.
+    if apply_live:
         _apply_xray(_load_store(), xray_only=True)
     return go(back)
 
@@ -9677,7 +9692,7 @@ async def cores_apply(core_id: str, request: Request):
                         ok_n += 1
                 except Exception:
                     pass
-            if inherit:
+            if inherit or c0.get("is_default"):
                 xr = _apply_xray(_load_store(), xray_only=True)
                 if not xr.get("ok"):
                     return {"ok": False, "error": xr.get("error") or "xray", "log": f"nodes={ok_n}"}

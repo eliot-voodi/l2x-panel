@@ -3444,6 +3444,9 @@ def _client_rules_from_core_route(r: dict, *, proxy_tags: list[str], balancer_ta
     if not arms:
         if any(k in base for k in ("protocol", "network", "port")):
             arms.append({})
+        elif is_client_bypass_outbound(target):
+            # Catch-all «client» → freedom on the device
+            arms.append({})
         else:
             return []
 
@@ -3453,6 +3456,10 @@ def _client_rules_from_core_route(r: dict, *, proxy_tags: list[str], balancer_ta
         rule = {**base, **arm}
         if tag_base:
             rule["ruleTag"] = tag_base if len(arms) == 1 else f"{tag_base}_{i + 1}"[:64]
+        if is_client_bypass_outbound(target) and not any(
+            k in rule for k in ("domain", "ip", "protocol", "network", "port")
+        ):
+            rule["network"] = "tcp,udp"
         out.append(rule)
     return out
 
@@ -3562,7 +3569,8 @@ def merge_core_routing_into_client_cfg(cfg: dict, core: dict | None) -> dict:
 
     Client JSON shape matches Ascella: LOOP/REROUTE cascade + leastLoad per hop.
     Core panel balancers are **server-side**; do not flatten them into one leastPing selector.
-    Core routes with outbound ``client`` → ``direct`` (bypass VPN on device).
+    With cascade ON, only routes whose outbound is ``client`` go into the phone JSON
+    (device direct). ``node_*`` / ``direct`` / balancers stay on the server.
     """
     if not isinstance(cfg, dict):
         return cfg
@@ -3606,10 +3614,15 @@ def merge_core_routing_into_client_cfg(cfg: dict, core: dict | None) -> dict:
     }
 
     old_rules = [r for r in (routing.get("rules") or []) if isinstance(r, dict)]
+    cascade = True if not isinstance(core, dict) else bool(core.get("cascade", True))
     core_rules: list[dict] = []
     if isinstance(core, dict):
         for r in core.get("routes") or []:
             if not isinstance(r, dict):
+                continue
+            tgt = normalize_outbound_tag(r.get("outbound") or r.get("outbound_tag") or "")
+            if cascade and not is_client_bypass_outbound(tgt):
+                # Server-side exit (node_*, direct, balancer…) — not in the phone JSON
                 continue
             core_rules.extend(
                 _client_rules_from_core_route(r, proxy_tags=proxy_tags, balancer_tags=bal_tags)
@@ -3982,6 +3995,10 @@ def _rule_from_route(store: dict, r: dict, *, known_outbounds: set[str] | None =
         if tag_base:
             rule["ruleTag"] = tag_base if len(arms) == 1 else f"{tag_base}_{i + 1}"[:64]
         if any(k in rule for k in keys):
+            out.append(rule)
+        elif i == 0:
+            # Catch-all panel route (e.g. proxy → node_praga) — first match before final direct.
+            rule.setdefault("network", "tcp,udp")
             out.append(rule)
     return out
 

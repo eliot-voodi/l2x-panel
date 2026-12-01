@@ -351,6 +351,29 @@ def merge_core_xray_settings(core: dict) -> dict:
     return xs
 
 
+def default_core(store: dict) -> dict | None:
+    """The is_default core (master-node profile), if any."""
+    ensure_cores(store)
+    cores = [c for c in (store.get("cores") or []) if isinstance(c, dict)]
+    for c in cores:
+        if c.get("is_default"):
+            return c
+    return cores[0] if cores else None
+
+
+def store_view_for_master(store: dict) -> dict:
+    """Live master Xray: default snapshot core slices, else the store itself.
+
+    A default core marked «снимок» (not inherit_master) keeps routes/outbounds
+    on the core object. Building Xray from the raw store would ignore them and
+    fall through to freedom/direct — cascade server routing would never run.
+    """
+    core = default_core(store)
+    if core and not core.get("inherit_master"):
+        return store_view_for_node(store, {"core_id": core.get("id"), "id": "_master"})
+    return store
+
+
 def store_view_for_node(store: dict, node: dict) -> dict:
     """View of store with config slices from the node's core (for build_payload)."""
     core = core_for_node(store, node)
