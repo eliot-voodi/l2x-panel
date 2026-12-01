@@ -240,12 +240,15 @@
             <td class="mono"><b>{{ o.tag }}</b>{% if o.remark %}<div class="dim small">{{ o.remark }}</div>{% endif %}</td>
             <td><span class="badge">{{ o.kind or (o.config or {}).protocol or 'custom' }}</span>
               {% if o.in_sub %}<span class="badge ok">sub</span>{% endif %}
+              {% if o.kind == 'node' %}<span class="badge">нода</span>{% endif %}
             </td>
             <td>{% if o.enabled is not defined or o.enabled %}<span class="badge ok">on</span>{% else %}<span class="badge">off</span>{% endif %}</td>
             <td>
               <div class="actions" style="justify-content:flex-end">
+                {% if o.kind != 'node' %}
                 <button type="button" class="btn ghost icon js-ob-edit" title="Изменить"
                         data-tag="{{ o.tag }}">{{ ic.icon('edit') }}</button>
+                {% endif %}
                 <form method="post" action="{{ bp }}/cores/{{ core.id }}/panel/outbounds/sub">
                   <input type="hidden" name="tag" value="{{ o.tag }}">
                   <button class="btn ghost icon" title="В подписке">{{ ic.icon('link') }}</button>
@@ -254,11 +257,13 @@
                   <input type="hidden" name="tag" value="{{ o.tag }}">
                   <button class="btn ghost icon" title="Вкл/выкл">{{ ic.icon('power') }}</button>
                 </form>
+                {% if o.kind != 'node' %}
                 <form method="post" action="{{ bp }}/cores/{{ core.id }}/panel/outbounds/delete"
                       onsubmit="return confirm('Удалить {{ o.tag }}?')">
                   <input type="hidden" name="tag" value="{{ o.tag }}">
                   <button class="btn danger icon">{{ ic.icon('trash') }}</button>
                 </form>
+                {% endif %}
               </div>
             </td>
           </tr>
@@ -269,78 +274,7 @@
       </table>
     </div>
   </div>
-  <div class="hint">Custom outbound создаётся выключенным. Затем <b>Применить</b>.</div>
-
-  <div class="card-head" style="margin:1.25rem 0 .75rem">
-    <h3 style="margin:0">Inbound’ы на нодах</h3>
-  </div>
-  <div class="hint" style="margin-bottom:.65rem">
-    Конфиги, которые реально прописаны на узлах (inbound ядра ноды).
-    Исходящий можно выключить: без маршрута и без включённых outbound трафик идёт в <code>direct</code> (выход с самой ноды).
-  </div>
-  <div class="card" style="padding:0">
-    <div class="table-wrap">
-      <table>
-        <thead><tr>
-          <th>Узел</th><th>Inbound</th><th>Протокол</th><th>Host</th><th>На узле</th><th class="right">Исходящий</th>
-        </tr></thead>
-        <tbody>
-        {% for r in node_inbounds or [] %}
-          <tr {% if not r.ib_enabled or not r.enabled %}style="opacity:.55"{% endif %}>
-            <td>
-              <b>{{ r.node_title or r.node_name }}</b>
-              <div class="dim small mono">{{ r.node_name }}{% if r.ob_tag %} · {{ r.ob_tag }}{% endif %}</div>
-              {% if r.core_name %}<div class="dim small">ядро {{ r.core_name }}{% if r.this_core %} · это{% endif %}</div>{% endif %}
-            </td>
-            <td class="mono">
-              {% if r.empty %}<span class="dim">нет inbound</span>
-              {% else %}<b>{{ r.ib_tag }}</b>
-                {% if r.proxy_tag and r.proxy_tag != r.ib_tag %}<div class="dim">{{ r.proxy_tag }}</div>{% endif %}
-                {% if r.ib_enabled %}<span class="badge ok">on</span>{% else %}<span class="badge">off</span>{% endif %}
-              {% endif %}
-            </td>
-            <td class="small">{% if r.empty %}—{% else %}{{ r.protocol or '—' }} :{{ r.port or '—' }}
-              <div class="dim">{{ r.network }}/{{ r.security }}</div>{% endif %}</td>
-            <td class="small mono">{{ r.domain or '—' }}</td>
-            <td class="small">
-              {% if r.online == true %}<span class="badge ok">online</span>
-              {% elif r.online == false %}<span class="badge err">offline</span>
-              {% else %}<span class="badge">?</span>{% endif %}
-              {% if r.last_ok %}<span class="badge ok">sync</span>
-              {% elif r.last_error %}<span class="badge err" title="{{ r.last_error }}">err</span>
-              {% else %}<span class="dim">не sync</span>{% endif %}
-              {% if r.last_sync %}<div class="dim" style="font-size:.68rem">{{ r.last_sync }}</div>{% endif %}
-            </td>
-            <td>
-              <div class="actions" style="justify-content:flex-end">
-                {% if r.ob_enabled %}<span class="badge ok">on</span>{% else %}<span class="badge">off</span>{% endif %}
-                {% if r.ob_in_sub %}<span class="badge ok">sub</span>{% endif %}
-                {% if r.direct %}<span class="badge">direct</span>{% endif %}
-                {% if not r.ob_enabled %}
-                <form method="post" action="{{ bp }}/cores/{{ core.id }}/panel/outbounds/from-node">
-                  <input type="hidden" name="node_id" value="{{ r.node_id }}">
-                  <button class="btn sm" type="submit" {% if not r.enabled %}disabled{% endif %}>В исходящие</button>
-                </form>
-                {% else %}
-                <form method="post" action="{{ bp }}/cores/{{ core.id }}/panel/outbounds/toggle">
-                  <input type="hidden" name="tag" value="{{ r.ob_tag }}">
-                  <button class="btn ghost icon" title="Вкл/выкл">{{ ic.icon('power') }}</button>
-                </form>
-                <form method="post" action="{{ bp }}/cores/{{ core.id }}/panel/outbounds/sub">
-                  <input type="hidden" name="tag" value="{{ r.ob_tag }}">
-                  <button class="btn ghost icon" title="В подписке">{{ ic.icon('link') }}</button>
-                </form>
-                {% endif %}
-              </div>
-            </td>
-          </tr>
-        {% else %}
-          <tr><td colspan="6" class="empty">Нет нод — сначала <a href="{{ bp }}/nodes">Узлы</a></td></tr>
-        {% endfor %}
-        </tbody>
-      </table>
-    </div>
-  </div>
+  <div class="hint">Конфиги нод добавляются автоматически <b>выключенными</b> — включайте вручную. Новый custom outbound тоже выключен. Затем <b>Применить</b>.</div>
 </section>
 
 {# ===================== ROUTING ===================== #}
@@ -452,24 +386,17 @@
         <option value="none" {% if b.fallback == 'none' %}selected{% endif %}>none</option>
         <option value="direct" {% if b.fallback == 'direct' or not b.fallback %}selected{% endif %}>direct</option>
         <option value="block" {% if b.fallback == 'block' %}selected{% endif %}>block</option>
-        {% for o in balancer_choices or [] %}
-        <option value="{{ o.tag }}" {% if b.fallback == o.tag %}selected{% endif %}>{{ o.label or o.tag }}</option>
+        {% for o in preview_outbounds %}
+        <option value="{{ o.tag }}" {% if b.fallback == o.tag %}selected{% endif %}>{{ o.tag }}</option>
         {% endfor %}
       </select>
       <label class="f">Участники</label>
-      <div class="hint" style="margin:.25rem 0 .45rem">
-        Inbound’ы нод появляются сами, <b>выключенные</b>, пока не отметите.
-        Пустой список в сохранённых участниках = все (пока не сохраните выбор).
-      </div>
-      <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:.1rem .5rem">
-        {% for o in balancer_choices or [] %}
+      <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:.1rem .5rem">
+        {% for o in preview_outbounds %}
           <label class="check small"><input type="checkbox" name="members" value="{{ o.tag }}"
-            {% if b.members and o.tag in b.members %}checked{% endif %}>
-            {{ o.label or o.tag }}
-            <span class="dim">{{ o.kind }}</span>
-          </label>
+            {% if not b.members or o.tag in b.members %}checked{% endif %}>{{ o.tag }}</label>
         {% else %}
-          <span class="dim small">Нет inbound’ов на нодах и custom outbounds</span>
+          <span class="dim small">Нет custom outbounds</span>
         {% endfor %}
       </div>
       <div class="actions mt"><button class="btn">Сохранить</button></div>

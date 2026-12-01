@@ -9064,9 +9064,6 @@ def core_edit_page(core_id: str, request: Request):
     route_ob_tags = xray.all_outbound_tags(route_store)
     node_ib_rows = nodes_mod.node_inbound_inventory(store, core_id=core_id)
     bal_choices = nodes_mod.balancer_member_choices(store, core_id=core_id)
-    pick_tags = list(dict.fromkeys(
-        list(route_ob_tags) + [str(c.get("tag") or "") for c in bal_choices if c.get("tag")]
-    ))
     return page(
         request, "core_edit.html", active="cores",
         core=core,
@@ -9081,7 +9078,7 @@ def core_edit_page(core_id: str, request: Request):
         core_tab=tab,
         core_tabs=CORE_EDITOR_TABS,
         preview_inbounds=preview_ibs,
-        preview_outbounds=[o for o in preview_outs if o.get("kind") != "node"],
+        preview_outbounds=preview_outs,
         node_inbounds=node_ib_rows,
         balancer_choices=bal_choices,
         preview_routes=list(view.get("routes") or []),
@@ -9089,8 +9086,8 @@ def core_edit_page(core_id: str, request: Request):
         preview_dns=dns,
         preview_xray=xs,
         template_patch_text=patch_text,
-        outbound_tags=pick_tags,
-        outbounds=pick_tags,
+        outbound_tags=route_ob_tags,
+        outbounds=route_ob_tags,
         view_store=route_store,
         store=route_store,
         route_clients=route_clients,

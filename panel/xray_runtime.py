@@ -3355,12 +3355,9 @@ def _client_balancers_from_core(core: dict, proxy_tags: list[str]) -> list[dict]
                 "random": "random",
             }.get(key, "leastPing")
         raw_members = [str(m).strip() for m in (b.get("members") or []) if str(m).strip()]
-        if raw_members:
-            selector = [m for m in raw_members if m in proxy_set]
-        else:
-            selector = list(proxy_tags)
+        selector = [m for m in raw_members if m in proxy_set]
         if not selector:
-            continue
+            selector = list(proxy_tags)
         entry: dict[str, Any] = {
             "tag": tag,
             "selector": selector,
