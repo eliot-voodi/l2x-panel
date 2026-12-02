@@ -1,0 +1,229 @@
+{% extends "base.html" %}
+{% import "_macros.html" as m %}
+{% import "_icons.html" as ic %}
+{% set xs_ = store.xray_settings %}{% set dns = store.dns %}
+{% block title %}Xray · {{ app_name }}{% endblock %}
+{% block page_title %}Xray{% endblock %}
+{% block page_sub %}Ядро {{ xs.version or '?' }} · {{ xs.state }}{% endblock %}
+{% block top_actions %}
+<div class="actions">
+  <span class="badge {% if xs.active %}ok{% else %}err{% endif %}"><span class="dot {% if xs.active %}on{% endif %}"></span> {{ xs.state }}</span>
+  <form method="post" action="{{ bp }}/xray/control/restart?next=/xray?tab={{ tab }}"><button class="btn ghost sm">{{ ic.icon('refresh') }}{{ t('Перезапустить') }}</button></form>
+  {% if xs.active %}<form method="post" action="{{ bp }}/xray/control/stop?next=/xray?tab={{ tab }}" onsubmit="return confirm('Остановить Xray?')"><button class="btn danger sm">{{ t('Остановить') }}</button></form>
+  {% else %}<form method="post" action="{{ bp }}/xray/control/start?next=/xray?tab={{ tab }}"><button class="btn sm">{{ t('Запустить') }}</button></form>{% endif %}
+  <form method="post" action="{{ bp }}/xray/apply"><button class="btn sm">{{ t('Применить') }} конфиг</button></form>
+</div>
+{% endblock %}
+{% block content %}
+{% include "_core_scope.html" %}
+<div class="tabs">
+  {% for k, l in [('general', 'Общие'), ('dns', 'DNS'), ('reverse', 'Reverse'), ('template', t('Шаблон')), ('geo', 'Geo'), ('core', t('Ядро'))] %}
+  <a href="?tab={{ k }}" class="{% if tab == k %}active{% endif %}">{{ l }}</a>
+  {% endfor %}
+</div>
+
+{% if tab == 'general' %}
+<form class="card" method="post" action="{{ bp }}/xray/settings" style="max-width:640px" id="xray-general-form">
+  <input type="hidden" name="section" value="general">
+  {% set logs_off = (xs_.log_level == 'none') and (not xs_.access_log) and (not xs_.dns_log) %}
+  <div>{{ m.check('disable_logs', logs_off, 'Отключить логи Xray') }}</div>
+  <div class="hint">Полностью гасит journal/error (loglevel=none) и access/DNS-логи. Меньше диск I/O и шума; для диагностики снимите галку.</div>
+  <label class="f mt">Уровень логов</label>
+  <select name="log_level" id="xray-log-level" {% if logs_off %}disabled{% endif %}>{% for l in ('debug', 'info', 'warning', 'error', 'none') %}<option {% if xs_.log_level == l %}selected{% endif %}>{{ l }}</option>{% endfor %}</select>
+  <div class="mt">{{ m.check('access_log', xs_.access_log, 'Access log (/var/log/xray/access.log) — нужен для просмотра посещений') }}</div>
+  <div>{{ m.check('dns_log', xs_.dns_log, 'DNS log') }}</div>
+  <div class="actions mt"><button class="btn">{{ t('Сохранить') }}</button></div>
+</form>
+<script>
+(function () {
+  var form = document.getElementById('xray-general-form');
+  if (!form) return;
+  var dis = form.querySelector('[name="disable_logs"]');
+  var lvl = form.querySelector('[name="log_level"]');
+  var acc = form.querySelector('[name="access_log"]');
+  var dns = form.querySelector('[name="dns_log"]');
+  function sync() {
+    var off = dis && dis.checked;
+    if (lvl) {
+      lvl.disabled = !!off;
+      if (off) lvl.value = 'none';
+    }
+    if (off) {
+      if (acc) acc.checked = false;
+      if (dns) dns.checked = false;
+    }
+    if (acc) acc.disabled = !!off;
+    if (dns) dns.disabled = !!off;
+  }
+  if (dis) dis.addEventListener('change', sync);
+  form.addEventListener('submit', function () {
+    if (lvl && lvl.disabled) lvl.disabled = false;
+    if (acc && acc.disabled) acc.disabled = false;
+    if (dns && dns.disabled) dns.disabled = false;
+    if (dis && dis.checked) {
+      if (lvl) lvl.value = 'none';
+      if (acc) acc.checked = false;
+      if (dns) dns.checked = false;
+    }
+  });
+  sync();
+})();
+</script>
+
+{% elif tab == 'dns' %}
+<form class="card" method="post" action="{{ bp }}/xray/settings">
+  <input type="hidden" name="section" value="dns">
+  {{ m.check('enabled', dns.enabled, 'Встроенный DNS Xray') }}
+  <div class="row">
+    <div><label class="f">Серверы (по строке)</label><textarea name="servers" class="mono" rows="5" placeholder="https+local://1.1.1.1/dns-query&#10;8.8.8.8&#10;localhost">{{ dns.servers|join('\n') }}</textarea></div>
+    <div><label class="f">Hosts (domain = ip)</label><textarea name="hosts" class="mono" rows="5" placeholder="domain:example.com = 1.2.3.4">{%- for k, v in dns.hosts.items() -%}
+{{ k }} = {{ v }}
+{% endfor %}</textarea></div>
+  </div>
+  <div class="row">
+    <div><label class="f">queryStrategy</label><select name="query_strategy">{% for q in ('UseIP', 'UseIPv4', 'UseIPv6') %}<option {% if dns.query_strategy == q %}selected{% endif %}>{{ q }}</option>{% endfor %}</select></div>
+    <div>{{ m.check('disable_cache', dns.disable_cache, 'disableCache') }}</div>
+  </div>
+  <h3 class="mt">FakeDNS</h3>
+  {{ m.check('fakedns', dns.fakedns.enabled, 'Включить FakeDNS') }}
+  <div class="row">
+    <div><label class="f">Пул</label><input name="fake_pool" value="{{ dns.fakedns.pool }}"></div>
+    <div><label class="f">Размер</label><input name="fake_size" type="number" value="{{ dns.fakedns.size }}"></div>
+  </div>
+  <div class="hint">Для FakeDNS включите sniffing «fakedns» в нужных inbounds.</div>
+  <div class="actions mt"><button class="btn">{{ t('Сохранить') }}</button></div>
+</form>
+
+{% elif tab == 'reverse' %}
+<form class="card" method="post" action="{{ bp }}/xray/settings">
+  <input type="hidden" name="section" value="reverse">
+  <div class="hint">Legacy reverse (bridges/portals) удалён из Xray и больше не генерируется. Reverse теперь работает через <b>VLESS Reverse Proxy</b>: добавьте сервер за NAT в «Ноды» с типом «NAT» — мастер сам создаст скрытый VLESS-вход, а нода станет outbound <code>node_…</code>.</div>
+</form>
+
+{% elif tab == 'template' %}
+<div class="grid g2">
+  <form class="card" method="post" action="{{ bp }}/xray/settings">
+    <input type="hidden" name="section" value="template">
+    <h3>Patch конфигурации</h3>
+    <textarea name="patch" class="mono" rows="22" spellcheck="false" placeholder='{"policy": {"levels": {"0": {"connIdle": 600}}}}'>{{ xs_.template_patch|tojson(indent=2) if xs_.template_patch else '' }}</textarea>
+    <div class="hint">JSON глубоко сливается поверх сгенерированного конфига (списки заменяются целиком). Перед применением конфиг проверяется <code>xray -test</code>.</div>
+    <div class="actions mt"><button class="btn">{{ t('Сохранить') }} и проверить</button></div>
+  </form>
+  <div class="card">
+    <h3>Итоговый config.json</h3>
+    <pre style="max-height:640px">{{ final }}</pre>
+  </div>
+</div>
+
+{% elif tab == 'geo' %}
+<div class="grid g2">
+  <div class="card">
+    <div class="card-head"><h3>GeoIP / GeoSite</h3>
+      <form method="post" action="{{ bp }}/xray/geo/update?next=/xray?tab=geo"><button class="btn sm">{{ ic.icon('download') }}{{ t('Обновить') }}</button></form></div>
+    {% if geo_missing %}<div class="badge err" style="margin-bottom:.6rem">Отсутствуют: {{ geo_missing|join(', ') }}</div>{% endif %}
+    <table><tbody>
+      {% for g in geo %}<tr><td class="mono">{{ g.name }}</td><td class="small">{{ format_traffic(g.size) }}</td><td class="small dim">{{ fmt_ts(g.mtime) }}</td></tr>
+      {% else %}<tr><td class="empty">Файлов нет — нажмите Обновить</td></tr>{% endfor %}
+    </tbody></table>
+    <div class="hint">
+      Базовые <code>geoip.dat</code> / <code>geosite.dat</code> — Loyalsoldier (v2ray-rules-dat).
+      В маршрутах: <code>geoip:ru</code>, <code>geosite:google</code>, доп. пакеты — <code>ext:file.dat:tag</code>.
+      {% if geo_state.last_at %}Обновлено: {{ fmt_dt(geo_state.last_at) }}{% if not geo_state.last_ok %} · <span style="color:var(--danger)">ошибка</span>{% endif %}.{% endif %}
+    </div>
+    <form method="post" action="{{ bp }}/xray/geo/settings?next=/xray?tab=geo" class="mt">
+      {{ m.check('auto', geo_cfg.get('auto', True), 'Автоматически обновлять geo-файлы') }}
+      <div style="max-width:180px"><label class="f">Интервал, ч</label><input name="interval_hours" type="number" min="6" max="720" value="{{ geo_cfg.get('interval_hours', 168) }}"></div>
+      <div class="actions mt"><button class="btn ghost sm">{{ t('Сохранить') }}</button></div>
+    </form>
+    {% if geo_state.last_log %}<details class="mt"><summary class="small" style="cursor:pointer">Лог последнего обновления</summary><pre style="max-height:200px">{{ geo_state.last_log }}</pre></details>{% endif %}
+  </div>
+  <div>
+  <form class="card" method="post" action="{{ bp }}/xray/settings">
+    <input type="hidden" name="section" value="geo_custom">
+    <h3>Свои geo-файлы</h3>
+    <textarea name="geo_custom" class="mono" rows="6" placeholder="geoip_RU.dat | https://github.com/runetfreedom/russia-v2ray-rules-dat/releases/latest/download/geoip.dat">{%- for g in store.settings.geo_custom -%}
+{{ g.name }} | {{ g.url }}
+{% endfor %}</textarea>
+    <div class="hint">name | url — по строке. Скачиваются вместе с основными при «Обновить».</div>
+    <div class="actions mt"><button class="btn">{{ t('Сохранить') }}</button></div>
+  </form>
+  <div class="card">
+    <h3>Готовые пакеты</h3>
+    <div class="actions" style="flex-wrap:wrap">
+      <form method="post" action="{{ bp }}/xray/geo/pack/all?next=/xray?tab=geo"
+            onsubmit="return confirm('Скачать Loyalsoldier + Iran + Russia?')">
+        <button class="btn sm">↓ Все пакеты</button>
+      </form>
+      {% for key, pack in geo_packs.items() %}
+      <form method="post" action="{{ bp }}/xray/geo/pack/{{ key }}?next=/xray?tab=geo"
+            onsubmit="return confirm('Добавить «{{ pack.title }}» и скачать?')">
+        <button class="btn ghost sm" title="{{ pack.hint }}">+ {{ pack.title }}</button>
+      </form>
+      {% endfor %}
+    </div>
+    <div class="hint">После скачивания: <code>ext:geosite_RU.dat:ru</code>, <code>ext:geoip_RU.dat:ru</code>, <code>ext:geosite_IR.dat:ir</code>.</div>
+    <div class="hint mt"><a href="{{ bp }}/cores">← К ядрам</a></div>
+  </div>
+  </div>
+</div>
+{% include "_jobs.html" %}
+
+{% elif tab == 'core' %}
+<div class="grid g2">
+  <div class="card">
+    <div class="card-head"><h3>Обновления Xray</h3>
+      <form method="post" action="{{ bp }}/xray/update/check"><button class="btn ghost sm">{{ ic.icon('refresh') }}Проверить сейчас</button></form></div>
+    <table><tbody>
+      <tr><td class="dim">Установлена</td><td class="mono">{{ xs.version or '?' }}</td></tr>
+      <tr><td class="dim">Последняя на GitHub</td><td class="mono">{{ upd.latest or '—' }}{% if upd.prerelease %} <span class="badge warn">pre-release</span>{% endif %}
+        {% if upd.url %} · <a href="{{ upd.url }}" target="_blank" rel="noopener">релиз</a>{% endif %}</td></tr>
+      <tr><td class="dim">Проверено</td><td class="small">{{ fmt_dt(upd.checked_at) if upd.checked_at else 'ещё не проверялось' }}{% if upd.error %} · <span style="color:var(--danger)">{{ upd.error }}</span>{% endif %}</td></tr>
+    </tbody></table>
+    {% if upd.available %}
+    <form method="post" action="{{ bp }}/xray/update/install" class="mt"
+          onsubmit="return confirm('Обновить Xray {{ xs.version }} → {{ upd.latest }}?\n\nXray перезапустится, клиенты переподключатся. Если текущий конфиг не пройдёт проверку или ядро не стартует — вернётся прежняя версия.')">
+      <input type="hidden" name="version" value="{{ upd.latest }}">
+      <input type="hidden" name="confirm" value="yes">
+      <div class="actions"><button class="btn">{{ ic.icon('download') }}Установить {{ upd.latest }}</button></div>
+    </form>
+    {% if upd.notes %}<details class="mt"><summary class="small" style="cursor:pointer">Список изменений</summary><pre style="max-height:300px">{{ upd.notes }}</pre></details>{% endif %}
+    {% elif upd.latest %}
+    <div class="hint mt">Установлена актуальная версия.</div>
+    {% endif %}
+    <form method="post" action="{{ bp }}/xray/update/settings" class="mt">
+      {{ m.check('auto_check', upd_cfg.get('auto_check', True), 'Автоматически проверять новые версии') }}
+      {{ m.check('include_prerelease', upd_cfg.get('include_prerelease'), 'Учитывать pre-release') }}
+      <div style="max-width:200px"><label class="f">Интервал проверки, ч</label><input name="interval_hours" type="number" min="1" max="168" value="{{ upd_cfg.get('interval_hours', 12) }}"></div>
+      <div class="actions mt"><button class="btn ghost sm">{{ t('Сохранить') }}</button></div>
+      <div class="hint">Панель только уведомляет о релизе (баннер и Telegram, если бот включён). Установка начинается только после вашего подтверждения.</div>
+    </form>
+  </div>
+  <form class="card" method="post" action="{{ bp }}/xray/install" onsubmit="return confirm('Установить выбранную версию Xray? Текущий бинарник будет сохранён как .bak')">
+    <h3>Версия Xray-core</h3>
+    <div class="small muted">Установлена: <b>{{ xs.version or '?' }}</b></div>
+    <label class="f">Версия из GitHub releases</label>
+    <select name="version">
+      {% for v in releases %}<option {% if v.lstrip('v') == xs.version %}selected{% endif %}>{{ v }}</option>{% else %}<option value="">не удалось получить список</option>{% endfor %}
+    </select>
+    <div class="actions mt"><button class="btn">Установить / откатить на выбранную</button></div>
+    <div class="hint">Любой тег = установка или откат. Перед заменой — <code>xray -test</code>; текущий бинарник → <code>xray.bak</code>.</div>
+  </form>
+  <div class="card">
+    <h3>Быстрый откат на предыдущий бинарник</h3>
+    {% set bak = xray_bak if xray_bak is defined else {} %}
+    {% if bak.exists %}
+    <div class="small">Сохранён: <b class="mono">{{ bak.version or '?' }}</b> · <span class="dim">{{ bak.path }}</span></div>
+    <form method="post" action="{{ bp }}/xray/rollback" class="mt"
+          onsubmit="return confirm('Вернуть Xray из .bak ({{ bak.version or "?" }})?\nТекущая {{ xs.version }} сохранится как новый .bak.')">
+      <input type="hidden" name="confirm" value="yes">
+      <input type="hidden" name="version" value="">
+      <div class="actions"><button class="btn danger">Откатить на {{ bak.version or '.bak' }}</button></div>
+    </form>
+    {% else %}
+    <div class="hint">Локального <code>xray.bak</code> ещё нет — он появляется после первой успешной установки/обновления ядра. Для отката выберите версию в списке слева.</div>
+    {% endif %}
+  </div>
+  <div>{% include "_jobs.html" %}</div>
+</div>
+{% endif %}
+{% endblock %}

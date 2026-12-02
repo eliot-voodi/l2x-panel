@@ -1,0 +1,101 @@
+{% extends "base.html" %}
+{% import "_macros.html" as m %}
+{% import "_icons.html" as ic %}
+{% block title %}Ядра · {{ app_name }}{% endblock %}
+{% block page_title %}Ядра{% endblock %}
+{% block page_sub %}Профили Xray для нод (PasarGuard CoreConfig): config, exclude, fallbacks, policy{% endblock %}
+{% block content %}
+
+{% if not is_master %}
+<div class="card"><div class="badge warn">Ядра управляются только на master.</div></div>
+{% else %}
+
+<details class="card">
+  <summary style="cursor:pointer"><b>Как это работает (PasarGuard)</b></summary>
+  <div class="hint mt">
+    <b>Ядро</b> — именованный CoreConfig: срезы панели + <code>exclude_inbound_tags</code>,
+    <code>fallbacks_inbound_tags</code>, JSON <code>config</code>, <code>statsUserOnline</code>.
+    Нода при Sync получает назначенное ядро. SSH-установка через мастер без изменений.
+    Ядро <b>мастер-ноды</b> нельзя удалить.
+  </div>
+</details>
+
+<form class="card" method="post" action="{{ bp }}/cores/add" style="max-width:640px">
+  <h3>Новое ядро</h3>
+  <div class="row">
+    <div style="flex:2"><label class="f">Название <span class="req">*</span></label><input name="name" placeholder="EU Direct / FI Reality" required aria-required="true"></div>
+    <div style="flex:2"><label class="f">Комментарий</label><input name="remark" placeholder="опционально"></div>
+  </div>
+  <div class="mt">{{ m.check('clone_master', True, 'Скопировать текущие настройки с мастера') }}</div>
+  <div class="actions mt"><button class="btn">{{ ic.icon('plus') }} Создать</button></div>
+</form>
+
+<div class="card" style="padding:0">
+  <div class="table-wrap">
+    <table>
+      <thead><tr>
+        <th>Ядро</th><th>Режим</th><th>Состав</th><th>Ноды</th><th class="right">Действия</th>
+      </tr></thead>
+      <tbody>
+      {% for c in items %}
+        {% set s = c.summary or {} %}
+        <tr>
+          <td>
+            <a href="{{ bp }}/cores/{{ c.id }}"><b>{{ c.name }}</b></a>
+            {% if s.is_default %}<span class="badge ok">мастер-нода</span>{% endif %}
+            {% if c.remark %}<div class="dim small">{{ c.remark }}</div>{% endif %}
+            <div class="dim small mono">{{ c.id }}</div>
+          </td>
+          <td>
+            {% if s.inherit_master %}
+            <span class="badge ok">наследует</span>
+            {% else %}
+            <span class="badge warn">снимок</span>
+            {% endif %}
+            <div class="dim small">{{ s.engine or 'xray' }}</div>
+            {% if s.exclude %}<div class="badge warn" title="exclude_inbound_tags">ex {{ s.exclude }}</div>{% endif %}
+            {% if s.has_config %}<div class="badge">JSON</div>{% endif %}
+          </td>
+          <td class="small">
+            <span class="badge">in {{ s.inbounds or 0 }}</span>
+            <span class="badge">out {{ s.outbounds or 0 }}</span>
+            <span class="badge">rt {{ s.routes or 0 }}</span>
+            <span class="badge">bal {{ s.balancers or 0 }}</span>
+          </td>
+          <td>
+            <span class="mono">{{ c.usage or 0 }}</span>
+            {% if c.usage %}
+            <div class="dim small">
+              {% for n in nodes if n.core_id == c.id %}
+              {{ n.name }}{% if not loop.last %}, {% endif %}
+              {% endfor %}
+            </div>
+            {% endif %}
+          </td>
+          <td class="right">
+            <div class="flex" style="gap:.35rem;flex-wrap:wrap;justify-content:flex-end">
+              <a class="btn ghost sm" href="{{ bp }}/cores/{{ c.id }}">Настройки</a>
+              {% if not s.inherit_master %}
+              <form method="post" action="{{ bp }}/cores/{{ c.id }}/edit-mode">
+                <button class="btn sm">Править</button>
+              </form>
+              {% endif %}
+              <form method="post" action="{{ bp }}/cores/{{ c.id }}/duplicate">
+                <button class="btn ghost sm">Копия</button>
+              </form>
+              <form method="post" action="{{ bp }}/cores/{{ c.id }}/delete"
+                    onsubmit="return confirm('Удалить ядро «{{ c.name }}»?')">
+                <button class="btn danger sm" {% if s.is_default or items|length <= 1 %}disabled title="Мастер-ноду / последнее ядро нельзя удалить"{% endif %}>{{ ic.icon('trash') }}</button>
+              </form>
+            </div>
+          </td>
+        </tr>
+      {% else %}
+        <tr><td colspan="5" class="empty">Ядер нет</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endif %}
+{% endblock %}

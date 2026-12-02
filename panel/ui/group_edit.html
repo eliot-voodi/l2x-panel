@@ -1,0 +1,95 @@
+{% extends "base.html" %}
+{% import "_macros.html" as m %}
+{% import "_icons.html" as ic %}
+{% block title %}{{ g.name if not is_new else 'Новая группа' }} · {{ app_name }}{% endblock %}
+{% block page_title %}{% if is_new %}Новая группа{% else %}{{ g.name }}{% endif %}{% endblock %}
+{% block page_sub %}<a href="{{ bp }}/groups">← все группы</a>{% if not is_new %} · клиентов: {{ clients_count }}{% endif %}{% endblock %}
+{% block top_actions %}
+{% if not is_new %}
+<form method="post" action="{{ bp }}/groups/{{ g.id }}/delete" onsubmit="return confirm('Удалить группу?')">
+  <button class="btn danger sm">{{ t('Удалить') }}</button>
+</form>
+{% endif %}
+{% endblock %}
+{% block content %}
+{% set core_mode = list_mode(g, list_key='cores', mode_key='core_mode') %}
+<form method="post" action="{{ bp }}/groups/save">
+  <input type="hidden" name="id" value="{{ '' if is_new else g.id }}">
+  <div class="card">
+    <h3>Профиль</h3>
+    <div class="row">
+      <div><label class="f">Название <span class="req">*</span></label><input name="name" value="{{ g.name }}" required aria-required="true" autofocus placeholder="Free / Premium / …"></div>
+      <div><label class="f">Комментарий</label><input name="comment" value="{{ g.comment or '' }}" placeholder="для себя"></div>
+    </div>
+    <div class="hint">Группа назначает клиентам <b>ядра</b>. Все inbound’ы выбранных ядер попадают в подписку. Маршрутизация — внутри ядер.</div>
+  </div>
+
+  <div class="card">
+    <div class="card-head"><h3>Ядра</h3>
+      <div class="seg"><label class="check" style="margin:0 .4rem"><input type="radio" name="core_mode" value="all" {% if core_mode == 'all' %}checked{% endif %}> все</label>
+        <label class="check" style="margin:0 .4rem"><input type="radio" name="core_mode" value="select" {% if core_mode == 'select' %}checked{% endif %}> выбранные</label></div>
+    </div>
+    <div class="hint">Клиент получит все входящие из выбранных ядер (новые inbound’ы на ядре появляются в подписке автоматически).</div>
+    <div class="flex" style="gap:.4rem;margin-bottom:.6rem">
+      <button type="button" class="btn sm ghost" data-check-all="cores" data-mode="core_mode">Выделить все</button>
+      <button type="button" class="btn sm ghost" data-uncheck-all="cores" data-mode="core_mode">Снять все</button>
+    </div>
+    {% for c in cores or [] %}
+      <label class="check"><input type="checkbox" name="cores" value="{{ c.id }}" {% if core_mode == 'all' or c.id in (g.cores or []) %}checked{% endif %}>
+        <b>{{ c.name or c.id }}</b>
+        {% if c.inherit_master %}<span class="badge ok">мастер</span>{% else %}<span class="badge warn">standalone</span>{% endif %}
+        {% set n_ib = (c.inbounds or [])|length if not c.inherit_master else '—' %}
+        <span class="dim small">inbounds: {{ n_ib }}</span>
+        <span class="dim small mono">{{ c.id }}</span>
+      </label><br>
+    {% else %}<div class="dim">Нет ядер — создайте на странице Ядра</div>{% endfor %}
+  </div>
+
+  <div class="actions"><button class="btn">{{ t('Сохранить') }}</button><a class="btn ghost" href="{{ bp }}/groups">{{ t('Отмена') }}</a></div>
+</form>
+<script>
+(function () {
+  var form = document.querySelector('form[action$="/groups/save"]');
+  function setMode(modeName, value) {
+    if (!form) return;
+    var r = form.querySelector('input[name="' + modeName + '"][value="' + value + '"]');
+    if (r) r.checked = true;
+  }
+  document.querySelectorAll('[data-check-all]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      var name = btn.getAttribute('data-check-all');
+      var mode = btn.getAttribute('data-mode');
+      document.querySelectorAll('input[name="' + name + '"]').forEach(function (c) {
+        c.disabled = false;
+        c.checked = true;
+      });
+      if (mode) setMode(mode, 'select');
+    });
+  });
+  document.querySelectorAll('[data-uncheck-all]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      var name = btn.getAttribute('data-uncheck-all');
+      var mode = btn.getAttribute('data-mode');
+      document.querySelectorAll('input[name="' + name + '"]').forEach(function (c) {
+        if (c.disabled) return;
+        c.checked = false;
+      });
+      if (mode) setMode(mode, 'select');
+    });
+  });
+  if (form) {
+    form.querySelectorAll('input[name="cores"]').forEach(function (c) {
+      c.addEventListener('change', function () { setMode('core_mode', 'select'); });
+    });
+    form.addEventListener('submit', function (e) {
+      var sel = form.querySelector('input[name="core_mode"][value="select"]');
+      var boxes = form.querySelectorAll('input[name="cores"]');
+      if (sel && sel.checked && boxes.length && !Array.prototype.some.call(boxes, function (x) { return x.checked; })) {
+        e.preventDefault();
+        alert('Отметьте хотя бы одно ядро или выберите режим «все»');
+      }
+    });
+  }
+})();
+</script>
+{% endblock %}

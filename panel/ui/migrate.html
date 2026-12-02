@@ -1,0 +1,247 @@
+{% extends "base.html" %}
+{% import "_macros.html" as m %}
+{% import "_icons.html" as ic %}
+{% block title %}Миграция · {{ app_name }}{% endblock %}
+{% block page_title %}Миграция клиентов{% endblock %}
+{% block page_sub %}X-UI · PasarGuard · Remnawave{% endblock %}
+{% block top_actions %}
+<div class="actions">
+  <a class="btn ghost" href="{{ bp }}/clients">{{ ic.icon('users') }}К клиентам</a>
+</div>
+{% endblock %}
+{% block content %}
+<div class="card" style="margin-bottom:1rem">
+  <h3>Что переносится</h3>
+  <div class="hint">Логин клиента, UUID/пароль, <b>токен подписки</b> (ссылка не меняется), лимит трафика, срок,
+  уже потраченный трафик, <b>HWID-лимит и привязанные устройства</b>, даты создания/изменения, Telegram id, заметка,
+  группы (+ inbounds групп → ядра L2X), <b>несколько групп</b> (объединение), шаблоны → группы-пресеты,
+  <b>on_hold → отложенный старт</b>, next-plan → renew, владелец-админ в поле клиента.
+  Не переносятся: usage-логи, трафик по нодам PG, hosts/ноды/inbounds инфраструктуры PG (своя модель L2X).
+  Для <b>x-ui.db</b> ниже выберите: только клиенты / только outbound / только маршруты / всё (включая inbounds).</div>
+  <div class="hint" style="margin-top:.5rem">
+    Токен клиента (последний сегмент URL) сохраняется. Если в старой панели ссылка была вида
+    <code>http://host:2096/&lt;path&gt;/&lt;token&gt;</code>, а здесь стало
+    <code>https://host/sub/&lt;token&gt;</code> — это не другой ключ: отличаются <b>путь</b> и <b>порт</b>.
+    Ниже можно включить совместимость (alias пути + nginx на :2096). Remnawave: <code>/api/sub/&lt;token&gt;</code>.
+  </div>
+</div>
+
+<form method="post" action="{{ bp }}/clients/migrate" enctype="multipart/form-data" class="card">
+  <h3>Источник</h3>
+  <div class="row">
+    <div>
+      <label class="f">Панель</label>
+      <select name="source" id="source">
+        {% for key, label in sources %}
+        <option value="{{ key }}" {% if key == source %}selected{% endif %}>{{ label }}</option>
+        {% endfor %}
+      </select>
+    </div>
+    <div>
+      <label class="f">Режим</label>
+      <select name="mode" id="mode">
+        <option value="api" {% if mode != 'file' %}selected{% endif %}>API (логин / токен)</option>
+        <option value="file" {% if mode == 'file' %}selected{% endif %}>Файл бэкапа / экспорта</option>
+      </select>
+    </div>
+  </div>
+
+  <div id="box-api" style="margin-top:1rem">
+    <div class="row">
+      <div style="flex:1.4"><label class="f">URL панели <span class="req">*</span></label>
+        <input name="url" id="mig_url" value="{{ url or '' }}" placeholder="https://panel.example.com" autocomplete="off">
+      </div>
+      <div><label class="f">Логин</label><input name="username" value="{{ username or '' }}" autocomplete="username"></div>
+      <div><label class="f">Пароль</label><input name="password" type="password" value="" autocomplete="current-password" placeholder="••••••••"></div>
+    </div>
+    <div class="row" style="margin-top:.6rem">
+      <div style="flex:1.2"><label class="f">API token / key</label>
+        <input name="api_token" value="" placeholder="Remnawave Bearer / PasarGuard X-Api-Key (вместо пароля)">
+        <div class="hint">Если заполнено — пароль не обязателен (PasarGuard, Remnawave).</div>
+      </div>
+      <div><label class="f">Web path панели</label>
+        <input name="web_base" value="{{ web_base or '' }}" placeholder="пусто или panel">
+        <div class="hint">Кастомный webBasePath, если не корень.</div>
+      </div>
+    </div>
+    {{ m.check('insecure', insecure, 'Не проверять TLS-сертификат') }}
+  </div>
+
+  <div id="box-file" style="margin-top:1rem;display:none">
+    <label class="f">Файл <span class="req">*</span></label>
+    <input type="file" name="file" id="mig_file" accept=".db,.json,.sql,.zip,.tar,.gz,.tgz,application/octet-stream">
+    <div class="hint">
+      <b>X-UI:</b> SQLite <code>.db</code> (getDb) — клиенты + inbounds/outbounds/routes; или JSON export только клиентов.<br>
+      <b>PasarGuard:</b> backup <code>.zip</code>/<code>.tar.gz</code> (<code>db.sqlite3</code>, <code>db_dump/</code>, <code>pg_dump/db-*.sql</code>), SQL dump или JSON users.
+      Токен подписки в БД не хранится (подписан JWT) — панель берёт <code>jwt.secret_key</code> из бэкапа и принимает уже выданные клиентам ссылки.<br>
+      <b>Remnawave:</b> JSON массив/ответ API с users.
+    </div>
+  </div>
+
+  <h3 style="margin-top:1.4rem">Что переносить</h3>
+  <div class="hint">Из полного <code>x-ui.db</code> / getDb можно перенести только часть. «Всё» = клиенты + inbounds + outbounds + маршруты.</div>
+  <div class="row" style="flex-wrap:wrap;gap:.35rem 1.2rem;margin-top:.5rem">
+    <label class="check"><input type="radio" name="migrate_what" value="clients" {% if migrate_what == 'clients' %}checked{% endif %}> Только клиенты</label>
+    <label class="check"><input type="radio" name="migrate_what" value="outbounds" {% if migrate_what == 'outbounds' %}checked{% endif %}> Только outbound</label>
+    <label class="check"><input type="radio" name="migrate_what" value="routes" {% if migrate_what == 'routes' %}checked{% endif %}> Только маршруты</label>
+    <label class="check"><input type="radio" name="migrate_what" value="all" {% if migrate_what != 'clients' and migrate_what != 'outbounds' and migrate_what != 'routes' %}checked{% endif %}> Всё</label>
+  </div>
+  {% if source_meta and (source_meta.inbounds or source_meta.outbounds or source_meta.routes) %}
+  <div class="hint" style="margin-top:.4rem">В последнем preview:
+    inbounds {{ source_meta.inbounds or 0 }},
+    outbounds {{ source_meta.outbounds or 0 }},
+    routes {{ source_meta.routes or 0 }}</div>
+  {% endif %}
+
+  <h3 style="margin-top:1.4rem">Группа</h3>
+  <div class="hint">
+    Клиенты назначаются в <b>группы</b> (ядра внутри группы настраиваются отдельно).
+    <b>PasarGuard:</b> порядок — группы (+ inbounds→ядра) → шаблоны → пользователи → назначение групп.
+    Если у группы в PG есть <code>inbounds_groups_association</code>, L2X подставит ядра, покрывающие эти tag’и
+    (если такие inbound’ы уже есть на панели). Несколько групп на пользователя → объединённая группа.
+    В preview должно быть «связей user↔group» &gt; 0 — иначе перезалийте полный SQL/zip бэкап.
+    Ниже — fallback-группа, если у клиента в источнике группы нет.
+  </div>
+  <label class="f" style="margin-top:.5rem">Fallback-группа L2X</label>
+  <select name="group_id" style="max-width:360px">
+    <option value="">— без группы —</option>
+    {% for g in groups or [] %}
+    <option value="{{ g.id }}" {% if selected_group_id == g.id %}selected{% endif %}>{{ g.name }}</option>
+    {% endfor %}
+  </select>
+  {% if source_meta and source_meta.groups %}
+  <div class="hint" style="margin-top:.5rem">В источнике групп: <b>{{ source_meta.groups|length }}</b>
+    — {% for g in source_meta.groups[:12] %}{{ g.name }}{% if not loop.last %}, {% endif %}{% endfor %}{% if source_meta.groups|length > 12 %}…{% endif %}
+    {% if source_meta.group_inbound_links %} · inbound↔group: <b>{{ source_meta.group_inbound_links }}</b>{% endif %}
+    {% if source_meta.templates_count %} · шаблонов: <b>{{ source_meta.templates_count }}</b>{% endif %}
+    {% if source_meta.on_hold_users %} · on_hold: <b>{{ source_meta.on_hold_users }}</b>{% endif %}
+    {% if source_meta.next_plan_users %} · next-plan: <b>{{ source_meta.next_plan_users }}</b>{% endif %}
+  </div>
+  {% endif %}
+  <div style="margin-top:.8rem">
+    {{ m.check('update_existing', update_existing, 'Обновить существующих (трафик / sub_token / лимиты / группа) — иначе пропуск') }}
+  </div>
+
+  <h3 style="margin-top:1.4rem">Старые ссылки (путь / порт)</h3>
+  <div class="hint">Пример: из ссылки <code>http://…:2096/zdgdjmy3kho5i6qg/oyyse3e3oy3tu9bf</code> путь =
+    <code>zdgdjmy3kho5i6qg</code>, порт = <code>2096</code>, токен = <code>oyyse3e3oy3tu9bf</code> (уже в клиенте).</div>
+  <div class="row">
+    <div><label class="f">Старый sub path</label>
+      <input name="legacy_path" value="{{ legacy_path or '' }}" placeholder="zdgdjmy3kho5i6qg" pattern="[A-Za-z0-9_-]*">
+    </div>
+    <div style="max-width:160px"><label class="f">Старый порт</label>
+      <input name="legacy_port" type="number" min="1" max="65535" value="{{ legacy_port or '' }}" placeholder="2096">
+    </div>
+  </div>
+  {{ m.check('apply_legacy', apply_legacy, 'Включить совместимость: alias пути + nginx HTTP на этом порту (и открыть в iptables)') }}
+
+  <div class="actions" style="margin-top:1.2rem">
+    <button class="btn ghost" type="submit" name="action" value="preview">Проверить</button>
+    <button class="btn" type="submit" name="action" value="import" onclick="return confirm('Импортировать выбранное в панель?')">Импорт</button>
+  </div>
+</form>
+
+{% if preview %}
+<div class="card" style="margin-top:1rem">
+  <h3>Результат проверки</h3>
+  <div class="row">
+    <div><span class="dim">Найдено</span><div><b>{{ preview.total }}</b></div></div>
+    <div><span class="dim">Новых</span><div><b class="ok">{{ preview.create }}</b></div></div>
+    <div><span class="dim">Уже есть (пропуск)</span><div><b>{{ preview.skip }}</b></div></div>
+  </div>
+  {% if preview.conflicts %}
+  <div class="hint" style="margin-top:.6rem">Конфликты: {{ preview.conflicts|join(', ') }}{% if preview.skip > preview.conflicts|length %}…{% endif %}</div>
+  {% endif %}
+  {% if preview.sample %}
+  <div style="overflow:auto;margin-top:.8rem">
+    <table class="table">
+      <thead><tr><th>email</th><th>группа</th><th>sub</th><th>лимит GB</th><th>трафик</th><th>срок</th></tr></thead>
+      <tbody>
+      {% for u in preview.sample %}
+        <tr>
+          <td>{{ u.email }}</td>
+          <td class="small">{% if u.groups %}{{ u.groups|join(', ') }}{% else %}<span class="dim">—</span>{% endif %}</td>
+          <td class="mono">{{ u.sub_token[:16] }}{% if u.sub_token|length > 16 %}…{% endif %}</td>
+          <td>{{ u.limit_gb or '∞' }}</td>
+          <td>{{ format_traffic((u.up or 0) + (u.down or 0)) }}</td>
+          <td>{{ u.expire_at[:10] if u.expire_at else '—' }}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+  <div class="hint" style="margin-top:.6rem">Нажмите <b>Импорт</b> с теми же параметрами (файл — снова выберите при режиме «файл»).</div>
+</div>
+{% endif %}
+
+{% if report %}
+<div class="card" style="margin-top:1rem">
+  <h3>Импорт завершён</h3>
+  <div class="row">
+    <div><span class="dim">Создано</span><div><b class="ok">{{ report.created }}</b></div></div>
+    <div><span class="dim">Обновлено</span><div><b>{{ report.updated }}</b></div></div>
+    <div><span class="dim">Пропущено</span><div><b>{{ report.skipped }}</b></div></div>
+  </div>
+  {% if report.groups_created is defined or report.groups_mapped is defined %}
+  <div class="row" style="margin-top:.6rem">
+    <div><span class="dim">Групп создано</span><div><b class="ok">{{ report.groups_created or 0 }}</b></div></div>
+    <div><span class="dim">Клиентов с группой</span><div><b>{{ report.groups_mapped or 0 }}</b></div></div>
+  </div>
+  {% endif %}
+  {% if report.groups_cores_mapped or report.templates_created %}
+  <div class="row" style="margin-top:.6rem">
+    <div><span class="dim">Групп с ядрами (inbounds PG)</span><div><b>{{ report.groups_cores_mapped or 0 }}</b></div></div>
+    <div><span class="dim">Шаблонов → групп</span><div><b class="ok">{{ report.templates_created or 0 }}</b></div></div>
+  </div>
+  {% endif %}
+  {% if report.hwid_devices or report.hwid_limits or report.dates_set or report.on_hold_set or report.admins_set %}
+  <div class="row" style="margin-top:.6rem">
+    <div><span class="dim">HWID устройств</span><div><b class="ok">+{{ report.hwid_devices or 0 }}</b></div></div>
+    <div><span class="dim">HWID лимитов</span><div><b>{{ report.hwid_limits or 0 }}</b></div></div>
+    <div><span class="dim">Дат проставлено</span><div><b>{{ report.dates_set or 0 }}</b></div></div>
+    <div><span class="dim">on_hold / next-plan</span><div><b>{{ report.on_hold_set or 0 }}</b></div></div>
+    <div><span class="dim">Админов PG</span><div><b>{{ report.admins_set or 0 }}</b></div></div>
+  </div>
+  {% endif %}
+  {% if report.traffic_bytes %}
+  <div class="hint" style="margin-top:.5rem">Трафик из бэкапа: {{ report.traffic_bytes }} байт
+    {% if report.traffic_fixed %} (восстановлен у {{ report.traffic_fixed }}){% endif %}</div>
+  {% endif %}
+  {% if report.structure %}
+  <div class="row" style="margin-top:.6rem">
+    <div><span class="dim">Inbounds</span><div><b>+{{ report.structure.inbounds_created }} / ~{{ report.structure.inbounds_updated }}</b></div></div>
+    <div><span class="dim">Outbounds</span><div><b>+{{ report.structure.outbounds_created }} / ~{{ report.structure.outbounds_updated }}</b></div></div>
+    <div><span class="dim">Routes</span><div><b>+{{ report.structure.routes_created }} / ~{{ report.structure.routes_updated }}</b></div></div>
+  </div>
+  {% if report.structure.warnings %}
+  <div class="hint" style="margin-top:.4rem">{% for w in report.structure.warnings[:12] %}{{ w }}<br>{% endfor %}</div>
+  {% endif %}
+  {% endif %}
+  {% if report.errors %}
+  <div class="hint" style="color:var(--err);margin-top:.6rem">
+    {% for e in report.errors %}{{ e }}<br>{% endfor %}
+  </div>
+  {% endif %}
+</div>
+{% endif %}
+
+<script>
+(function () {
+  var mode = document.getElementById('mode');
+  var api = document.getElementById('box-api');
+  var file = document.getElementById('box-file');
+  var url = document.getElementById('mig_url');
+  var fileInp = document.getElementById('mig_file');
+  function sync() {
+    var f = mode.value === 'file';
+    api.style.display = f ? 'none' : 'block';
+    file.style.display = f ? 'block' : 'none';
+    if (url) { url.required = !f; url.setAttribute('aria-required', f ? 'false' : 'true'); }
+    if (fileInp) { fileInp.required = f; fileInp.setAttribute('aria-required', f ? 'true' : 'false'); }
+  }
+  mode.addEventListener('change', sync);
+  sync();
+})();
+</script>
+{% endblock %}

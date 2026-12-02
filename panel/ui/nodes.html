@@ -1,0 +1,631 @@
+{% extends "base.html" %}
+{% import "_macros.html" as m %}
+{% import "_icons.html" as ic %}
+{% block title %}Узлы · {{ app_name }}{% endblock %}
+{% block page_title %}Узлы{% endblock %}
+{% block page_sub %}{% if is_master %}Мастер: SSH-установка нод, sync, outbound, зеркало, передача роли{% else %}Режим агента — конфиг приходит с мастера{% endif %}{% endblock %}
+{% block top_actions %}
+{% if is_master %}
+<form method="post" action="{{ bp }}/nodes/update-all" style="display:inline"
+      onsubmit="return confirm('Поставить в очередь обновление всех нод с устаревшей панелью?\nНоды обновятся строго по одной.')">
+  <button class="btn" title="Очередь: по одной ноде">Обновить устаревшие</button>
+</form>
+<form method="post" action="{{ bp }}/nodes/xray-check-all" style="display:inline" title="Проверить версию Xray на всех нодах"><button class="btn ghost" {% if job_running %}disabled{% endif %}>Проверить Xray</button></form>
+<form method="post" action="{{ bp }}/nodes/sync-all" style="display:inline"><button class="btn ghost" {% if job_running %}disabled{% endif %}>Синхронизировать все</button></form>
+{% endif %}
+{% endblock %}
+{% block head %}
+<style>
+  /* Compact desktop: one viewport row, no horizontal scroll */
+  .nodes-desk.table-wrap { overflow: visible }
+  .nodes-desk table { table-layout: fixed; width: 100% }
+  .nodes-desk th, .nodes-desk td { padding: .4rem .45rem; vertical-align: top; font-size: .82rem }
+  .nodes-desk th:nth-child(1), .nodes-desk td:nth-child(1) { width: 8rem }
+  .nodes-desk th:nth-child(2), .nodes-desk td:nth-child(2) { width: 8.5rem }
+  .nodes-desk th:nth-child(3), .nodes-desk td:nth-child(3) { width: 5.2rem }
+  .nodes-desk th:nth-child(4), .nodes-desk td:nth-child(4) { width: 7.5rem }
+  .nodes-desk th:nth-child(5), .nodes-desk td:nth-child(5) { width: 5.8rem }
+  .nodes-desk th:nth-child(6), .nodes-desk td:nth-child(6) { width: 8.5rem }
+  .nodes-desk th:nth-child(7), .nodes-desk td:nth-child(7) { width: 3.2rem }
+  .nodes-desk th:nth-child(8), .nodes-desk td:nth-child(8) { width: 4.5rem }
+  .nodes-desk th:nth-child(9), .nodes-desk td:nth-child(9) { width: 6rem }
+  .nodes-desk .badge { font-size: .68rem; padding: .1rem .35rem; margin: 0 .1rem .15rem 0; display: inline-block }
+  .nodes-desk .nd-tags { display: flex; flex-wrap: wrap; gap: .15rem; max-height: 2.6rem; overflow: hidden }
+  .nodes-desk .nd-sync-msg {
+    display: block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    font-size: .68rem; margin-top: .15rem;
+  }
+  .nodes-desk .nd-acts {
+    display: flex; flex-wrap: nowrap; gap: .25rem; align-items: center; justify-content: flex-end;
+    max-width: 100%;
+  }
+  .nodes-desk .nd-acts .btn.sm { padding: .18rem .4rem; font-size: .7rem }
+  .nodes-desk .nd-acts select {
+    padding: .15rem .25rem; font-size: .68rem; max-width: 7.2rem;
+  }
+  .nodes-desk .nd-more { position: relative; flex-shrink: 0 }
+  .nodes-desk .nd-more > summary {
+    list-style: none; cursor: pointer; user-select: none;
+    padding: .18rem .45rem; font-size: .7rem; border-radius: 8px;
+    border: 1px solid var(--border); background: var(--surface-2); color: var(--muted);
+  }
+  .nodes-desk .nd-more > summary::-webkit-details-marker { display: none }
+  .nodes-desk .nd-more[open] > summary { color: var(--accent); border-color: var(--accent) }
+  .nodes-desk .nd-more-panel {
+    position: absolute; right: 0; top: calc(100% + 4px); z-index: 40;
+    min-width: 16rem; max-width: min(22rem, 70vw);
+    padding: .55rem; border-radius: 10px; border: 1px solid var(--border);
+    background: var(--surface); box-shadow: var(--shadow);
+    display: flex; flex-wrap: wrap; gap: .3rem; align-items: center;
+  }
+  .nodes-desk .nd-more-panel .btn.sm { padding: .2rem .45rem; font-size: .72rem }
+  .nodes-desk .nd-more-panel input[type=password],
+  .nodes-desk .nd-more-panel input[type=text] {
+    width: 7rem; padding: .2rem .35rem; font-size: .72rem;
+  }
+  .nodes-desk td .mono { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: block }
+  .nodes-help summary, .nodes-uq summary { cursor: pointer; font-weight: 650 }
+  .nodes-mobile { display: none }
+  @media (max-width: 860px) {
+    .nodes-desktop { display: none }
+    .nodes-mobile { display: block }
+    .nd-list { list-style: none; margin: 0; padding: 0 }
+    .nd-item { border-bottom: 1px solid var(--border) }
+    .nd-item:last-child { border-bottom: 0 }
+    .nd-row {
+      display: flex; align-items: center; gap: .65rem; width: 100%;
+      padding: .85rem 1rem; background: none; border: 0; color: inherit;
+      font: inherit; text-align: left; cursor: pointer; -webkit-tap-highlight-color: transparent;
+    }
+    .nd-row:active { background: var(--surface-2) }
+    .nd-row .meta { flex: 1; min-width: 0 }
+    .nd-row .meta b { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+    .nd-row .meta .dim { overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+    .nd-row .chev {
+      flex-shrink: 0; width: 18px; height: 18px; color: var(--dim);
+      transition: transform .18s ease;
+    }
+    .nd-item.open .nd-row .chev { transform: rotate(90deg); color: var(--accent) }
+    .nd-detail {
+      display: none; padding: 0 1rem 1rem 1rem;
+      border-top: 1px dashed var(--border);
+      background: var(--surface-2);
+    }
+    .nd-item.open .nd-detail { display: block }
+    .nd-detail .kv { display: grid; gap: .55rem; padding: .75rem 0 }
+    .nd-detail .kv > div { display: flex; justify-content: space-between; gap: .75rem; align-items: baseline }
+    .nd-detail .kv .lbl { color: var(--muted); font-size: .78rem; flex-shrink: 0 }
+    .nd-detail .kv .val { text-align: right; font-size: .85rem; min-width: 0; word-break: break-word }
+    .nd-detail .actions { padding-bottom: .15rem }
+    .nd-detail .actions .btn { flex: 1 1 calc(45% - .35rem); min-width: 0 }
+    .nd-detail .actions form.flex { flex: 1 1 100%; width: 100% }
+    .nd-detail .actions form.flex input { flex: 1; min-width: 0; width: auto !important }
+    .nd-detail .err { margin: .35rem 0 .5rem; word-break: break-word }
+  }
+</style>
+{% endblock %}
+{% block content %}
+<details class="card nodes-help">
+  <summary>Как это работает</summary>
+  <div class="hint mt">
+    <b>Мастер</b> ставит ноду по SSH (domain + login + pass, порт любой).
+    <b>Ядро</b> — профиль настроек (inbounds/outbounds/маршруты); назначается при добавлении ноды или ниже в карточке.
+    <b>Обычная нода</b>: открыт :443, мастер пушит конфиг из выбранного ядра.
+    <b>Нода за NAT</b>: входящих портов нет (SSH достаточно). Нода сама тянет конфиг с мастера; egress —
+    L2X-туннель (профиль: No DPI / DPI lite / UDP). На мастере outbound <code>node_…</code> через l2x-tunneld SOCKS.
+    <b>+Reverse</b> — тот же L2X-туннель «нода → мастер» для обычной ноды; профиль переключается селектором.
+    <b>Зеркало</b> — только для обычных нод (полная копия для → Master).
+    <b>Расписание</b> — авто-sync (для NAT — обновление payload, который нода заберёт сама).
+  </div>
+  {% if not is_master %}
+  <div class="badge warn">Эта панель сейчас agent. Управление нодами — на master.</div>
+  <form method="post" action="{{ bp }}/nodes/restore-master" class="mt"
+        onsubmit="return confirm('Принудительно вернуть этой панели роль MASTER?\nИспользуйте, если failover сломал кластер.')">
+    <button class="btn danger">Восстановить MASTER на этой панели</button>
+  </form>
+  {% endif %}
+</details>
+
+{% include "_jobs.html" %}
+
+{% if is_master %}
+{% set uq = update_queue if update_queue is defined else {} %}
+<details class="card nodes-uq" {% if uq.current or uq.pending %}open{% endif %}>
+  <summary>
+    Очередь обновления
+    {% if uq.current %}<span class="badge ok">{{ uq.current.name }}</span>
+    {% elif uq.pending %}<span class="badge warn">{{ uq.pending|length }}</span>
+    {% else %}<span class="dim small">пусто</span>{% endif %}
+  </summary>
+  <div class="card-head mt" style="border:0;padding:0">
+    <div class="hint" style="margin:0">Панель на нодах обновляется <b>строго по одной</b>.</div>
+    <div class="actions">
+      {% if uq.pending %}
+      <form method="post" action="{{ bp }}/nodes/update-queue/clear"
+            onsubmit="return confirm('Очистить ожидающие в очереди? Текущее обновление продолжится.')">
+        <button class="btn ghost sm">Очистить</button>
+      </form>
+      {% endif %}
+      <a class="btn ghost sm" href="{{ bp }}/nodes">{{ ic.icon('refresh') }}</a>
+    </div>
+  </div>
+  {% if uq.current %}
+  <div class="mt" style="padding:.5rem .75rem;border:1px solid var(--accent);border-radius:10px;background:var(--accent-soft)">
+    <b>Сейчас:</b> <span class="mono">{{ uq.current.name }}</span>
+    <span class="badge ok">{{ uq.current.status or 'running' }}</span>
+    <span class="dim small">{{ uq.current.via }} · с {{ fmt_dt(uq.current.started_at) if uq.current.started_at else '—' }}</span>
+  </div>
+  {% endif %}
+  {% if uq.pending %}
+  <table class="mt"><thead><tr><th>#</th><th>Нода</th><th>Через</th><th>В очереди</th></tr></thead>
+    <tbody>
+    {% for p in uq.pending %}
+      <tr>
+        <td class="mono">{{ loop.index }}</td>
+        <td><b>{{ p.name }}</b></td>
+        <td class="small">{{ p.via }}</td>
+        <td class="small dim">{{ fmt_dt(p.enqueued_at) if p.enqueued_at else '—' }}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+  {% if uq.history %}
+  <details class="mt"><summary class="small" style="cursor:pointer">Недавние ({{ uq.history|length }})</summary>
+    <table class="mt"><thead><tr><th>Нода</th><th>Результат</th><th>Версия</th><th>Когда</th></tr></thead>
+      <tbody>
+      {% for h in uq.history|reverse %}
+        <tr>
+          <td>{{ h.name }}</td>
+          <td>{% if h.ok %}<span class="badge ok">ok</span>{% else %}<span class="badge err" title="{{ h.error }}">fail</span>{% endif %}</td>
+          <td class="mono small">{% if h.before and h.version %}{{ h.before }} → {{ h.version }}{% else %}{{ h.version or '—' }}{% endif %}</td>
+          <td class="small dim">{{ fmt_dt(h.finished_at) if h.finished_at else '—' }}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </details>
+  {% endif %}
+</details>
+
+{% set tspu_cfg = tspu if tspu is defined else {} %}
+<details class="card nodes-uq" {% if tspu_cfg.enabled %}open{% endif %}>
+  <summary>
+    TSPU / Cheburcheck
+    {% if tspu_cfg.enabled %}<span class="badge ok">{{ tspu_interval_label if tspu_interval_label is defined else ((tspu_cfg.interval_min or 0) ~ ' мин') }}</span>
+    {% else %}<span class="badge">выкл</span>{% endif %}
+    {% if tspu_cfg.last_run_at %}<span class="dim small">· {{ fmt_dt(tspu_cfg.last_run_at) }}</span>{% endif %}
+  </summary>
+  <div class="hint mt">Автопроверка доменов нод через <a href="https://cheburcheck.ru/" target="_blank" rel="noopener">cheburcheck.ru</a>.
+    «Ок» только после динамического probe (ТСПУ/SNI) — списки РКН сами по себе не значат, что домен не в бане.
+    Блокировка <b>всегда</b> уходит админам в Telegram.
+  </div>
+  <form method="post" action="{{ bp }}/nodes/tspu/settings" class="row mt" style="gap:.75rem;align-items:end;flex-wrap:wrap">
+    <label class="check" style="margin:0"><input type="checkbox" name="enabled" value="1" {% if tspu_cfg.enabled %}checked{% endif %}> Включено</label>
+    <div>
+      <label class="f">Интервал</label>
+      <select name="interval_min">
+        {% for mins, label in (tspu_intervals or []) %}
+        <option value="{{ mins }}" {% if (tspu_cfg.interval_min or 0)|int == mins %}selected{% endif %}>{{ label }}</option>
+        {% endfor %}
+      </select>
+    </div>
+    <label class="check" style="margin:0" title="Нужен API-токен cheburcheck"><input type="checkbox" name="use_probe" value="1" {% if tspu_cfg.use_probe is not defined or tspu_cfg.use_probe %}checked{% endif %}> Probe (ТСПУ)</label>
+    <div style="flex:1;min-width:12rem">
+      <label class="f">API-токен (опц.)</label>
+      <input type="password" name="api_token" autocomplete="new-password" placeholder="{% if tspu_cfg.api_token %}•••• сохранён{% else %}Bearer для /probe{% endif %}">
+    </div>
+    <label class="check" style="margin:0"><input type="checkbox" name="clear_api_token" value="1"> Сбросить токен</label>
+    <button class="btn sm">Сохранить</button>
+  </form>
+  <div class="actions mt">
+    <form method="post" action="{{ bp }}/nodes/tspu/check"><button class="btn ghost sm" {% if job_running %}disabled{% endif %}>Проверить сейчас</button></form>
+    {% if tspu_cfg.last_error %}<span class="badge warn" title="{{ tspu_cfg.last_error }}">ошибки</span>{% endif %}
+  </div>
+</details>
+
+<div class="card" style="padding:0">
+  {# —— Desktop —— #}
+  <div class="table-wrap nodes-desktop nodes-desk">
+  <table>
+    <thead><tr>
+      <th>Нода</th><th>Domain</th><th>TSPU</th><th>Ядро</th><th>Версия</th><th>Outbound</th><th>Зерк.</th><th>Статус</th><th>Sync</th><th class="right">{{ t('Действия') }}</th>
+    </tr></thead>
+    <tbody>
+    {% for n in items %}
+      {% set l2x_on = n.rv_mode or (n.tunnel_mode == 'l2x_udp') %}
+      <tr>
+        <td>
+          <b>{{ n.name }}</b>
+          <div class="dim small mono">{{ n.id[:8] }}</div>
+        </td>
+        <td class="small">
+          <span class="mono" title="{{ n.domain or n.url }}">{{ n.domain or n.url }}</span>
+          {% if n.base_path %}<div class="dim mono">/{{ n.base_path }}/</div>{% endif %}
+        </td>
+        <td class="small">
+          {% set _dom = n.domain or n.url or '' %}
+          {% if not _dom %}<span class="dim">—</span>
+          {% elif n.tspu_status == 'blocked' %}
+            <a class="badge err" href="{{ tspu_check_url(_dom) if tspu_check_url is defined else ('https://cheburcheck.ru/check?target=' ~ _dom) }}"
+               target="_blank" rel="noopener" title="{{ n.tspu_detail or 'blocked' }}{% if n.tspu_checked_at %} · {{ fmt_dt(n.tspu_checked_at) }}{% endif %}">блок</a>
+            {% if n.tspu_detail %}<div class="dim" style="font-size:.65rem;max-width:7rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="{{ n.tspu_detail }}">{{ n.tspu_detail }}</div>{% endif %}
+          {% elif n.tspu_status == 'ok' %}
+            <a class="badge ok" href="{{ tspu_check_url(_dom) if tspu_check_url is defined else ('https://cheburcheck.ru/check?target=' ~ _dom) }}"
+               target="_blank" rel="noopener" title="свободен{% if n.tspu_checked_at %} · {{ fmt_dt(n.tspu_checked_at) }}{% endif %}">ок</a>
+          {% elif n.tspu_status == 'unchecked' %}
+            <a class="badge warn" href="{{ tspu_check_url(_dom) if tspu_check_url is defined else ('https://cheburcheck.ru/check?target=' ~ _dom) }}"
+               target="_blank" rel="noopener" title="{{ n.tspu_detail or 'ТСПУ не проверен (нужен API-токен)' }}">нет ТСПУ</a>
+          {% elif n.tspu_status == 'error' %}
+            <span class="badge warn" title="{{ n.tspu_error or 'ошибка проверки' }}">?</span>
+          {% else %}
+            <span class="dim" title="ещё не проверялось">—</span>
+          {% endif %}
+        </td>
+        <td class="small">
+          <form method="post" action="{{ bp }}/nodes/{{ n.id }}/core" title="Конфигурация ядра">
+            <select name="core_id" style="padding:.15rem .25rem;font-size:.68rem;max-width:7.5rem"
+                    onchange="this.form.submit()">
+              {% for c in cores or [] %}
+              <option value="{{ c.id }}" {% if n.core_id == c.id %}selected{% endif %}>{{ c.name }}</option>
+              {% endfor %}
+            </select>
+          </form>
+        </td>
+        <td class="small">
+          {% if n.panel_version %}<span class="badge {% if master_version and n.panel_version != master_version %}warn{% endif %}" title="мастер {{ master_version or '—' }}">{{ n.panel_version }}</span>{% else %}<span class="dim">?</span>{% endif %}
+          {% if n.update_queue_status == 'running' %}<span class="badge ok">upd…</span>
+          {% elif n.update_queue_status == 'queued' %}<span class="badge warn">очередь</span>
+          {% elif n.update_queue_status == 'failed' %}<span class="badge err" title="update fail">upd!</span>{% endif %}
+          <div class="dim" title="Xray{% if master_xray %} · мастер {{ master_xray }}{% endif %}">x {{ n.xray_version or '?' }}</div>
+        </td>
+        <td>
+          {% if n.as_outbound %}
+          <div class="nd-tags">
+            <span class="badge ok">node_{{ n.name }}</span>
+            {% if n.direct_connect %}<span class="badge ok" title="Клиенты → нода напрямую">Direct</span>{% endif %}
+            {% if n.tunnel_mode == 'l2x_udp' %}
+              <span class="badge ok" title="Egress через l2x-tunneld">L2X</span>
+              {% if n.tunnel_profile == 'dpi_lite' %}<span class="badge" title="WSS без ChaCha">DPI-lite</span>
+              {% elif n.tunnel_profile == 'udp' %}<span class="badge warn" title="UDP :4443">UDP</span>
+              {% else %}<span class="badge" title="WSS+ChaCha">NoDPI</span>{% endif %}
+              {% if n.tunnel_peer_online == true %}<span class="badge ok" title="peer online">peer</span>
+              {% elif n.tunnel_peer_online == false %}<span class="badge err" title="peer offline">peer↓</span>{% endif %}
+            {% endif %}
+            {% if n.tunnel_mode == 'l2x_udp' and not n.token %}<span class="badge" title="Go tunnel-agent">agent</span>
+            {% elif n.nat %}<span class="badge" title="NAT">NAT</span>
+            {% elif n.rv_mode %}<span class="badge">rv</span>{% endif %}
+          </div>
+          {% else %}<span class="dim">—</span>{% endif %}
+        </td>
+        <td>{% if n.mirror %}<span class="badge ok" title="standby failover">✓</span>{% else %}<span class="dim">—</span>{% endif %}</td>
+        <td>
+          {% if not n.enabled %}<span class="badge">выкл</span>
+          {% elif n.online == true %}<span class="badge ok" title="{{ n.last_seen or '' }}">online</span>
+          {% elif n.online == false %}<span class="badge err" title="{{ n.last_probe_error or '' }}">off</span>
+          {% else %}<span class="badge">?</span>{% endif %}
+          {% if n.enabled and n.last_ok and n.last_warning %}<span class="badge warn" title="{{ n.last_warning }}">warn</span>
+          {% elif n.enabled and n.last_ok %}<span class="badge ok" title="sync ok">ok</span>
+          {% elif n.enabled and n.last_error %}<span class="badge err" title="{{ n.last_error }}">err</span>{% endif %}
+        </td>
+        <td class="small">
+          <div class="dim">{% if n.last_sync %}{{ fmt_dt(n.last_sync) }}{% else %}—{% endif %}</div>
+          {% if n.last_warning %}<span class="badge warn nd-sync-msg" title="{{ n.last_warning }}">pull queue</span>
+          {% elif n.last_error %}<span class="badge err nd-sync-msg" title="{{ n.last_error }}">sync err</span>{% endif %}
+          <form method="post" action="{{ bp }}/nodes/{{ n.id }}/schedule" title="Авто-sync">
+            <select name="sync_interval_min" style="padding:.15rem .25rem;font-size:.68rem;max-width:6.5rem;margin-top:.2rem"
+                    onchange="this.form.submit()">
+              {% for mins, label in sync_intervals %}
+              <option value="{{ mins }}" {% if (n.sync_interval_min or 0)|int == mins %}selected{% endif %}>{{ label }}</option>
+              {% endfor %}
+            </select>
+          </form>
+        </td>
+        <td>
+          <div class="nd-acts">
+            <form method="post" action="{{ bp }}/nodes/{{ n.id }}/sync"><button class="btn ghost sm" {% if job_running %}disabled{% endif %}>Sync</button></form>
+            {% if not n.nat %}
+            <form method="post" action="{{ bp }}/nodes/{{ n.id }}/reverse"
+                  onsubmit="return confirm('{% if l2x_on %}Выключить reverse/L2X → bridge?{% else %}Включить +Reverse (L2X)?{% endif %}')">
+              <button class="btn ghost sm" title="L2X reverse" {% if job_running %}disabled{% endif %}>{% if l2x_on %}Rev✓{% else %}+Rev{% endif %}</button>
+            </form>
+            {% endif %}
+            {% if n.nat or n.rv_mode or n.tunnel_mode == 'l2x_udp' %}
+            <form method="post" action="{{ bp }}/nodes/{{ n.id }}/tunnel-profile" class="flex" style="gap:.2rem;align-items:center"
+                  title="Профиль L2X-туннеля">
+              <select name="profile" onchange="this.form.submit()" {% if job_running %}disabled{% endif %}>
+                {% for pid, p in tunnel_profiles.items() %}
+                <option value="{{ pid }}" {% if (n.tunnel_profile or 'no_dpi') == pid %}selected{% endif %}>{{ p.label }}</option>
+                {% endfor %}
+              </select>
+              {% if n.tunnel_mode == 'l2x_udp' and not n.token %}
+              <input type="password" name="password" placeholder="SSH" autocomplete="new-password"
+                     style="width:4.5rem;padding:.15rem .25rem;font-size:.68rem" title="tunnel-only: нужен SSH">
+              {% endif %}
+            </form>
+            {% endif %}
+            <details class="nd-more">
+              <summary>Ещё</summary>
+              <div class="nd-more-panel">
+                <a class="btn ghost sm" href="{{ bp }}/settings-node?id={{ n.id }}&tab=system" title="iperf3">iperf{% if n.iperf3_last and n.iperf3_last.down_mbps is not none %} {{ n.iperf3_last.down_mbps }}↓{% endif %}</a>
+                <form method="post" action="{{ bp }}/nodes/{{ n.id }}/xray-check"><button class="btn ghost sm">Xray?</button></form>
+                <form method="post" action="{{ bp }}/nodes/{{ n.id }}/xray-update"
+                      onsubmit="return confirm('Обновить Xray на {{ n.name }}?')">
+                  <button class="btn ghost sm" {% if job_running %}disabled{% endif %}>Xray↑</button>
+                </form>
+                <form method="post" action="{{ bp }}/nodes/{{ n.id }}/mirror"><button class="btn ghost sm" {% if job_running %}disabled{% endif %}>{% if n.mirror %}Зеркало ✓{% else %}+Зеркало{% endif %}</button></form>
+                <form method="post" action="{{ bp }}/nodes/{{ n.id }}/outbound"><button class="btn ghost sm">{% if n.as_outbound %}Out ✓{% else %}+Out{% endif %}</button></form>
+                {% if not n.nat and not n.rv_mode and n.tunnel_mode != 'l2x_udp' %}
+                <form method="post" action="{{ bp }}/nodes/{{ n.id }}/direct"
+                      onsubmit="return confirm('{% if n.direct_connect %}Выключить Direct?{% else %}Включить Direct?{% endif %}')">
+                  <button class="btn ghost sm" {% if job_running %}disabled{% endif %}>{% if n.direct_connect %}Direct ✓{% else %}+Direct{% endif %}</button>
+                </form>
+                {% endif %}
+                <form method="post" action="{{ bp }}/nodes/{{ n.id }}/update" class="flex" style="gap:.25rem;width:100%"
+                      onsubmit="return confirm('Обновить панель на {{ n.name }}?')">
+                  {% if not n.nat %}
+                  <input type="password" name="password" placeholder="SSH (опц.)" autocomplete="new-password">
+                  {% endif %}
+                  <button class="btn sm" {% if n.update_queue_status == 'running' or n.update_queue_status == 'queued' %}disabled{% endif %}>
+                    {% if n.update_queue_status == 'running' %}⏳{% elif n.update_queue_status == 'queued' %}…{% else %}{{ t('Обновить') }}{% endif %}
+                  </button>
+                </form>
+                <form method="post" action="{{ bp }}/nodes/{{ n.id }}/token" class="flex" style="gap:.25rem;width:100%" title="Пусто = не менять">
+                  <input type="password" name="token" placeholder="{% if n.token %}••••{{ n.token[-4:] }}{% else %}token{% endif %}" class="mono" autocomplete="new-password" style="flex:1;width:auto">
+                  <button class="btn ghost sm" {% if job_running %}disabled{% endif %}>Token</button>
+                </form>
+                <form method="post" action="{{ bp }}/nodes/{{ n.id }}/promote" class="flex" style="gap:.25rem;width:100%"
+                      onsubmit="return confirm('Передать MASTER → {{ n.name }}?')">
+                  <input type="password" name="password" placeholder="{% if n.mirror %}SSH (опц.){% else %}SSH{% endif %}" {% if not n.mirror %}required{% endif %} autocomplete="new-password">
+                  <button class="btn sm" {% if job_running %}disabled{% endif %}>→Master</button>
+                </form>
+                <form method="post" action="{{ bp }}/nodes/{{ n.id }}/toggle"><button class="btn ghost sm" title="Вкл/выкл">{{ ic.icon('power') }}</button></form>
+                <form method="post" action="{{ bp }}/nodes/{{ n.id }}/delete" onsubmit="return confirm('Удалить ноду?')"><button class="btn danger sm">{{ ic.icon('trash') }}</button></form>
+              </div>
+            </details>
+          </div>
+        </td>
+      </tr>
+    {% else %}
+      <tr><td colspan="10" class="empty">Нод пока нет — установите первую по SSH ниже</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+
+  {# —— Mobile accordion —— #}
+  <div class="nodes-mobile">
+    {% if items %}
+    <ul class="nd-list">
+      {% for n in items %}
+      <li class="nd-item">
+        <button type="button" class="nd-row" onclick="toggleNode(this)" aria-expanded="false">
+          <span class="meta">
+            <b>{{ n.name }}</b>
+            <span class="dim small mono">{% if n.user_title %}{{ n.user_title }} · {% endif %}{{ n.domain or n.url }}</span>
+          </span>
+          {% if not n.enabled %}<span class="badge">выкл</span>
+          {% elif n.online == true %}<span class="badge ok">online</span>
+          {% elif n.online == false %}<span class="badge err">offline</span>
+          {% elif n.last_ok %}<span class="badge ok">ok</span>
+          {% elif n.last_error %}<span class="badge err">ошибка</span>
+          {% else %}<span class="badge">?</span>{% endif %}
+          <svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg>
+        </button>
+        <div class="nd-detail" hidden>
+          <div class="kv">
+            <div><span class="lbl">ID</span><span class="val mono">{{ n.id[:8] }}</span></div>
+            <div><span class="lbl">У пользователя</span><span class="val">{{ n.user_title or n.name }}</span></div>
+            <div><span class="lbl">Domain</span><span class="val mono">{{ n.domain or n.url }}{% if n.base_path %}/{{ n.base_path }}/{% endif %}</span></div>
+            <div><span class="lbl">TSPU</span><span class="val">{% if n.tspu_status == 'blocked' %}<a class="badge err" href="{{ tspu_check_url(n.domain or n.url) if tspu_check_url is defined else '#' }}" target="_blank" rel="noopener">блок</a> {{ n.tspu_detail or '' }}{% elif n.tspu_status == 'ok' %}<a class="badge ok" href="{{ tspu_check_url(n.domain or n.url) if tspu_check_url is defined else '#' }}" target="_blank" rel="noopener">ок</a>{% elif n.tspu_status == 'unchecked' %}<a class="badge warn" href="{{ tspu_check_url(n.domain or n.url) if tspu_check_url is defined else '#' }}" target="_blank" rel="noopener">нет ТСПУ</a>{% elif n.tspu_status == 'error' %}<span class="badge warn" title="{{ n.tspu_error }}">?</span>{% else %}—{% endif %}</span></div>
+            <div><span class="lbl">Ядро</span><span class="val">{{ (core_names or {}).get(n.core_id) or n.core_id or '—' }}</span></div>
+            <div><span class="lbl">Панель</span><span class="val">{% if n.panel_version %}<span {% if master_version and n.panel_version != master_version %}class="badge warn"{% endif %}>{{ n.panel_version }}</span>{% else %}?{% endif %}</span></div>
+            <div><span class="lbl">Xray</span><span class="val">{% if n.xray_version %}<span {% if n.xray_available %}class="badge warn"{% endif %}>{{ n.xray_version }}</span>{% if n.xray_available and n.xray_latest %} → {{ n.xray_latest }}{% endif %}{% else %}?{% endif %}</span></div>
+            <div><span class="lbl">Outbound</span><span class="val">{% if n.as_outbound %}<span class="badge ok">node_{{ n.name }}</span>{% if n.direct_connect %} <span class="badge ok">Direct</span>{% endif %}{% if n.tunnel_mode == 'l2x_udp' %} <span class="badge ok">L2X</span>{% if n.tunnel_profile == 'dpi_lite' %} <span class="badge">DPI-lite</span>{% elif n.tunnel_profile == 'udp' %} <span class="badge warn">UDP</span>{% else %} <span class="badge">NoDPI</span>{% endif %}{% if n.tunnel_peer_online == true %} <span class="badge ok">peer</span>{% elif n.tunnel_peer_online == false %} <span class="badge err">peer↓</span>{% endif %}{% endif %}{% if n.tunnel_mode == 'l2x_udp' and not n.token %} <span class="badge">agent</span>{% elif n.nat %} <span class="badge">NAT</span>{% elif n.rv_mode and n.tunnel_mode == 'xray_reverse' %} <span class="badge {% if (n.rv_conns or 0) > 0 %}ok{% else %}warn{% endif %}">reverse</span>{% elif n.rv_mode %} <span class="badge">rv</span>{% endif %}{% else %}—{% endif %}</span></div>
+            <div><span class="lbl">Зеркало</span><span class="val">{% if n.mirror %}<span class="badge ok">standby</span>{% else %}—{% endif %}</span></div>
+            <div><span class="lbl">Sync</span><span class="val">{% if n.last_sync %}{{ fmt_dt(n.last_sync) }}{% else %}никогда{% endif %}</span></div>
+          </div>
+          {% if n.last_error %}<div class="badge err err" title="{{ n.last_error }}">{{ n.last_error[:120] }}</div>{% endif %}
+          {% if n.last_warning %}<div class="badge warn" title="{{ n.last_warning }}">{{ n.last_warning[:120] }}</div>{% endif %}
+          <form method="post" action="{{ bp }}/nodes/{{ n.id }}/schedule" class="flex" style="gap:.5rem;margin:.5rem 0 .75rem;align-items:center">
+            <span class="dim small">Расписание</span>
+            <select name="sync_interval_min" style="flex:1;padding:.35rem .5rem;font-size:.8rem" onchange="this.form.submit()">
+              {% for mins, label in sync_intervals %}
+              <option value="{{ mins }}" {% if (n.sync_interval_min or 0)|int == mins %}selected{% endif %}>{{ label }}</option>
+              {% endfor %}
+            </select>
+          </form>
+          <form method="post" action="{{ bp }}/nodes/{{ n.id }}/core" class="flex" style="gap:.5rem;margin:.5rem 0 .75rem;align-items:center">
+            <span class="dim small">Ядро</span>
+            <select name="core_id" style="flex:1;padding:.35rem .5rem;font-size:.8rem" onchange="this.form.submit()">
+              {% for c in cores or [] %}
+              <option value="{{ c.id }}" {% if n.core_id == c.id %}selected{% endif %}>{{ c.name }}</option>
+              {% endfor %}
+            </select>
+          </form>
+          <div class="actions">
+            <form method="post" action="{{ bp }}/nodes/{{ n.id }}/sync"><button class="btn ghost sm" {% if job_running %}disabled{% endif %}>Sync</button></form>
+            <a class="btn ghost sm" href="{{ bp }}/settings-node?id={{ n.id }}&tab=system" title="iperf3">iperf{% if n.iperf3_last and n.iperf3_last.down_mbps is not none %} {{ n.iperf3_last.down_mbps }}↓{% endif %}</a>
+            <form method="post" action="{{ bp }}/nodes/{{ n.id }}/xray-check"><button class="btn ghost sm">Xray?</button></form>
+            <form method="post" action="{{ bp }}/nodes/{{ n.id }}/xray-update"
+                  onsubmit="return confirm('Обновить Xray на {{ n.name }}?')">
+              <button class="btn ghost sm" {% if job_running %}disabled{% endif %}>Xray↑</button>
+            </form>
+            <form method="post" action="{{ bp }}/nodes/{{ n.id }}/mirror"><button class="btn ghost sm" {% if job_running %}disabled{% endif %}>{% if n.mirror %}Зеркало ✓{% else %}+ Зеркало{% endif %}</button></form>
+            <form method="post" action="{{ bp }}/nodes/{{ n.id }}/outbound"><button class="btn ghost sm">{% if n.as_outbound %}Outbound ✓{% else %}+ Outbound{% endif %}</button></form>
+            {% if not n.nat and not n.rv_mode and n.tunnel_mode != 'l2x_udp' %}
+            <form method="post" action="{{ bp }}/nodes/{{ n.id }}/direct"
+                  onsubmit="return confirm('{% if n.direct_connect %}Выключить Direct?{% else %}Включить Direct: клиенты → нода напрямую, учёт на мастере{% endif %}')">
+              <button class="btn ghost sm" {% if job_running %}disabled{% endif %}>{% if n.direct_connect %}Direct ✓{% else %}+ Direct{% endif %}</button>
+            </form>
+            {% endif %}
+            {% if not n.nat %}
+            {% set l2x_on_m = n.rv_mode or (n.tunnel_mode == 'l2x_udp') %}
+            <form method="post" action="{{ bp }}/nodes/{{ n.id }}/reverse"
+                  onsubmit="return confirm('{% if l2x_on_m %}Выключить reverse/L2X → bridge (Discord/UDP)?{% else %}Включить +Reverse (L2X)?{% endif %}')">
+              <button class="btn ghost sm" {% if job_running %}disabled{% endif %}>{% if l2x_on_m %}Reverse ✓{% else %}+ Reverse{% endif %}</button>
+            </form>
+            {% endif %}
+            {% if n.nat or n.rv_mode or n.tunnel_mode == 'l2x_udp' %}
+            <form method="post" action="{{ bp }}/nodes/{{ n.id }}/tunnel-profile" class="flex" style="gap:.3rem;align-items:center;width:100%">
+              <select name="profile" style="flex:1;padding:.35rem .5rem;font-size:.8rem" onchange="this.form.submit()" {% if job_running %}disabled{% endif %}>
+                {% for pid, p in tunnel_profiles.items() %}
+                <option value="{{ pid }}" {% if (n.tunnel_profile or 'no_dpi') == pid %}selected{% endif %}>{{ p.label }}</option>
+                {% endfor %}
+              </select>
+              {% if n.tunnel_mode == 'l2x_udp' and not n.token %}
+              <input type="password" name="password" placeholder="SSH" autocomplete="new-password" style="width:5.5rem;padding:.35rem .5rem;font-size:.8rem">
+              {% endif %}
+            </form>
+            {% endif %}
+            <form method="post" action="{{ bp }}/nodes/{{ n.id }}/toggle"><button class="btn ghost sm">{{ ic.icon('power') }}</button></form>
+            <form method="post" action="{{ bp }}/nodes/{{ n.id }}/update" class="flex" style="gap:.35rem"
+                  onsubmit="return confirm('Обновить панель на ноде {{ n.name }}{% if n.nat %} через agent pull{% endif %}?')">
+              {% if not n.nat %}
+              <input type="password" name="password" placeholder="SSH (опц.)" autocomplete="new-password">
+              {% endif %}
+              <button class="btn sm" {% if job_running %}disabled{% endif %}>{{ t('Обновить') }}</button>
+            </form>
+            <form method="post" action="{{ bp }}/nodes/{{ n.id }}/token" class="flex" style="gap:.35rem"
+                  title="Пустое поле = не менять token">
+              <input type="password" name="token" placeholder="{% if n.token %}••••{{ n.token[-4:] }}{% else %}token{% endif %}"
+                     class="mono" autocomplete="new-password">
+              <button class="btn ghost sm" {% if job_running %}disabled{% endif %}>Token</button>
+            </form>
+            <form method="post" action="{{ bp }}/nodes/{{ n.id }}/promote" class="flex" style="gap:.35rem"
+                  onsubmit="return confirm('Передать роль MASTER ноде {{ n.name }}?\nЭта панель станет агентом.{% if n.mirror %}\nЗеркало: данные уже на ноде — SSH не обязателен.{% endif %}')">
+              <input type="password" name="password" placeholder="{% if n.mirror %}SSH (опц.){% else %}SSH pass{% endif %}" {% if not n.mirror %}required{% endif %} autocomplete="new-password">
+              <button class="btn sm" {% if job_running %}disabled{% endif %}>→ Master</button>
+            </form>
+            <form method="post" action="{{ bp }}/nodes/{{ n.id }}/delete" onsubmit="return confirm('Удалить ноду?')"><button class="btn danger sm">{{ ic.icon('trash') }} Удалить</button></form>
+          </div>
+        </div>
+      </li>
+      {% endfor %}
+    </ul>
+    {% else %}
+    <div class="empty">Нод пока нет — установите первую по SSH ниже</div>
+    {% endif %}
+  </div>
+</div>
+
+<form class="card" method="post" action="{{ bp }}/nodes/provision" style="max-width:820px"
+      onsubmit="return confirm('Установить L2X на '+this.domain.value+' по SSH? Это займёт несколько минут.')">
+  <h3>Установить ноду по SSH</h3>
+  <div class="row">
+    <div><label class="f">Имя</label><input name="name" placeholder="eu-2"></div>
+    <div style="flex:2"><label class="f">Domain <span class="req">*</span></label><input name="domain" placeholder="node.example.com" required aria-required="true"></div>
+  </div>
+  <div><label class="f">Название у пользователя</label><input name="user_title" placeholder="Финляндия / FI-1 (как в подписке)"></div>
+  <div class="row">
+    <div><label class="f">SSH login <span class="req">*</span></label><input name="login" value="root" required aria-required="true"></div>
+    <div><label class="f">SSH password <span class="req">*</span></label><input name="password" type="password" required aria-required="true" autocomplete="new-password"></div>
+    <div style="max-width:100px"><label class="f">Port</label><input name="ssh_port" type="number" value="22"></div>
+  </div>
+  <div class="row mt" style="max-width:420px">
+    <div style="flex:2"><label class="f">Конфигурация ядра</label>
+      <select name="core_id">
+        {% for c in cores or [] %}
+        <option value="{{ c.id }}">{{ c.name }}{% if c.inherit_master %} (наследует мастер){% endif %}</option>
+        {% endfor %}
+      </select>
+    </div>
+  </div>
+  <div class="mt">
+    {{ m.check('as_outbound', True, 'Сразу сделать outbound') }}
+    {{ m.check('direct_connect', False, 'Direct: клиенты → нода напрямую (не NAT; учёт/маршруты на мастере)') }}
+    {{ m.check('nat', False, 'Нода за NAT (без открытых портов: reverse-туннель к мастеру)') }}
+    {{ m.check('mirror', False, 'Зеркало: полная копия мастера (только обычная нода)') }}
+  </div>
+  <div class="row mt" style="max-width:280px">
+    <div><label class="f">Расписание sync</label>
+      <select name="sync_interval_min">
+        {% for mins, label in sync_intervals %}
+        <option value="{{ mins }}" {% if mins == 15 %}selected{% endif %}>{{ label }}</option>
+        {% endfor %}
+      </select>
+    </div>
+  </div>
+  <div class="hint">Другой сервер (не этот master). SSH-порт любой. Обычная нода: A-запись domain → IP, открыт :80/:443 (Let's Encrypt). За NAT: домен — произвольная метка, входящие порты не нужны; нода сама подключится к домену мастера по HTTPS.</div>
+  <div class="actions mt"><button class="btn" {% if job_running %}disabled{% endif %}>Установить по SSH</button></div>
+</form>
+
+<details class="card">
+  <summary style="cursor:pointer"><b>Добавить вручную</b> (уже установленный агент)</summary>
+  <form method="post" action="{{ bp }}/nodes/add" style="max-width:720px;margin-top:1rem">
+    <div class="row">
+      <div><label class="f">Имя <span class="req">*</span></label><input name="name" placeholder="eu-2" required aria-required="true"></div>
+      <div style="flex:2"><label class="f">URL панели <span class="req">*</span></label><input name="url" placeholder="https://node.example.com/SecretPath" required aria-required="true"></div>
+    </div>
+    <div><label class="f">Название у пользователя</label><input name="user_title" placeholder="Финляндия / FI-1 (как в подписке)"></div>
+    <label class="f">Agent token <span class="req">*</span></label><input name="token" class="mono" required aria-required="true">
+    <div class="row mt" style="max-width:420px">
+      <div style="flex:2"><label class="f">Конфигурация ядра</label>
+        <select name="core_id">
+          {% for c in cores or [] %}
+          <option value="{{ c.id }}">{{ c.name }}{% if c.inherit_master %} (наследует мастер){% endif %}</option>
+          {% endfor %}
+        </select>
+      </div>
+    </div>
+    <div class="mt">
+      {{ m.check('sync_clients', True, 'Синхронизировать клиентов') }}
+      {{ m.check('sync_inbounds', True, 'Синхронизировать inbounds') }}
+      {{ m.check('as_outbound', False, 'Использовать как outbound') }}
+      {{ m.check('direct_connect', False, 'Direct: клиенты → нода напрямую (учёт на мастере)') }}
+      {{ m.check('nat', False, 'За NAT (reverse → мастер, без :443 на ноде)') }}
+      {{ m.check('mirror', False, 'Зеркало (полная копия мастера)') }}
+    </div>
+    <div class="row mt" style="max-width:280px">
+      <div><label class="f">Расписание sync</label>
+        <select name="sync_interval_min">
+          {% for mins, label in sync_intervals %}
+          <option value="{{ mins }}" {% if mins == 15 %}selected{% endif %}>{{ label }}</option>
+          {% endfor %}
+        </select>
+      </div>
+    </div>
+    <div class="actions mt"><button class="btn ghost">{{ t('Добавить') }}</button></div>
+  </form>
+</details>
+{% else %}
+<div class="card">
+  <h3>Agent</h3>
+  <div class="hint">В Settings → Nodes agent должен быть включён. Обычная нода принимает push; нода за NAT сама опрашивает мастер (/agent/pull) и держит reverse-туннель.</div>
+</div>
+{% endif %}
+{% endblock %}
+{% block scripts %}
+<script>
+  function toggleNode(btn) {
+    var item = btn.closest('.nd-item');
+    var open = !item.classList.contains('open');
+    document.querySelectorAll('.nd-item.open').forEach(function (el) {
+      if (el !== item) {
+        el.classList.remove('open');
+        var d = el.querySelector('.nd-detail');
+        var b = el.querySelector('.nd-row');
+        if (d) d.hidden = true;
+        if (b) b.setAttribute('aria-expanded', 'false');
+      }
+    });
+    item.classList.toggle('open', open);
+    var detail = item.querySelector('.nd-detail');
+    if (detail) detail.hidden = !open;
+    btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+  }
+  document.addEventListener('toggle', function (ev) {
+    var t = ev.target;
+    if (!t || !t.classList || !t.classList.contains('nd-more') || !t.open) return;
+    document.querySelectorAll('details.nd-more[open]').forEach(function (el) {
+      if (el !== t) el.removeAttribute('open');
+    });
+  }, true);
+  document.addEventListener('click', function (ev) {
+    if (ev.target.closest && ev.target.closest('details.nd-more')) return;
+    document.querySelectorAll('details.nd-more[open]').forEach(function (el) {
+      el.removeAttribute('open');
+    });
+  });
+</script>
+{% endblock %}

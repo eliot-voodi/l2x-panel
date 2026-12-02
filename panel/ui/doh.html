@@ -1,0 +1,292 @@
+{% extends "base.html" %}
+{% import "_macros.html" as m %}
+{% import "_icons.html" as ic %}
+{% block title %}DoH · Pi-hole · {{ app_name }}{% endblock %}
+{% block page_title %}DoH / Pi-hole{% endblock %}
+{% block page_sub %}DNS-over-HTTPS через nginx :443 → панель → Pi-hole. Персональные URL для клиентов.{% endblock %}
+{% block content %}
+{% include "_jobs.html" %}
+{% set q = (pihole_dash.queries if pihole_dash else {}) or {} %}
+{% set cl = (pihole_dash.clients if pihole_dash else {}) or {} %}
+{% set gr = (pihole_dash.gravity if pihole_dash else {}) or {} %}
+<div class="card" id="pihole-dash" data-url="{{ bp }}/doh/stats">
+  <div class="card-head">
+    <h3>Дашборд Pi-hole</h3>
+    <div class="actions">
+      <span class="badge {% if pihole_dash and pihole_dash.ok %}ok{% else %}warn{% endif %}" id="pd-badge">
+        {% if pihole_dash and pihole_dash.ok %}API {{ pihole_dash.source }}{% else %}нет данных{% endif %}
+      </span>
+      <button type="button" class="btn ghost sm" id="pd-refresh">Обновить</button>
+    </div>
+  </div>
+  <div class="hint" id="pd-error" {% if not pihole_dash or pihole_dash.ok or not pihole_dash.error %}hidden{% endif %}>
+    {{ (pihole_dash.error if pihole_dash else '') or '' }} — укажите пароль Pi-hole выше и сохраните, либо откройте admin.
+  </div>
+  <div class="grid g4">
+    <div class="stat">
+      <div class="label">Запросы DNS</div>
+      <div class="value" id="pd-total">{{ q.total or 0 }}</div>
+      <div class="hint">всего · forwarded <span id="pd-forwarded">{{ q.forwarded or 0 }}</span> · cache <span id="pd-cached">{{ q.cached or 0 }}</span></div>
+    </div>
+    <div class="stat">
+      <div class="label">Заблокировано рекламы</div>
+      <div class="value" id="pd-blocked">{{ q.blocked or 0 }}</div>
+      <div class="hint"><span id="pd-pct">{{ '%.1f'|format(q.percent_blocked or 0) }}</span>% · в gravity <span id="pd-gravity">{{ gr.domains or 0 }}</span> доменов</div>
+      <div class="bar"><span id="pd-pct-bar" style="width:{{ q.percent_blocked or 0 }}%"></span></div>
+    </div>
+    <div class="stat">
+      <div class="label">Клиенты</div>
+      <div class="value" id="pd-clients">{{ cl.active or 0 }}</div>
+      <div class="hint">активных · уникальных <span id="pd-clients-total">{{ cl.total or 0 }}</span></div>
+    </div>
+    <div class="stat">
+      <div class="label">Частота</div>
+      <div class="value" id="pd-freq">{% if q.frequency %}{{ '%.1f'|format(q.frequency) }}{% else %}—{% endif %}</div>
+      <div class="hint">запросов/сек · данные только из Pi-hole API</div>
+    </div>
+  </div>
+
+  <div class="grid g3 mt">
+    <div>
+      <h3 class="mb0" style="margin-bottom:.55rem">Топ‑10 сайтов</h3>
+      <div class="table-wrap"><table>
+        <thead><tr><th>#</th><th>Домен</th><th class="right">Запросы</th></tr></thead>
+        <tbody id="pd-top-domains">
+        {% for row in (pihole_dash.top_domains if pihole_dash else []) %}
+          <tr><td class="dim">{{ loop.index }}</td><td class="mono small">{{ row.name }}</td><td class="right">{{ row.count }}</td></tr>
+        {% else %}
+          <tr><td colspan="3" class="dim">нет данных</td></tr>
+        {% endfor %}
+        </tbody>
+      </table></div>
+    </div>
+    <div>
+      <h3 class="mb0" style="margin-bottom:.55rem">Топ‑10 заблокированных</h3>
+      <div class="table-wrap"><table>
+        <thead><tr><th>#</th><th>Домен</th><th class="right">Блоков</th></tr></thead>
+        <tbody id="pd-top-blocked">
+        {% for row in (pihole_dash.top_blocked if pihole_dash else []) %}
+          <tr><td class="dim">{{ loop.index }}</td><td class="mono small">{{ row.name }}</td><td class="right">{{ row.count }}</td></tr>
+        {% else %}
+          <tr><td colspan="3" class="dim">нет данных</td></tr>
+        {% endfor %}
+        </tbody>
+      </table></div>
+    </div>
+    <div>
+      <h3 class="mb0" style="margin-bottom:.55rem">Топ‑10 клиентов</h3>
+      <div class="hint" style="margin-bottom:.4rem">Внешний IP; если DoH пришёл через VLESS-туннель — имя клиента панели</div>
+      <div class="table-wrap"><table>
+        <thead><tr><th>#</th><th>Клиент</th><th class="right">Запросы</th></tr></thead>
+        <tbody id="pd-top-clients">
+        {% for row in (pihole_dash.top_clients if pihole_dash else []) %}
+          <tr><td class="dim">{{ loop.index }}</td>
+            <td class="mono small">{{ row.name }}{% if row.via_tunnel or row.kind == 'name' %} <span class="badge accent">туннель</span>{% endif %}</td>
+            <td class="right">{{ row.count }}</td></tr>
+        {% else %}
+          <tr><td colspan="3" class="dim">нет данных — появятся после DoH-запросов</td></tr>
+        {% endfor %}
+        </tbody>
+      </table></div>
+    </div>
+  </div>
+  <div class="hint mt">Запросы/блоки/домены — из Pi-hole API. Клиенты — атрибуция DoH на панели (Pi-hole видит только docker/localhost).</div>
+</div>
+
+<div class="grid g2">
+  <form class="card" method="post" action="{{ bp }}/doh/save">
+    <h3>Сервис</h3>
+    {{ m.check('enabled', doh.enabled, 'DoH включён (nginx /' ~ (doh.path_prefix or 'doh') ~ '/…)') }}
+    <div class="row">
+      <div><label class="f">Path prefix</label><input name="path_prefix" value="{{ doh.path_prefix or 'doh' }}" pattern="[A-Za-z0-9_-]+" placeholder="doh"></div>
+      <div><label class="f">Upstream DNS</label><input name="upstream" value="{{ doh.upstream or '127.0.0.1' }}" placeholder="127.0.0.1"></div>
+      <div style="max-width:110px"><label class="f">Порт</label><input name="upstream_port" type="number" min="1" max="65535" value="{{ doh.upstream_port or 5353 }}"></div>
+    </div>
+    <div class="row">
+      <div><label class="f">Pi-hole web (локально)</label><input name="pihole_web" value="{{ doh.pihole_web or '127.0.0.1:8089' }}"></div>
+      <div><label class="f">Timeout, с</label><input name="timeout_sec" type="number" min="1" step="0.5" value="{{ doh.timeout_sec or 4 }}"></div>
+    </div>
+    <label class="f">Пароль Pi-hole admin (пусто = не менять)</label>
+    <input name="pihole_password" type="password" autocomplete="new-password" placeholder="при сохранении: pihole setpassword">
+    <div class="hint">Сброс пароля — CLI на сервере: <code>docker exec -u 0 l2x-pihole pihole setpassword …</code> (без пересоздания контейнера, если он уже запущен).</div>
+    <div class="hint">Публичный URL клиента: <code>https://{{ public_host or 'домен' }}/{{ doh.path_prefix or 'doh' }}/&lt;token&gt;</code> — только через nginx :443.</div>
+    <div class="actions mt"><button class="btn">{{ t('Сохранить') }}</button></div>
+  </form>
+
+  <div class="card">
+    <h3>Статус</h3>
+    <div class="row">
+      <div><span class="badge {% if status.dns_ok %}ok{% else %}err{% endif %}">DNS {{ 'ok' if status.dns_ok else 'нет' }}</span>
+        <div class="dim small mono">{{ status.upstream }}</div></div>
+      <div><span class="badge {% if status.docker %}ok{% endif %}">docker {{ 'есть' if status.docker else 'нет' }}</span>
+        <div class="dim small">compose {{ 'да' if status.compose_present else 'нет' }}</div></div>
+      <div>
+        <span class="badge {% if status.pihole_running %}ok{% else %}{% if status.compose_present %}warn{% endif %}{% endif %}">
+          Pi-hole {% if status.pihole_running %}online{% elif status.compose_present %}offline{% else %}—{% endif %}
+        </span>
+        <div class="dim small mono" title="{{ (status.pihole_version_detail.raw if status.pihole_version_detail is defined else '') or '' }}">
+          {{ status.pihole_version or 'версия неизвестна' }}
+        </div>
+      </div>
+    </div>
+    {% if status.error %}<div class="hint" style="color:var(--danger)">{{ status.error }}</div>{% endif %}
+    <div class="actions mt">
+      <form method="post" action="{{ bp }}/doh/install" onsubmit="return confirm('Установить Pi-hole в docker на 127.0.0.1:5353 (DNS) / :8089 (web)? Порт 53 остаётся для MasterDNS. Если Docker нет — он будет установлен автоматически.')"><button class="btn">Установить Pi-hole</button></form>
+      <form method="post" action="{{ bp }}/doh/update"
+            onsubmit="return confirm('Обновить Pi-hole до latest?\nБудет docker pull pihole/pihole:latest и recreate контейнера.\nСписки gravity и настройки сохранятся.')">
+        <button class="btn" {% if not status.compose_present or not status.docker %}disabled title="Сначала установите Pi-hole"{% endif %}>Обновить Pi-hole</button>
+      </form>
+      <form method="post" action="{{ bp }}/doh/stop"><button class="btn ghost">Остановить</button></form>
+    </div>
+    <div class="hint mt">DNS Pi-hole на хосте: <code>127.0.0.1:{{ doh.upstream_port or 5353 }}</code> (не :53 — он для MasterDNS). Web UI: <code>http://{{ doh.pihole_web or '127.0.0.1:8089' }}/admin</code>. Обновление тянет образ <code>pihole/pihole:latest</code> и пересоздаёт контейнер (volumes на месте).</div>
+  </div>
+</div>
+
+<div class="card">
+  <h3>Доступ к Pi-hole admin</h3>
+  <div class="hint">Пока вы вошли в панель — «Открыть admin» работает сразу. Одноразовая ссылка нужна только без входа в панель (другой браузер / устройство), 15 мин · 1 раз · затем 2 ч сессии.</div>
+  <div class="actions mt">
+    <a class="btn" href="{{ pihole_open }}" target="_blank" rel="noopener">Открыть admin</a>
+    <form method="post" action="{{ bp }}/doh/pihole-link"><button class="btn ghost">Создать одноразовую ссылку</button></form>
+    {% if pihole_session and pihole_session.active %}
+    <form method="post" action="{{ bp }}/doh/pihole-session-end"><button class="btn ghost">Закрыть сессию по ссылке</button></form>
+    {% endif %}
+  </div>
+  {% if pihole_link %}
+  <div class="mt">
+    <label class="f">Ссылка (скопируйте и откройте один раз · {{ (pihole_link.ttl_sec // 60) }} мин)</label>
+    <div class="row">
+      <input class="mono" id="pihole-link-url" readonly value="{{ pihole_link.url }}">
+      <button type="button" class="btn ghost" data-copy-source="pihole-link-url" aria-live="polite">copy</button>
+      <a class="btn" href="{{ pihole_link.url }}" target="_blank" rel="noopener">Открыть</a>
+    </div>
+  </div>
+  {% endif %}
+</div>
+
+<div class="card">
+  <h3>Клиенты с персональным DoH</h3>
+  <div class="hint">В карточке клиента: «DoH URL» — для устройств без VPN; «DoH в туннеле» — DNS в подписке (sing-box / Clash / JSON) ходит на этот URL через proxy.</div>
+  {% if doh_clients %}
+  <div class="table-wrap"><table>
+    <thead><tr><th>Клиент</th><th>Режим</th><th>URL</th></tr></thead>
+    <tbody>
+    {% for c in doh_clients %}
+      <tr>
+        <td><a href="{{ bp }}/clients/{{ c.email }}/edit">{{ c.email }}</a></td>
+        <td>{% if c.in_tunnel %}<span class="badge accent">в туннеле</span>{% else %}<span class="badge">только DoH</span>{% endif %}</td>
+        <td>
+          {% if c.url %}
+          <div class="copy">
+            <input class="mono small" id="client-doh-url-{{ loop.index }}" aria-label="DoH URL: {{ c.email }}" readonly value="{{ c.url }}">
+            <button type="button" class="btn ghost sm" data-copy-source="client-doh-url-{{ loop.index }}" aria-live="polite">copy</button>
+          </div>
+          {% elif not doh.enabled %}
+          <span class="dim small">Включите и сохраните DoH в разделе «Сервис»</span>
+          {% elif not c.has_token %}
+          <span class="dim small">Сохраните настройки DoH в карточке клиента, чтобы создать токен</span>
+          {% else %}
+          <span class="dim small">Настройте публичный HTTPS-домен панели</span>
+          {% endif %}
+        </td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table></div>
+  {% else %}
+  <div class="hint">Пока ни у кого не включён DoH — откройте клиента и включите опции.</div>
+  {% endif %}
+</div>
+<script>
+(function () {
+  document.querySelectorAll('button[data-copy-source]').forEach(function (btn) {
+    var resetTimer;
+    btn.addEventListener('click', async function () {
+      var input = document.getElementById(btn.dataset.copySource);
+      if (!input || !input.value) return;
+      var copied = false;
+      try {
+        if (window.isSecureContext && navigator.clipboard) {
+          await navigator.clipboard.writeText(input.value);
+          copied = true;
+        }
+      } catch (e) {} // Continue with the fallback if clipboard access was denied.
+      if (!copied) {
+        input.focus();
+        input.select();
+        try { copied = document.execCommand('copy'); } catch (e) {}
+        if (copied) btn.focus();
+      }
+      clearTimeout(resetTimer);
+      btn.textContent = copied ? 'Скопировано' : 'Нажмите Ctrl+C / ⌘C';
+      if (copied) resetTimer = setTimeout(function () { btn.textContent = 'copy'; }, 1200);
+    });
+  });
+})();
+(function () {
+  var root = document.getElementById('pihole-dash');
+  if (!root) return;
+  var url = root.getAttribute('data-url');
+
+  function fmt(n) {
+    n = Number(n) || 0;
+    return n.toLocaleString('ru-RU');
+  }
+  function fillTop(tbodyId, rows) {
+    var tb = document.getElementById(tbodyId);
+    if (!tb) return;
+    rows = rows || [];
+    if (!rows.length) {
+      tb.innerHTML = '<tr><td colspan="3" class="dim">нет данных</td></tr>';
+      return;
+    }
+    tb.innerHTML = rows.slice(0, 10).map(function (r, i) {
+      var name = String(r.name || '—').replace(/[<>&]/g, function (c) {
+        return ({'<':'&lt;','>':'&gt;','&':'&amp;'}[c]);
+      });
+      var badge = (r.via_tunnel || r.kind === 'name')
+        ? ' <span class="badge accent">туннель</span>' : '';
+      return '<tr><td class="dim">' + (i + 1) + '</td><td class="mono small">' +
+        name + badge + '</td><td class="right">' + fmt(r.count) + '</td></tr>';
+    }).join('');
+  }
+  function apply(d) {
+    if (!d) return;
+    var badge = document.getElementById('pd-badge');
+    var err = document.getElementById('pd-error');
+    if (badge) {
+      badge.textContent = d.ok ? ('API ' + (d.source || 'pihole')) : 'нет данных';
+      badge.className = 'badge ' + (d.ok ? 'ok' : 'warn');
+    }
+    if (err) {
+      if (d.ok || !d.error) { err.hidden = true; err.textContent = ''; }
+      else { err.hidden = false; err.textContent = d.error + ' — укажите пароль Pi-hole выше и сохраните, либо откройте admin.'; }
+    }
+    var q = d.queries || {}, cl = d.clients || {}, gr = d.gravity || {};
+    var el = function (id) { return document.getElementById(id); };
+    if (el('pd-total')) el('pd-total').textContent = fmt(q.total);
+    if (el('pd-forwarded')) el('pd-forwarded').textContent = fmt(q.forwarded);
+    if (el('pd-cached')) el('pd-cached').textContent = fmt(q.cached);
+    if (el('pd-blocked')) el('pd-blocked').textContent = fmt(q.blocked);
+    if (el('pd-pct')) el('pd-pct').textContent = (Number(q.percent_blocked) || 0).toFixed(1);
+    if (el('pd-pct-bar')) el('pd-pct-bar').style.width = Math.min(100, Number(q.percent_blocked) || 0) + '%';
+    if (el('pd-gravity')) el('pd-gravity').textContent = fmt(gr.domains);
+    if (el('pd-clients')) el('pd-clients').textContent = fmt(cl.active);
+    if (el('pd-clients-total')) el('pd-clients-total').textContent = fmt(cl.total);
+    if (el('pd-freq')) el('pd-freq').textContent = q.frequency ? Number(q.frequency).toFixed(1) : '—';
+    fillTop('pd-top-domains', d.top_domains);
+    fillTop('pd-top-blocked', d.top_blocked);
+    fillTop('pd-top-clients', d.top_clients);
+  }
+  function refresh() {
+    fetch(url, { credentials: 'same-origin', headers: { 'Accept': 'application/json' } })
+      .then(function (r) { return r.json(); })
+      .then(apply)
+      .catch(function () {});
+  }
+  var btn = document.getElementById('pd-refresh');
+  if (btn) btn.addEventListener('click', refresh);
+  setInterval(refresh, 30000);
+})();
+</script>
+{% endblock %}

@@ -1,0 +1,984 @@
+{% extends "base.html" %}
+{% import "_macros.html" as m %}
+{% import "_icons.html" as ic %}
+{% block title %}Ядро · {{ core.name }} · {{ app_name }}{% endblock %}
+{% block page_title %}{{ core.name }}{% endblock %}
+{% block page_sub %}Редактор ядра · после правок нажмите «Применить»{% endblock %}
+{% block top_actions %}
+<a class="btn ghost" href="{{ bp }}/cores">← Ядра</a>
+<form method="post" action="{{ bp }}/cores/{{ core.id }}/apply?tab={{ core_tab or 'general' }}" style="display:inline"
+      onsubmit="return confirm('Проверить конфиг (xray -test) и применить к нодам? При ошибке — откат к предыдущей версии.')">
+  <button class="btn">Применить</button>
+</form>
+<form method="post" action="{{ bp }}/cores/{{ core.id }}/sync-nodes" style="display:inline"
+      onsubmit="return confirm('Sync всех нод с этим ядром (без повторной проверки)?')">
+  <button class="btn ghost" {% if not usage %}disabled{% endif %}>Sync ноды ({{ usage }})</button>
+</form>
+{% endblock %}
+{% block head %}
+<style>
+  .core-panel { display: none }
+  .core-panel.active { display: block }
+  .core-tabs a { cursor: pointer }
+  select.route-multi {
+    width: 100%; min-height: 7rem; font: inherit;
+    background: var(--surface-2); color: var(--text);
+    border: 1px solid var(--border); border-radius: 10px; padding: .35rem .45rem;
+  }
+</style>
+{% endblock %}
+{% block content %}
+
+{% if not is_master %}
+<div class="card"><div class="badge warn">Только на master</div></div>
+{% else %}
+
+{% set dns = preview_dns or {} %}
+{% set fake = dns.fakedns if dns.fakedns is mapping else {} %}
+
+<div class="card">
+  <div class="flex between" style="flex-wrap:wrap;gap:.75rem;align-items:center">
+    <div>
+      <h3 style="margin:0">{{ core.name }}
+        {% if summary.is_default %}<span class="badge ok">мастер-нода</span>{% endif %}
+        {% if core.inherit_master %}<span class="badge ok">наследует</span>{% else %}<span class="badge warn">снимок</span>{% endif %}
+      </h3>
+      <div class="dim small mono">{{ core.id }} · {{ core.engine or 'xray' }} · нод: {{ usage }}
+        {% if applied_at %} · применено {{ applied_at }}{% elif not has_applied %} · ещё не применялось{% endif %}
+      </div>
+    </div>
+    <div class="actions" style="flex-wrap:wrap">
+      <form method="post" action="{{ bp }}/cores/{{ core.id }}/apply?tab={{ core_tab or 'general' }}"
+            onsubmit="return confirm('Проверить и применить? При ошибке — откат.')">
+        <button class="btn sm">Применить</button>
+      </form>
+      <form method="post" action="{{ bp }}/cores/{{ core.id }}/duplicate"><button class="btn ghost sm">Дублировать</button></form>
+      <form method="post" action="{{ bp }}/cores/{{ core.id }}/refresh"
+            onsubmit="return confirm('Перезаписать срезы ядра с мастера?')">
+        <button class="btn ghost sm">С мастера</button>
+      </form>
+    </div>
+  </div>
+  <div class="hint mt">
+    Правки на вкладках сохраняются в профиль ядра. <b>Применить</b> запускает <code>xray -test</code>;
+    при ошибке конфиг откатывается к последней успешной версии.
+    {% if core.inherit_master %}Сейчас <b>наследует мастер</b> — правки пишутся в live-мастер.{% endif %}
+  </div>
+</div>
+
+<div class="tabs core-tabs" id="core-tabs">
+  {% for key, label in core_tabs %}
+  <a href="{{ bp }}/cores/{{ core.id }}{% if key != 'general' %}?tab={{ key }}{% endif %}"
+     data-tab="{{ key }}"
+     class="{% if core_tab == key %}active{% endif %}">{{ label }}</a>
+  {% endfor %}
+</div>
+
+{# ===================== GENERAL ===================== #}
+<section class="core-panel {% if core_tab == 'general' %}active{% endif %}" data-panel="general">
+  <form class="card" method="post" action="{{ bp }}/cores/{{ core.id }}/save" style="max-width:720px">
+    <input type="hidden" name="stay" value="1">
+    <h3>Профиль</h3>
+    <div class="row">
+      <div style="flex:2"><label class="f">Название <span class="req">*</span></label><input name="name" value="{{ core.name }}" required aria-required="true"></div>
+      <div style="flex:2"><label class="f">Комментарий</label><input name="remark" value="{{ core.remark or '' }}"></div>
+    </div>
+    <div class="mt">
+      {{ m.check('inherit_master', core.inherit_master, 'Наследует мастер (live). Снимите, чтобы править срезы отдельно.') }}
+    </div>
+    <input type="hidden" name="xray_flags_form" value="1">
+    <div class="mt">
+      {{ m.check('stats_user_online', (core.xray_settings or {}).get('stats_user_online', True), 'Онлайн клиентов (statsUserOnline) — IP в Дашборде / лимит IP') }}
+    </div>
+    <div class="hint">Без этой галочки Direct-ноды не отдают online IP → на Дашборде «Онлайн: 0».</div>
+    <div class="actions mt"><button class="btn ghost">Сохранить профиль</button></div>
+  </form>
+
+  <div class="grid g2">
+    <div class="card">
+      <div class="card-head"><h3>Входящие</h3>
+        <button type="button" class="btn ghost sm" data-goto="inbounds">Открыть</button></div>
+      {% if preview_inbounds %}
+      <table><thead><tr><th>Tag</th><th>Port</th></tr></thead><tbody>
+        {% for i in preview_inbounds[:8] %}
+        <tr><td class="mono">{{ i.tag }}</td><td>{{ i.port or '—' }}</td></tr>
+        {% endfor %}
+      </tbody></table>
+      {% else %}<div class="empty">Нет inbounds</div>{% endif %}
+    </div>
+    <div class="card">
+      <div class="card-head"><h3>Исходящие</h3>
+        <button type="button" class="btn ghost sm" data-goto="outbounds">Открыть</button></div>
+      {% if preview_outbounds %}
+      <table><thead><tr><th>Tag</th><th>Тип</th></tr></thead><tbody>
+        {% for o in preview_outbounds[:8] %}
+        <tr><td class="mono">{{ o.tag }}</td><td class="small">{{ o.kind or (o.config or {}).protocol or '—' }}</td></tr>
+        {% endfor %}
+      </tbody></table>
+      {% else %}<div class="empty">Нет outbounds</div>{% endif %}
+    </div>
+    <div class="card">
+      <div class="card-head"><h3>Маршрутизация</h3>
+        <button type="button" class="btn ghost sm" data-goto="routing">Открыть</button></div>
+      {% if preview_routes %}
+      <table><thead><tr><th>Правило</th><th>→</th></tr></thead><tbody>
+        {% for r in preview_routes[:8] %}
+        <tr><td>{{ r.name }}</td><td class="mono small">{{ r.outbound or 'direct' }}</td></tr>
+        {% endfor %}
+      </tbody></table>
+      {% else %}<div class="empty">Нет правил</div>{% endif %}
+    </div>
+    <div class="card">
+      <div class="card-head"><h3>Балансировщики</h3>
+        <button type="button" class="btn ghost sm" data-goto="balancers">Открыть</button></div>
+      {% if preview_balancers %}
+      <table><thead><tr><th>Key</th><th></th></tr></thead><tbody>
+        {% for k, b in preview_balancers.items() %}
+        <tr><td class="mono">{{ k }}</td>
+          <td>{% if b.enabled %}<span class="badge ok">on</span>{% else %}<span class="badge">off</span>{% endif %}</td></tr>
+        {% endfor %}
+      </tbody></table>
+      {% else %}<div class="empty">Нет</div>{% endif %}
+    </div>
+  </div>
+
+  {% if nodes %}
+  <div class="card">
+    <h3>Ноды на этом ядре</h3>
+    <ul style="margin:0;padding-left:1.1rem">
+      {% for n in nodes %}
+      <li><b>{{ n.name }}</b> <span class="dim mono small">{{ n.domain or n.url }}</span></li>
+      {% endfor %}
+    </ul>
+  </div>
+  {% endif %}
+
+  <div class="actions" style="flex-wrap:wrap;margin:.5rem 0 1.2rem;gap:.5rem">
+    {% if not summary.is_default %}
+    <form method="post" action="{{ bp }}/cores/{{ core.id }}/default"
+          onsubmit="return confirm('Сделать ядром мастер-ноды (по умолчанию)?')">
+      <button class="btn ghost">Сделать мастер-нодой</button>
+    </form>
+    <form method="post" action="{{ bp }}/cores/{{ core.id }}/delete"
+          onsubmit="return confirm('Удалить ядро?')">
+      <button class="btn danger">Удалить</button>
+    </form>
+    {% endif %}
+  </div>
+</section>
+
+{# ===================== INBOUNDS ===================== #}
+{% set core_ib_next = '/cores/' ~ core.id ~ '?tab=inbounds' %}
+<section class="core-panel {% if core_tab == 'inbounds' %}active{% endif %}" data-panel="inbounds">
+  <div class="card-head" style="margin-bottom:.75rem">
+    <h3 style="margin:0">Входящие</h3>
+    <a class="btn sm" href="{{ bp }}/inbounds/new?next={{ core_ib_next|urlencode }}">{{ ic.icon('plus') }}Добавить</a>
+  </div>
+  <div class="card" style="padding:0">
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Tag</th><th>Port</th><th>Протокол</th><th></th><th class="right">Действия</th></tr></thead>
+        <tbody>
+        {% for i in preview_inbounds %}
+          <tr {% if i.enabled is defined and not i.enabled %}style="opacity:.5"{% endif %}>
+            <td class="mono"><b>{% if i.country %}{{ flag_emoji(i.country) }} {% endif %}{{ i.tag }}</b>{% if i.remark %}<div class="dim small">{{ i.remark }}</div>{% endif %}</td>
+            <td>{{ i.port or '—' }}</td>
+            <td class="small">{{ i.protocol or '—' }}
+              {% if not i.direct and (i.stream.security or 'none') == 'none' and (i.stream.network or '') in ('ws','grpc','httpupgrade','xhttp') %}
+              <span class="badge ok" title="В ссылке клиента: security=tls, :443 через nginx">nginx→tls</span>
+              {% elif i.direct %}<span class="badge">direct</span>{% endif %}
+            </td>
+            <td>{% if i.enabled is not defined or i.enabled %}<span class="badge ok">on</span>{% else %}<span class="badge">off</span>{% endif %}</td>
+            <td>
+              <div class="actions" style="justify-content:flex-end">
+                <a class="btn ghost icon" title="Изменить (полные настройки)"
+                   href="{{ bp }}/inbounds/{{ i.id }}/edit?next={{ core_ib_next|urlencode }}">{{ ic.icon('edit') }}</a>
+                <form method="post" action="{{ bp }}/cores/{{ core.id }}/panel/inbounds/toggle">
+                  <input type="hidden" name="id" value="{{ i.id }}">
+                  <button class="btn ghost icon" title="Вкл/выкл">{{ ic.icon('power') }}</button>
+                </form>
+                <form method="post" action="{{ bp }}/cores/{{ core.id }}/panel/inbounds/delete"
+                      onsubmit="return confirm('Удалить inbound {{ i.tag }}?')">
+                  <input type="hidden" name="id" value="{{ i.id }}">
+                  <button class="btn danger icon">{{ ic.icon('trash') }}</button>
+                </form>
+              </div>
+            </td>
+          </tr>
+        {% else %}
+          <tr><td colspan="5" class="empty">Нет inbounds — нажмите «Добавить» или «С мастера»</td></tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+  <div class="hint">Создание и правка — полная форма inbound (nginx / Reality / WS / uTLS и т.д.). Без «Напрямую на порт» в ссылке клиента подставляется <code>security=tls</code> на :443. После правок нажмите <b>Применить</b>.</div>
+</section>
+
+{# ===================== OUTBOUNDS ===================== #}
+<section class="core-panel {% if core_tab == 'outbounds' %}active{% endif %}" data-panel="outbounds">
+  <div class="card-head" style="margin-bottom:.75rem">
+    <h3 style="margin:0">Исходящие</h3>
+    <button type="button" class="btn sm js-ob-add">{{ ic.icon('plus') }}Добавить</button>
+  </div>
+  <form class="card" method="post" action="{{ bp }}/cores/{{ core.id }}/panel/outbounds/cascade"
+        style="margin-bottom:.75rem;padding:.85rem 1rem;max-width:920px">
+    {{ m.check('cascade', core.cascade if core.cascade is defined else True, 'Каскад') }}
+    <div class="hint mt" style="margin-bottom:.5rem">
+      Каскад: клиент получает только inbound (LOOP) и правила с outbound <code>client</code>
+      (обход VPN на устройстве). Остальная маршрутизация (<code>node_*</code>, direct, балансировщики)
+      выполняется <b>на сервере</b>.
+    </div>
+    <button class="btn sm" type="submit">Сохранить</button>
+  </form>
+  <div class="card" style="padding:0">
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Tag</th><th>Тип</th><th></th><th class="right">Действия</th></tr></thead>
+        <tbody>
+        {% for o in preview_outbounds %}
+          <tr {% if o.enabled is defined and not o.enabled %}style="opacity:.5"{% endif %}>
+            <td class="mono"><b>{{ o.tag }}</b>{% if o.remark %}<div class="dim small">{{ o.remark }}</div>{% endif %}</td>
+            <td><span class="badge">{{ o.kind or (o.config or {}).protocol or 'custom' }}</span>
+              {% if o.in_sub %}<span class="badge ok">sub</span>{% endif %}
+              {% if o.kind == 'node' %}<span class="badge">нода</span>{% endif %}
+            </td>
+            <td>{% if o.enabled is not defined or o.enabled %}<span class="badge ok">on</span>{% else %}<span class="badge">off</span>{% endif %}</td>
+            <td>
+              <div class="actions" style="justify-content:flex-end">
+                {% if o.kind != 'node' %}
+                <button type="button" class="btn ghost icon js-ob-edit" title="Изменить"
+                        data-tag="{{ o.tag }}">{{ ic.icon('edit') }}</button>
+                {% endif %}
+                <form method="post" action="{{ bp }}/cores/{{ core.id }}/panel/outbounds/sub">
+                  <input type="hidden" name="tag" value="{{ o.tag }}">
+                  <button class="btn ghost icon" title="В подписке">{{ ic.icon('link') }}</button>
+                </form>
+                <form method="post" action="{{ bp }}/cores/{{ core.id }}/panel/outbounds/toggle">
+                  <input type="hidden" name="tag" value="{{ o.tag }}">
+                  <button class="btn ghost icon" title="Вкл/выкл">{{ ic.icon('power') }}</button>
+                </form>
+                {% if o.kind != 'node' %}
+                <form method="post" action="{{ bp }}/cores/{{ core.id }}/panel/outbounds/delete"
+                      onsubmit="return confirm('Удалить {{ o.tag }}?')">
+                  <input type="hidden" name="tag" value="{{ o.tag }}">
+                  <button class="btn danger icon">{{ ic.icon('trash') }}</button>
+                </form>
+                {% endif %}
+              </div>
+            </td>
+          </tr>
+        {% else %}
+          <tr><td colspan="4" class="empty">Нет custom outbounds</td></tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+  <div class="hint">Конфиги нод добавляются автоматически <b>выключенными</b> — включайте вручную. Новый custom outbound тоже выключен. Затем <b>Применить</b>.</div>
+</section>
+
+{# ===================== ROUTING ===================== #}
+<section class="core-panel {% if core_tab == 'routing' %}active{% endif %}" data-panel="routing">
+  <div class="card-head" style="margin-bottom:.75rem">
+    <h3 style="margin:0">Маршрутизация</h3>
+    <button type="button" class="btn sm" onclick="openCoreRouteAdd()">{{ ic.icon('plus') }}Правило</button>
+  </div>
+  <div class="card" style="padding:0">
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>#</th><th>Правило</th><th>Условия</th><th>→</th><th class="right">Действия</th></tr></thead>
+        <tbody>
+        {% for r in preview_routes %}
+          <tr {% if r.enabled is defined and not r.enabled %}style="opacity:.5"{% endif %}>
+            <td class="dim">{{ loop.index }}</td>
+            <td><b>{{ r.name }}</b>{% if r.enabled is defined and not r.enabled %} <span class="badge">выкл</span>{% endif %}</td>
+            <td class="small">
+              {% for key in ['domain','ip','protocol','network','port'] %}
+                {% set v = r.get(key) %}
+                {% if v %}<div><span class="dim">{{ key }}:</span> <span class="mono">{{ v if v is string else v|join(', ') }}</span></div>{% endif %}
+              {% endfor %}
+            </td>
+            <td class="mono small">{{ r.outbound or r.outbound_tag or 'direct' }}</td>
+            <td>
+              <div class="actions" style="justify-content:flex-end">
+                <button type="button" class="btn ghost icon" title="Изменить"
+                        onclick='openCoreRouteEdit({{ r|tojson }})'>{{ ic.icon('edit') }}</button>
+                <form method="post" action="{{ bp }}/cores/{{ core.id }}/panel/routing/up">
+                  <input type="hidden" name="name" value="{{ r.name }}">
+                  <button class="btn ghost icon" {% if loop.first %}disabled{% endif %}>{{ ic.icon('up') }}</button>
+                </form>
+                <form method="post" action="{{ bp }}/cores/{{ core.id }}/panel/routing/down">
+                  <input type="hidden" name="name" value="{{ r.name }}">
+                  <button class="btn ghost icon" {% if loop.last %}disabled{% endif %}>{{ ic.icon('down') }}</button>
+                </form>
+                <form method="post" action="{{ bp }}/cores/{{ core.id }}/panel/routing/toggle">
+                  <input type="hidden" name="name" value="{{ r.name }}">
+                  <button class="btn ghost icon">{{ ic.icon('power') }}</button>
+                </form>
+                <form method="post" action="{{ bp }}/cores/{{ core.id }}/panel/routing/delete"
+                      onsubmit="return confirm('Удалить {{ r.name }}?')">
+                  <input type="hidden" name="name" value="{{ r.name }}">
+                  <button class="btn danger icon">{{ ic.icon('trash') }}</button>
+                </form>
+              </div>
+            </td>
+          </tr>
+        {% else %}
+          <tr><td colspan="5" class="empty">Своих правил нет</td></tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <dialog id="dlg-core-route-add" style="max-width:760px">
+    <form method="post" action="{{ bp }}/cores/{{ core.id }}/panel/routing/add" id="form-core-route-add">
+      <div class="card-head"><h3>Новое правило</h3>
+        <button type="button" class="btn ghost sm" onclick="this.closest('dialog').close()">✕</button></div>
+      {% include "_route_form_fields.html" %}
+      <div class="actions mt"><button class="btn">Добавить</button></div>
+    </form>
+  </dialog>
+  <dialog id="dlg-core-route-edit" style="max-width:760px">
+    <form method="post" action="{{ bp }}/cores/{{ core.id }}/panel/routing/save" id="form-core-route-edit">
+      <input type="hidden" name="old_name" id="core-route-old-name" value="">
+      <div class="card-head"><h3>Изменить правило</h3>
+        <button type="button" class="btn ghost sm" onclick="this.closest('dialog').close()">✕</button></div>
+      {% include "_route_form_fields.html" %}
+      <div class="actions mt"><button class="btn">Сохранить</button></div>
+    </form>
+  </dialog>
+</section>
+
+{# ===================== BALANCERS ===================== #}
+<section class="core-panel {% if core_tab == 'balancers' %}active{% endif %}" data-panel="balancers">
+  <div class="grid g2">
+  {% for key, b in preview_balancers.items() %}
+    <form class="card" method="post" action="{{ bp }}/cores/{{ core.id }}/panel/balancers/save">
+      <input type="hidden" name="key" value="{{ key }}">
+      <div class="card-head">
+        <h3>{{ b.label or b.tag or key }}</h3>
+        <span class="badge {% if b.enabled %}ok{% endif %}">{{ 'включён' if b.enabled else 'выключен' }}</span>
+      </div>
+      <div class="small muted">strategy <code>{{ b.strategy or key }}</code> · tag <code>{{ b.tag or key }}</code> · только маршрутизация</div>
+      <div class="mt">{{ m.check('enabled', b.enabled, 'Включён') }}</div>
+      <label class="f">Название (в панели)</label>
+      <input name="label" value="{{ b.label or '' }}" maxlength="80" placeholder="для себя">
+      <div class="hint">В Custom JSON / Happ: strategy и тип этого балансировщика попадают в клиентский профиль (selector = все inbound ядра). В обычной base64-подписке не виден.</div>
+      {% if key != 'random' %}
+      <div class="row">
+        <div><label class="f">Probe URL</label><input name="probe_url" value="{{ b.probe_url or '' }}"></div>
+        <div style="max-width:140px"><label class="f">Интервал</label><input name="probe_interval" value="{{ b.probe_interval or '' }}"></div>
+      </div>
+      {% else %}
+      <input type="hidden" name="probe_url" value="{{ b.probe_url or '' }}">
+      <input type="hidden" name="probe_interval" value="{{ b.probe_interval or '' }}">
+      {% endif %}
+      {% if key == 'least_load' %}
+      <div class="row">
+        <div><label class="f">expected</label><input name="expected" type="number" min="1" max="10" value="{{ b.expected or 1 }}"></div>
+        <div><label class="f">max RTT</label><input name="max_rtt" value="{{ b.max_rtt or '1s' }}"></div>
+        <div><label class="f">tolerance</label><input name="tolerance" type="number" step="0.01" min="0" max="1" value="{{ b.tolerance or 0.15 }}"></div>
+      </div>
+      {% endif %}
+      <label class="f">Fallback</label>
+      <select name="fallback">
+        <option value="none" {% if b.fallback == 'none' %}selected{% endif %}>none</option>
+        <option value="direct" {% if b.fallback == 'direct' or not b.fallback %}selected{% endif %}>direct</option>
+        <option value="block" {% if b.fallback == 'block' %}selected{% endif %}>block</option>
+        {% for o in preview_outbounds %}
+        <option value="{{ o.tag }}" {% if b.fallback == o.tag %}selected{% endif %}>{{ o.tag }}</option>
+        {% endfor %}
+      </select>
+      <label class="f">Участники</label>
+      <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:.1rem .5rem">
+        {% for o in preview_outbounds %}
+          <label class="check small"><input type="checkbox" name="members" value="{{ o.tag }}"
+            {% if not b.members or o.tag in b.members %}checked{% endif %}>{{ o.tag }}</label>
+        {% else %}
+          <span class="dim small">Нет custom outbounds</span>
+        {% endfor %}
+      </div>
+      <div class="actions mt"><button class="btn">Сохранить</button></div>
+    </form>
+  {% else %}
+    <div class="card"><div class="empty">Нет балансировщиков</div></div>
+  {% endfor %}
+  </div>
+</section>
+
+{# ===================== DNS ===================== #}
+<section class="core-panel {% if core_tab == 'dns' %}active{% endif %}" data-panel="dns">
+  <form class="card" method="post" action="{{ bp }}/cores/{{ core.id }}/panel/dns/save" style="max-width:920px">
+    <h3>DNS</h3>
+    {{ m.check('enabled', dns.enabled, 'Встроенный DNS Xray') }}
+    <div class="row">
+      <div><label class="f">Серверы (по строке)</label>
+        <textarea name="servers" class="mono" rows="5">{{ (dns.servers or [])|join('\n') }}</textarea></div>
+      <div><label class="f">Hosts (domain = ip)</label>
+        <textarea name="hosts" class="mono" rows="5">{% for k, v in (dns.hosts or {}).items() %}{{ k }} = {{ v }}
+{% endfor %}</textarea></div>
+    </div>
+    <div class="row">
+      <div><label class="f">queryStrategy</label>
+        <select name="query_strategy">
+          {% for q in ('UseIP', 'UseIPv4', 'UseIPv6') %}
+          <option value="{{ q }}" {% if (dns.query_strategy or 'UseIP') == q %}selected{% endif %}>{{ q }}</option>
+          {% endfor %}
+        </select>
+      </div>
+      <div>{{ m.check('disable_cache', dns.disable_cache, 'disableCache') }}</div>
+    </div>
+    <h3 class="mt">FakeDNS</h3>
+    {{ m.check('fakedns', fake.enabled, 'Включить FakeDNS') }}
+    <div class="row">
+      <div><label class="f">Пул</label><input name="fake_pool" value="{{ fake.pool or '198.18.0.0/15' }}"></div>
+      <div><label class="f">Размер</label><input name="fake_size" type="number" value="{{ fake.size or 65535 }}"></div>
+    </div>
+    <div class="actions mt"><button class="btn">Сохранить</button></div>
+  </form>
+</section>
+
+{# ===================== ADVANCED ===================== #}
+{# ===================== SUBSCRIPTION CUSTOM JSON ===================== #}
+<section class="core-panel {% if core_tab == 'subjson' %}active{% endif %}" data-panel="subjson">
+  <div class="card" style="max-width:960px">
+    <h3>JSON-подписка для этого ядра</h3>
+    <div class="hint">
+      В подписке (Happ / <code>?format=json</code>) каждое ядро — <b>один профиль</b>.
+      При включённом <b>Каскад</b>: в телефон только inbound + правила с outbound <code>client</code>
+      (direct на устройстве). Остальные маршруты ядра — на сервере.
+      <code>subjectSelector</code> = теги inbound. Happ JSON обновляется автоматически.
+    </div>
+    <div class="actions mt">
+      <form method="post" action="{{ bp }}/cores/{{ core.id }}/subjson-generate" style="display:inline">
+        <button class="btn" type="submit">Сгенерировать из inbounds</button>
+      </form>
+    </div>
+  </div>
+  <form class="card mt" method="post" action="{{ bp }}/cores/{{ core.id }}/save" style="max-width:960px">
+    <input type="hidden" name="stay" value="1">
+    <input type="hidden" name="tab" value="subjson">
+    <input type="hidden" name="sub_custom_json_form" value="1">
+    <h3>Custom JSON (ручной шаблон)</h3>
+    <div class="hint">
+      Если галочка включена — вместо авто-сборки подставляется этот шаблон
+      (на каждую ноду с этим ядром, <code>{{ '{{host}}' }}</code> = домен ноды).
+      Можно вставить готовый Japan/Ascella JSON или нажать «Сгенерировать из inbounds» выше.
+    </div>
+    <div class="mt">
+      {{ m.check('sub_custom_json', core.sub_custom_json, 'Custom JSON') }}
+    </div>
+    <div class="mt">
+      <label class="f">Шаблон клиентского Xray JSON</label>
+      <textarea name="sub_custom_json_template" class="mono" rows="22" spellcheck="false"
+                placeholder='Нажмите «Сгенерировать из inbounds» или вставьте полный клиентский JSON'>{{ core.sub_custom_json_template or '' }}</textarea>
+    </div>
+    <div class="hint mt">
+      Плейсхолдеры (в строках JSON):
+      <code>{{ '{{uuid}}' }}</code>,
+      <code>{{ '{{email}}' }}</code>,
+      <code>{{ '{{password}}' }}</code>,
+      <code>{{ '{{host}}' }}</code>,
+      <code>{{ '{{remark}}' }}</code>,
+      <code>{{ '{{uuid:TAG}}' }}</code>.
+      Сырая вставка массива: <code>"outbounds": {{ '{{outbounds}}' }}</code> — авто outbounds из inbound ядра.
+    </div>
+    <div class="actions mt"><button class="btn">Сохранить</button></div>
+  </form>
+</section>
+
+<section class="core-panel {% if core_tab == 'advanced' %}active{% endif %}" data-panel="advanced">
+  <form class="card" method="post" action="{{ bp }}/cores/{{ core.id }}/panel/advanced/save" style="max-width:920px">
+    <h3>Patch конфигурации (template)</h3>
+    <textarea name="template_patch" class="mono" rows="18" spellcheck="false"
+              placeholder='{"policy": {"levels": {"0": {"connIdle": 600}}}}'>{{ template_patch_text }}</textarea>
+    <div class="hint">JSON глубоко сливается поверх сгенерированного конфига ядра. После сохранения — <b>Применить</b>.</div>
+    <div class="actions mt"><button class="btn">Сохранить</button></div>
+  </form>
+</section>
+
+{# Dialogs outside .core-panel — showModal fails inside display:none ancestors #}
+<dialog id="dlg-core-ib" style="max-width:760px;width:calc(100% - 1.5rem)">
+  <form method="post" action="{{ bp }}/cores/{{ core.id }}/panel/inbounds/save" id="form-core-ib">
+    <input type="hidden" name="id" id="core-ib-id" value="">
+    <div class="card-head"><h3 id="core-ib-title">Новый inbound</h3>
+      <button type="button" class="btn ghost sm" onclick="this.closest('dialog').close()">✕</button></div>
+    <div class="row">
+      <div><label class="f">Протокол</label>
+        <select name="protocol" id="core-ib-proto">
+          {% for p in protocols %}<option value="{{ p }}">{{ p }}</option>{% endfor %}
+        </select></div>
+      <div><label class="f">Tag <span class="req">*</span></label><input name="tag" id="core-ib-tag" required aria-required="true" pattern="[A-Za-z0-9._-]+"></div>
+      <div style="max-width:110px"><label class="f">Port</label><input name="port" id="core-ib-port" type="number" min="1" max="65535" value="{{ free_ib_port }}"></div>
+    </div>
+    <div class="row">
+      <div style="flex:1"><label class="f">Название в подписке</label><input name="remark" id="core-ib-remark" placeholder="Frankfurt / DE-1"></div>
+      <div style="max-width:14rem">
+        <label class="f">Флаг</label>
+        <select name="country" id="core-ib-country">
+          {% for fc in flag_choices() %}
+          <option value="{{ fc.code }}">{{ fc.flag }} {% if fc.code %}{{ fc.code }} — {% endif %}{{ fc.label }}</option>
+          {% endfor %}
+        </select>
+      </div>
+      <div>{{ m.check('enabled', True, 'Включён') }}</div>
+    </div>
+    <div class="hint" id="core-ib-sub-preview-hint">В клиенте: <b id="core-ib-sub-preview">название</b></div>
+
+    <div class="row" data-ib-show="stream">
+      <div><label class="f">Network</label>
+        <select name="network" id="core-ib-net">
+          {% for n in networks if n != 'hysteria' %}<option value="{{ n }}">{{ n }}</option>{% endfor %}
+        </select></div>
+      <div><label class="f">Security</label>
+        <select name="security" id="core-ib-sec">
+          {% for s in securities %}<option value="{{ s }}">{{ s }}</option>{% endfor %}
+        </select></div>
+      <div><label class="f">Fingerprint</label>
+        <select name="client_fp" id="core-ib-fp">
+          {% for f in fingerprints %}<option value="{{ f }}">{{ f }}</option>{% endfor %}
+        </select></div>
+    </div>
+
+    <div class="row" data-ib-show="vless">
+      <div><label class="f">Flow</label>
+        <select name="flow" id="core-ib-flow"><option value="">нет</option><option>xtls-rprx-vision</option></select></div>
+    </div>
+
+    <div class="row" data-ib-show="ss">
+      <div><label class="f">SS method</label>
+        <select name="ss_method" id="core-ib-ss-method">
+          {% for s in ('aes-128-gcm','aes-256-gcm','chacha20-poly1305','2022-blake3-aes-128-gcm','2022-blake3-aes-256-gcm') %}
+          <option value="{{ s }}">{{ s }}</option>{% endfor %}
+        </select></div>
+      <div style="flex:0 0 auto"><label class="f">&nbsp;</label>
+        <label class="check"><input type="checkbox" name="ss_regen" id="core-ib-ss-regen" value="1"> Перегенерировать пароль</label></div>
+    </div>
+
+    <div class="row" data-ib-show="ws">
+      <div><label class="f">WS path</label><input name="ws_path" id="core-ib-ws-path" value="/"></div>
+      <div><label class="f">WS host</label><input name="ws_host" id="core-ib-ws-host"></div>
+    </div>
+    <div class="row" data-ib-show="grpc">
+      <div><label class="f">gRPC service</label><input name="grpc_service" id="core-ib-grpc" value="grpc"></div>
+    </div>
+    <div class="row" data-ib-show="xhttp">
+      <div><label class="f">XHTTP path</label><input name="xh_path" id="core-ib-xh-path" value="/"></div>
+      <div><label class="f">XHTTP host</label><input name="xh_host" id="core-ib-xh-host"></div>
+    </div>
+    <div class="row" data-ib-show="httpupgrade">
+      <div><label class="f">HTTPUpgrade path</label><input name="hu_path" id="core-ib-hu-path" value="/"></div>
+      <div><label class="f">HTTPUpgrade host</label><input name="hu_host" id="core-ib-hu-host"></div>
+    </div>
+
+    <div data-ib-show="reality" id="core-ib-reality">
+      <h3 class="mt">Reality</h3>
+      <div class="row">
+        <div><label class="f">Dest</label><input name="r_dest" id="core-ib-rdest" value="www.cloudflare.com:443"></div>
+        <div><label class="f">Server names</label><input name="r_names" id="core-ib-rnames" value="www.cloudflare.com"></div>
+      </div>
+      <div class="row">
+        <div style="flex:2"><label class="f">Short IDs</label>
+          <div class="flex" style="gap:.4rem">
+            <input name="r_sids" id="core-ib-rsids" class="mono" style="flex:1">
+            <button type="button" class="btn ghost sm" onclick="coreRegenShortIds()">↻</button>
+          </div></div>
+      </div>
+      <div class="row">
+        <div><label class="f">Private key</label>
+          <div class="flex" style="gap:.4rem">
+            <input name="r_priv" id="core-ib-rpriv" class="mono" style="flex:1">
+          </div></div>
+        <div><label class="f">Public key</label>
+          <input name="r_pub" id="core-ib-rpub" class="mono"></div>
+      </div>
+      <div class="actions" style="margin-top:.5rem">
+        <button type="button" class="btn ghost sm" onclick="coreRegenReality()">Перегенерировать ключи Reality</button>
+      </div>
+    </div>
+
+    <div class="actions mt"><button class="btn" id="core-ib-submit">Добавить</button></div>
+  </form>
+</dialog>
+
+<dialog id="dlg-core-ob" style="max-width:720px;width:calc(100% - 1.5rem)">
+  <form method="post" action="{{ bp }}/cores/{{ core.id }}/panel/outbounds/save" id="form-core-ob">
+    <input type="hidden" name="edit_tag" id="core-ob-edit" value="">
+    <input type="hidden" name="mode" id="core-ob-mode" value="link">
+    <div class="card-head"><h3 id="core-ob-title">Новый outbound</h3>
+      <button type="button" class="btn ghost sm" onclick="this.closest('dialog').close()">✕</button></div>
+    <div class="tabs" id="core-ob-tabs">
+      <a href="#" data-ob-mode="link" class="active">Ссылка</a>
+      <a href="#" data-ob-mode="json">JSON</a>
+    </div>
+    <div class="row">
+      <div><label class="f">Tag</label><input name="tag" id="core-ob-tag" pattern="[A-Za-z0-9._-]*" placeholder="из названия ссылки"></div>
+      <div><label class="f">Название</label><input name="remark" id="core-ob-remark"></div>
+      <div style="max-width:90px"><label class="f">Страна</label><input name="country" id="core-ob-country" maxlength="2" style="text-transform:uppercase"></div>
+    </div>
+    <div class="hint" id="core-ob-tag-hint">Tag можно менять. Из ссылки подставится из #fragment (например Romania-Wi-Fi).</div>
+    <div data-ob-pane="link">
+      <label class="f">Ссылка</label>
+      <div class="flex" style="gap:.4rem">
+        <input name="link" id="core-ob-link" style="flex:1" placeholder="vless:// vmess:// trojan:// ss:// …">
+        <button type="button" class="btn ghost sm" onclick="coreParseObLink()">Разобрать</button>
+      </div>
+    </div>
+    <div data-ob-pane="json" hidden>
+      <label class="f">Xray outbound JSON</label>
+      <textarea name="json" id="core-ob-json" class="mono" rows="14" spellcheck="false" placeholder='{"protocol":"vless","settings":{…}}'></textarea>
+    </div>
+    <div class="actions mt"><button class="btn" id="core-ob-submit">Добавить</button></div>
+  </form>
+</dialog>
+
+<script>
+(function () {
+  var tabs = document.getElementById('core-tabs');
+  if (!tabs) return;
+  var base = {{ (bp ~ '/cores/' ~ core.id)|tojson }};
+
+  function showTab(key, push) {
+    key = key || 'general';
+    tabs.querySelectorAll('a[data-tab]').forEach(function (a) {
+      a.classList.toggle('active', a.getAttribute('data-tab') === key);
+    });
+    document.querySelectorAll('.core-panel').forEach(function (p) {
+      p.classList.toggle('active', p.getAttribute('data-panel') === key);
+    });
+    var url = key === 'general' ? base : (base + '?tab=' + encodeURIComponent(key));
+    if (push !== false) {
+      try { history.replaceState({ coreTab: key }, '', url); } catch (e) {}
+    }
+    var applyBase = {{ (bp ~ '/cores/' ~ core.id ~ '/apply')|tojson }};
+    document.querySelectorAll('form[action*="/apply"]').forEach(function (f) {
+      f.setAttribute('action', applyBase + '?tab=' + encodeURIComponent(key));
+    });
+  }
+
+  tabs.addEventListener('click', function (e) {
+    var a = e.target.closest('a[data-tab]');
+    if (!a) return;
+    e.preventDefault();
+    showTab(a.getAttribute('data-tab'), true);
+  });
+
+  document.querySelectorAll('[data-goto]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      showTab(btn.getAttribute('data-goto'), true);
+    });
+  });
+
+  window.addEventListener('popstate', function () {
+    var q = new URLSearchParams(location.search).get('tab') || 'general';
+    showTab(q, false);
+  });
+})();
+
+function _lines(v) {
+  if (!v) return '';
+  return Array.isArray(v) ? v.join('\n') : String(v);
+}
+function _list(v) {
+  if (!v) return [];
+  if (Array.isArray(v)) return v.map(String);
+  return String(v).split(/[\n,]+/).map(function (s) { return s.trim(); }).filter(Boolean);
+}
+function _selectMulti(sel, values) {
+  if (!sel) return;
+  var want = {};
+  _list(values).forEach(function (v) { want[v] = true; });
+  Array.prototype.forEach.call(sel.options, function (opt) {
+    opt.selected = !!want[opt.value];
+  });
+}
+function fillCoreRouteForm(form, r) {
+  form.querySelector('[name="name"]').value = r.name || '';
+  form.querySelector('[name="outbound"]').value = r.outbound || r.outbound_tag || 'direct';
+  form.querySelector('[name="domain"]').value = _lines(r.domain);
+  form.querySelector('[name="ip"]').value = _lines(r.ip);
+  _selectMulti(form.querySelector('select[name="user"]'), r.user);
+  form.querySelector('[name="network"]').value = r.network || '';
+  form.querySelector('[name="port"]').value = r.port || '';
+  var en = form.querySelector('[name="enabled"]');
+  if (en) en.checked = r.enabled !== false;
+  var protos = r.protocol || [];
+  ['http', 'tls', 'quic', 'bittorrent'].forEach(function (p) {
+    var cb = form.querySelector('[name="proto_' + p + '"]');
+    if (cb) cb.checked = protos.indexOf(p) >= 0;
+  });
+  var tags = r.inbound_tags || [];
+  var allIb = form.querySelector('[name="inbound_all"]');
+  if (allIb) allIb.checked = !!r.inbound_all;
+  form.querySelectorAll('[name="inbound_tags"]').forEach(function (cb) {
+    cb.checked = !r.inbound_all && tags.indexOf(cb.value) >= 0;
+    cb.disabled = !!r.inbound_all;
+  });
+}
+function toggleRouteInboundAll(allCb) {
+  var form = allCb && allCb.form;
+  if (!form) return;
+  var on = !!allCb.checked;
+  form.querySelectorAll('[name="inbound_tags"]').forEach(function (cb) {
+    cb.checked = on;
+    cb.disabled = on;
+  });
+}
+function syncRouteInboundAll(form) {
+  if (!form) return;
+  var allCb = form.querySelector('[name="inbound_all"]');
+  if (!allCb || allCb.checked) return;
+  var boxes = form.querySelectorAll('[name="inbound_tags"]');
+  if (!boxes.length) return;
+  var allOn = true;
+  Array.prototype.forEach.call(boxes, function (cb) {
+    if (!cb.checked) allOn = false;
+  });
+  if (allOn) {
+    allCb.checked = true;
+    toggleRouteInboundAll(allCb);
+  }
+}
+function openCoreRouteAdd() {
+  var form = document.getElementById('form-core-route-add');
+  if (form) {
+    form.reset();
+    _selectMulti(form.querySelector('select[name="user"]'), []);
+    var allIb = form.querySelector('[name="inbound_all"]');
+    if (allIb) { allIb.checked = false; toggleRouteInboundAll(allIb); }
+  }
+  document.getElementById('dlg-core-route-add').showModal();
+}
+function openCoreRouteEdit(r) {
+  var form = document.getElementById('form-core-route-edit');
+  document.getElementById('core-route-old-name').value = r.name || '';
+  fillCoreRouteForm(form, r || {});
+  document.getElementById('dlg-core-route-edit').showModal();
+}
+
+</script>
+<script type="application/json" id="core-ib-data">{{ (core_ib_map or {})|tojson }}</script>
+<script type="application/json" id="core-ob-data">{{ (core_ob_map or {})|tojson }}</script>
+<script>
+(function () {
+  var FREE_IB_PORT = {{ (free_ib_port or 10443)|int }};
+  var BP = {{ bp|tojson }};
+  var CORE_IB = {};
+  var CORE_OB = {};
+  try { CORE_IB = JSON.parse(document.getElementById('core-ib-data').textContent || '{}') || {}; } catch (e) { CORE_IB = {}; }
+  try { CORE_OB = JSON.parse(document.getElementById('core-ob-data').textContent || '{}') || {}; } catch (e) { CORE_OB = {}; }
+
+  function coreSlugTag(s) {
+    s = String(s || '');
+    try { s = s.normalize('NFKD').replace(/[\u0300-\u036f]/g, ''); } catch (e) {}
+    s = s.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^[-._]+|[-._]+$/g, '').slice(0, 40);
+    if (!s || !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,40}$/.test(s)) return '';
+    return s;
+  }
+
+  function flagEmoji(code) {
+    code = String(code || '').toUpperCase();
+    if (!/^[A-Z]{2}$/.test(code)) return '';
+    return String.fromCodePoint.apply(null, code.split('').map(function (c) {
+      return 0x1F1E6 + c.charCodeAt(0) - 65;
+    }));
+  }
+  function syncCoreIbSubPreview() {
+    var rm = document.getElementById('core-ib-remark');
+    var cc = document.getElementById('core-ib-country');
+    var prev = document.getElementById('core-ib-sub-preview');
+    if (!prev) return;
+    var name = (rm && rm.value) || (document.getElementById('core-ib-tag') && document.getElementById('core-ib-tag').value) || 'inbound';
+    var f = flagEmoji(cc && cc.value);
+    prev.textContent = (f ? f + ' ' : '') + name;
+  }
+
+  function syncCoreIbFields() {
+    var protoEl = document.getElementById('core-ib-proto');
+    var netEl = document.getElementById('core-ib-net');
+    var secEl = document.getElementById('core-ib-sec');
+    if (!protoEl || !netEl || !secEl) return;
+    var proto = protoEl.value;
+    var net = netEl.value;
+    var sec = secEl.value;
+    var streamProtos = { vless: 1, vmess: 1, trojan: 1 };
+    document.querySelectorAll('[data-ib-show]').forEach(function (el) {
+      var key = el.getAttribute('data-ib-show');
+      var on = false;
+      if (key === 'stream') on = !!streamProtos[proto];
+      else if (key === 'vless') on = proto === 'vless';
+      else if (key === 'ss') on = proto === 'shadowsocks';
+      else if (key === 'ws') on = !!streamProtos[proto] && net === 'ws';
+      else if (key === 'grpc') on = !!streamProtos[proto] && net === 'grpc';
+      else if (key === 'xhttp') on = !!streamProtos[proto] && net === 'xhttp';
+      else if (key === 'httpupgrade') on = !!streamProtos[proto] && net === 'httpupgrade';
+      else if (key === 'reality') on = !!streamProtos[proto] && sec === 'reality';
+      el.hidden = !on;
+    });
+    if (proto === 'hysteria') {
+      netEl.value = 'hysteria';
+      secEl.value = 'tls';
+    }
+  }
+
+  window.coreRegenReality = function () {
+    fetch(BP + '/api/keys/reality', { credentials: 'same-origin' })
+      .then(function (r) { return r.json(); })
+      .then(function (d) {
+        if (d.private_key) document.getElementById('core-ib-rpriv').value = d.private_key;
+        if (d.public_key) document.getElementById('core-ib-rpub').value = d.public_key;
+      }).catch(function () {});
+  };
+  window.coreRegenShortIds = function () {
+    fetch(BP + '/api/keys/shortids', { credentials: 'same-origin' })
+      .then(function (r) { return r.json(); })
+      .then(function (d) {
+        var ids = d.short_ids || d.ids || d;
+        if (Array.isArray(ids)) {
+          document.getElementById('core-ib-rsids').value = ids.filter(Boolean).join(',');
+        } else if (typeof ids === 'string') {
+          document.getElementById('core-ib-rsids').value = ids.split(/[\s,]+/).filter(Boolean).join(',');
+        }
+      }).catch(function () {});
+  };
+
+  window.openCoreInbound = function (id) {
+    var form = document.getElementById('form-core-ib');
+    var dlg = document.getElementById('dlg-core-ib');
+    if (!form || !dlg) { alert('Форма inbound не найдена'); return; }
+    var item = id ? CORE_IB[String(id)] : null;
+    form.reset();
+    document.getElementById('core-ib-id').value = item ? (item.id || '') : '';
+    document.getElementById('core-ib-title').textContent = item ? ('Изменить ' + (item.tag || '')) : 'Новый inbound';
+    document.getElementById('core-ib-submit').textContent = item ? 'Сохранить' : 'Добавить';
+    document.getElementById('core-ib-proto').value = (item && item.protocol) || 'vless';
+    document.getElementById('core-ib-tag').value = (item && item.tag) || '';
+    document.getElementById('core-ib-port').value = (item && item.port) || FREE_IB_PORT;
+    document.getElementById('core-ib-remark').value = (item && item.remark) || '';
+    var ccEl = document.getElementById('core-ib-country');
+    if (ccEl) ccEl.value = (item && item.country) || '';
+    var en = form.querySelector('[name="enabled"]');
+    if (en) en.checked = !item || item.enabled !== false;
+    syncCoreIbSubPreview();
+    document.getElementById('core-ib-net').value = (item && item.network) || 'raw';
+    document.getElementById('core-ib-sec').value = (item && item.security) || 'none';
+    document.getElementById('core-ib-fp').value = (item && item.fingerprint) || 'firefox';
+    document.getElementById('core-ib-flow').value = (item && item.flow) || '';
+    document.getElementById('core-ib-ws-path').value = (item && item.ws_path) || '/';
+    document.getElementById('core-ib-ws-host').value = (item && item.ws_host) || '';
+    document.getElementById('core-ib-xh-path').value = (item && item.xhttp_path) || '/';
+    document.getElementById('core-ib-xh-host').value = (item && item.xhttp_host) || '';
+    document.getElementById('core-ib-rdest').value = (item && item.r_dest) || 'www.cloudflare.com:443';
+    document.getElementById('core-ib-rnames').value = (item && item.r_sni) || 'www.cloudflare.com';
+    document.getElementById('core-ib-rsids').value = (item && item.r_short) || '';
+    document.getElementById('core-ib-rpriv').value = (item && item.r_private) || '';
+    document.getElementById('core-ib-rpub').value = (item && item.r_public) || '';
+    syncCoreIbFields();
+    dlg.showModal();
+  };
+
+  function setCoreObMode(mode) {
+    var modeEl = document.getElementById('core-ob-mode');
+    if (modeEl) modeEl.value = mode;
+    document.querySelectorAll('#core-ob-tabs a').forEach(function (a) {
+      a.classList.toggle('active', a.getAttribute('data-ob-mode') === mode);
+    });
+    document.querySelectorAll('[data-ob-pane]').forEach(function (p) {
+      p.hidden = p.getAttribute('data-ob-pane') !== mode;
+    });
+  }
+
+  window.coreParseObLink = function (opts) {
+    opts = opts || {};
+    var linkEl = document.getElementById('core-ob-link');
+    if (!linkEl || !linkEl.value) return;
+    var fd = new FormData();
+    fd.append('link', linkEl.value);
+    fetch(BP + '/outbounds/parse', { method: 'POST', body: fd, credentials: 'same-origin' })
+      .then(function (r) { return r.json(); })
+      .then(function (d) {
+        if (!d.ok) {
+          if (!opts.silent) alert(d.error || 'Не удалось разобрать ссылку');
+          return;
+        }
+        var remark = d.remark || '';
+        var remarkEl = document.getElementById('core-ob-remark');
+        if (remarkEl && remark && (!remarkEl.value || opts.force)) remarkEl.value = remark;
+        var tagEl = document.getElementById('core-ob-tag');
+        if (tagEl && (!tagEl.value || tagEl.value === 'ob' || tagEl.value === 'proxy' || opts.force)) {
+          var slug = coreSlugTag(remark) || coreSlugTag((d.config && d.config.protocol) || 'proxy');
+          if (slug) tagEl.value = slug;
+        }
+        if (d.config) {
+          try { document.getElementById('core-ob-json').value = JSON.stringify(d.config, null, 2); } catch (e) {}
+        }
+      })
+      .catch(function () { if (!opts.silent) alert('Ошибка запроса'); });
+  };
+
+  window.openCoreOutbound = function (tag) {
+    var dlg = document.getElementById('dlg-core-ob');
+    if (!dlg) { alert('Форма outbound не найдена'); return; }
+    tag = tag == null ? '' : String(tag);
+    var item = tag ? (CORE_OB[tag] || null) : null;
+    if (tag && !item) {
+      // fallback: case / whitespace mismatch
+      var keys = Object.keys(CORE_OB || {});
+      for (var i = 0; i < keys.length; i++) {
+        if (keys[i] === tag || String(keys[i]).trim() === tag.trim()) { item = CORE_OB[keys[i]]; tag = keys[i]; break; }
+      }
+    }
+    document.getElementById('core-ob-edit').value = tag || '';
+    document.getElementById('core-ob-title').textContent = tag ? ('Изменить ' + tag) : 'Новый outbound';
+    document.getElementById('core-ob-submit').textContent = tag ? 'Сохранить' : 'Добавить';
+    document.getElementById('core-ob-tag').value = tag || '';
+    document.getElementById('core-ob-tag').readOnly = false;
+    document.getElementById('core-ob-remark').value = (item && item.remark) || '';
+    document.getElementById('core-ob-country').value = (item && item.country) || '';
+    document.getElementById('core-ob-link').value = '';
+    try {
+      document.getElementById('core-ob-json').value = item && item.config
+        ? JSON.stringify(item.config, null, 2) : '';
+    } catch (e) {
+      document.getElementById('core-ob-json').value = '';
+    }
+    setCoreObMode(tag ? 'json' : 'link');
+    try {
+      if (typeof dlg.showModal === 'function') dlg.showModal();
+      else { dlg.setAttribute('open', ''); }
+    } catch (e) {
+      alert('Не удалось открыть окно: ' + e);
+    }
+  };
+
+  function on(el, ev, fn) { if (el) el.addEventListener(ev, fn); }
+  on(document.getElementById('core-ib-proto'), 'change', syncCoreIbFields);
+  on(document.getElementById('core-ib-net'), 'change', syncCoreIbFields);
+  on(document.getElementById('core-ib-sec'), 'change', syncCoreIbFields);
+  on(document.getElementById('core-ib-country'), 'change', syncCoreIbSubPreview);
+  on(document.getElementById('core-ib-remark'), 'input', syncCoreIbSubPreview);
+  on(document.getElementById('core-ib-tag'), 'input', syncCoreIbSubPreview);
+  on(document.getElementById('core-ob-tabs'), 'click', function (e) {
+    var a = e.target.closest('a[data-ob-mode]');
+    if (!a) return;
+    e.preventDefault();
+    setCoreObMode(a.getAttribute('data-ob-mode'));
+  });
+  on(document.getElementById('core-ob-link'), 'change', function () { coreParseObLink({ silent: true, force: true }); });
+  on(document.getElementById('core-ob-link'), 'paste', function () {
+    setTimeout(function () { coreParseObLink({ silent: true, force: true }); }, 50);
+  });
+
+  document.addEventListener('click', function (e) {
+    var obAdd = e.target.closest('.js-ob-add');
+    if (obAdd) { e.preventDefault(); openCoreOutbound(); return; }
+    var obEdit = e.target.closest('.js-ob-edit');
+    if (obEdit) { e.preventDefault(); openCoreOutbound(obEdit.getAttribute('data-tag') || ''); return; }
+  });
+})();
+</script>
+
+{% endif %}
+{% endblock %}

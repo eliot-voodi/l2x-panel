@@ -1,0 +1,371 @@
+{% extends "base.html" %}
+{% import "_macros.html" as m %}
+{% import "_icons.html" as ic %}
+{% block title %}{{ t('Маршрутизация') }} · {{ app_name }}{% endblock %}
+{% block page_title %}{{ t('Маршрутизация') }}{% endblock %}
+{% block page_sub %}Правила проверяются сверху вниз, первое совпавшее выигрывает{% endblock %}
+{% block top_actions %}<button class="btn" type="button" onclick="openDlg('dlg-add')">{{ ic.icon('plus') }}Правило</button>{% endblock %}
+{% block head %}
+<style>
+  .rt-mobile { display: none }
+  @media (max-width: 860px) {
+    .rt-desktop { display: none }
+    .rt-mobile { display: block }
+    .rt-presets { flex-wrap: wrap }
+    .rt-list { list-style: none; margin: 0; padding: 0 }
+    .rt-item { border-bottom: 1px solid var(--border) }
+    .rt-item:last-child { border-bottom: 0 }
+    .rt-item.disabled { opacity: .55 }
+    .rt-row {
+      display: flex; align-items: center; gap: .65rem; width: 100%;
+      padding: .85rem 1rem; background: none; border: 0; color: inherit;
+      font: inherit; text-align: left; cursor: pointer; -webkit-tap-highlight-color: transparent;
+    }
+    .rt-row:active { background: var(--surface-2) }
+    .rt-row .idx { color: var(--dim); font-size: .8rem; width: 1.4rem; flex-shrink: 0 }
+    .rt-row .meta { flex: 1; min-width: 0 }
+    .rt-row .meta b { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+    .rt-row .meta .dim { overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+    .rt-row .chev {
+      flex-shrink: 0; width: 18px; height: 18px; color: var(--dim);
+      transition: transform .18s ease;
+    }
+    .rt-item.open .rt-row .chev { transform: rotate(90deg); color: var(--accent) }
+    .rt-detail {
+      display: none; padding: 0 1rem 1rem 2.9rem;
+      border-top: 1px dashed var(--border);
+      background: var(--surface-2);
+    }
+    .rt-item.open .rt-detail { display: block }
+    .rt-detail .kv { display: grid; gap: .55rem; padding: .75rem 0 }
+    .rt-detail .kv > div { display: flex; justify-content: space-between; gap: .75rem; align-items: baseline }
+    .rt-detail .kv .lbl { color: var(--muted); font-size: .78rem; flex-shrink: 0 }
+    .rt-detail .kv .val { text-align: right; font-size: .85rem; min-width: 0; word-break: break-word }
+    .rt-detail .cond { font-size: .8rem; margin: 0 0 .75rem; display: grid; gap: .25rem }
+    .rt-detail .actions .btn { flex: 1 1 calc(25% - .35rem); min-width: 0 }
+    #dlg-add { width: calc(100% - 1rem); margin: .5rem; max-height: calc(100dvh - 1rem) }
+  }
+  select.route-multi {
+    width: 100%; min-height: 9.5rem; font: inherit;
+    background: var(--surface-2); color: var(--text);
+    border: 1px solid var(--border); border-radius: 10px; padding: .35rem .45rem;
+  }
+  select.route-multi option { padding: .2rem .25rem }
+</style>
+{% endblock %}
+{% block content %}
+{% include "_core_scope.html" %}
+<div class="card">
+  <div class="card-head">
+    <h3>GeoIP / GeoSite</h3>
+    <form method="post" action="{{ bp }}/xray/geo/update?next=/routing">
+      <button class="btn sm">{{ ic.icon('download') }}Обновить geo</button>
+    </form>
+  </div>
+  {% if geo_missing %}
+  <div class="badge err" style="margin-bottom:.6rem">Нет файлов: {{ geo_missing|join(', ') }} — маршруты geosite:/geoip: не работают, нажмите «Обновить geo»</div>
+  {% endif %}
+  {% if ext_missing %}
+  <div class="row" style="align-items:center;gap:.6rem;margin-bottom:.6rem">
+    <span class="badge warn">Правила ждут файлы: {{ ext_missing|join(', ') }} — до скачивания они пропускаются</span>
+    <form method="post" action="{{ bp }}/xray/geo/ext-missing?next=/routing"><button class="btn sm">{{ ic.icon('download') }}Скачать недостающие</button></form>
+  </div>
+  {% endif %}
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>Файл</th><th>Размер</th><th>Обновлён</th></tr></thead>
+      <tbody>
+      {% for g in geo %}
+        <tr><td class="mono">{{ g.name }}</td><td class="small">{{ format_traffic(g.size) }}</td><td class="small dim">{{ fmt_ts(g.mtime) }}</td></tr>
+      {% else %}
+        <tr><td colspan="3" class="empty">Файлов нет — скачайте Loyalsoldier geoip/geosite</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <div class="hint mt">
+    Базовые <code>geoip.dat</code> / <code>geosite.dat</code> (Loyalsoldier) + пакеты Iran / Russia.
+    В правилах: <code>geoip:ru</code>, <code>geosite:category-ru</code>, <code>geosite:category-ads-all</code>,
+    <code>ext:geosite_RU.dat:ru</code>, <code>ext:geoip_IR.dat:ir</code>.
+    {% if geo_state.last_at %} Последнее обновление: {{ fmt_dt(geo_state.last_at) }}{% if geo_state.last_ok is defined %} · {% if geo_state.last_ok %}ok{% else %}ошибка{% endif %}{% endif %}.{% endif %}
+    Подробнее: <a href="{{ bp }}/xray?tab=geo">Xray → Geo</a>.
+  </div>
+  <form method="post" action="{{ bp }}/xray/geo/settings?next=/routing" class="row mt" style="align-items:end;max-width:520px">
+    <div style="flex:0 0 auto">{{ m.check('auto', geo_cfg.get('auto', True), 'Авто-обновление') }}</div>
+    <div style="max-width:140px"><label class="f">Интервал, ч</label><input name="interval_hours" type="number" min="6" max="720" value="{{ geo_cfg.get('interval_hours', 168) }}"></div>
+    <div><button class="btn ghost sm">Сохранить</button></div>
+  </form>
+  <div class="actions mt rt-presets">
+    <form method="post" action="{{ bp }}/xray/geo/pack/all?next=/routing"
+          onsubmit="return confirm('Скачать geo: Loyalsoldier + Iran + Russia?')">
+      <button class="btn sm" title="geoip/geosite + IR + RU">↓ Все пакеты</button>
+    </form>
+    {% for key, pack in geo_packs.items() %}
+    <form method="post" action="{{ bp }}/xray/geo/pack/{{ key }}?next=/routing"
+          onsubmit="return confirm('Добавить пакет «{{ pack.title }}» и скачать сейчас?')">
+      <button class="btn ghost sm" title="{{ pack.hint }}">+ {{ pack.title }}</button>
+    </form>
+    {% endfor %}
+  </div>
+</div>
+{% include "_jobs.html" %}
+
+<div class="card">
+  <div class="card-head"><h3>Готовые шаблоны</h3></div>
+  <div class="actions rt-presets">
+    {% for key, p in presets.items() %}
+      {% set exists = routes|selectattr('name', 'equalto', p.name)|list %}
+      <form method="post" action="{{ bp }}/routing/preset/{{ key }}"><button class="btn ghost sm" {% if exists %}disabled style="opacity:.45"{% endif %}>
+        {{ '⛔' if p.outbound == 'block' else '🏠' }} {{ p.name }}</button></form>
+    {% endfor %}
+  </div>
+  <div class="hint">
+    <b>direct-ru</b> — <code>geosite:category-ru</code> + домены <code>.ru</code> / <code>.su</code> / <code>.рф</code> (punycode <code>xn--p1ai</code>) + <code>geoip:ru</code>.
+    <b>direct-ru-pack</b> — то же + <code>ext:geosite_RU.dat</code> / <code>ext:geoip_RU.dat</code> (сначала скачайте Russia pack).
+    Без актуальных geo-файлов правила geosite:/geoip: не сработают.
+  </div>
+</div>
+
+{% if route_issues %}
+<div class="card">
+  <div class="card-head"><h3>Проверка маршрутов</h3></div>
+  <ul class="small" style="margin:0;padding-left:1.1rem">
+    {% for iss in route_issues %}
+    <li style="margin:.2rem 0">
+      {% if iss.level == 'error' %}<span class="badge err">ERR</span>{% else %}<span class="badge warn">WARN</span>{% endif %}
+      <b>{{ iss.name }}</b> — {{ iss.msg }}
+    </li>
+    {% endfor %}
+  </ul>
+  <div class="hint mt">Ошибки (ERR) блокируют сохранение правила. Предупреждения не мешают apply.</div>
+</div>
+{% endif %}
+
+<div class="card" style="padding:0">
+  {# —— Desktop —— #}
+  <div class="table-wrap rt-desktop">
+  <table>
+    <thead><tr><th style="width:44px">#</th><th>Правило</th><th>Условия</th><th>→ Outbound</th><th class="right">{{ t('Действия') }}</th></tr></thead>
+    <tbody>
+    {% for r in routes %}
+      <tr {% if r.enabled is defined and not r.enabled %}style="opacity:.5"{% endif %}>
+        <td class="dim">{{ loop.index }}</td>
+        <td><b>{{ r.name }}</b>{% if r.enabled is defined and not r.enabled %} <span class="badge">выкл</span>{% endif %}
+          {% if route_missing.get(r.name) %}<div><span class="badge warn" title="Правило пропущено, пока файл не скачан">ждёт {{ route_missing[r.name]|join(', ') }}</span></div>{% endif %}
+          {% for iss in route_issues_by_name.get(r.name, []) %}
+          <div><span class="badge {{ 'err' if iss.level == 'error' else 'warn' }}" title="{{ iss.msg }}">{{ 'ERR' if iss.level == 'error' else 'WARN' }}</span>
+            <span class="small dim">{{ iss.msg|truncate(80) }}</span></div>
+          {% endfor %}
+        </td>
+        <td class="small">
+          {% if r.inbound_all %}<div><span class="dim">inbound:</span> <span class="mono">all</span></div>{% endif %}
+          {% for key, label in [('domain', 'domain'), ('ip', 'ip'), ('user', 'user'), ('source', 'source'), ('protocol', 'protocol'), ('inbound_tags', 'inbound')] %}
+            {% set v = r.get(key) %}
+            {% if v and not (key == 'inbound_tags' and r.inbound_all) %}
+            <div><span class="dim">{{ label }}:</span> <span class="mono">{% if key == 'source' and v is not string %}{% for ip in v %}{{ route_ip_labels.get(ip, ip) }}{% if not loop.last %}, {% endif %}{% endfor %}{% else %}{{ (v if v is string else v|join(', '))|truncate(120) }}{% endif %}</span></div>
+            {% endif %}
+          {% endfor %}
+          {% if r.network %}<div><span class="dim">network:</span> {{ r.network }}</div>{% endif %}
+          {% if r.port %}<div><span class="dim">port:</span> {{ r.port }}</div>{% endif %}
+        </td>
+        <td>{{ outbound_label(store, r.outbound or r.outbound_tag or 'direct') }}</td>
+        <td>
+          <div class="actions" style="justify-content:flex-end">
+            <button type="button" class="btn ghost icon" title="Изменить" onclick='openRouteEdit({{ r|tojson }})'>{{ ic.icon('edit') }}</button>
+            <form method="post" action="{{ bp }}/routing/{{ r.name|urlencode }}/up"><button class="btn ghost icon" {% if loop.first %}disabled{% endif %}>{{ ic.icon('up') }}</button></form>
+            <form method="post" action="{{ bp }}/routing/{{ r.name|urlencode }}/down"><button class="btn ghost icon" {% if loop.last %}disabled{% endif %}>{{ ic.icon('down') }}</button></form>
+            <form method="post" action="{{ bp }}/routing/{{ r.name|urlencode }}/toggle"><button class="btn ghost icon" title="Вкл/выкл">{{ ic.icon('power') }}</button></form>
+            <form method="post" action="{{ bp }}/routing/{{ r.name|urlencode }}/delete" onsubmit="return confirm('Удалить правило {{ r.name }}?')"><button class="btn danger icon">{{ ic.icon('trash') }}</button></form>
+          </div>
+        </td>
+      </tr>
+    {% else %}
+      <tr><td colspan="5" class="empty">Своих правил нет: клиенты идут в свой outbound, остальное — direct</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+
+  {# —— Mobile accordion —— #}
+  <div class="rt-mobile">
+    {% if routes %}
+    <ul class="rt-list">
+      {% for r in routes %}
+      <li class="rt-item{% if r.enabled is defined and not r.enabled %} disabled{% endif %}">
+        <button type="button" class="rt-row" onclick="toggleRoute(this)" aria-expanded="false">
+          <span class="idx">{{ loop.index }}</span>
+          <span class="meta">
+            <b>{{ r.name }}</b>
+            <span class="dim small">{{ outbound_label(store, r.outbound or r.outbound_tag or 'direct') }}</span>
+          </span>
+          {% if r.enabled is defined and not r.enabled %}<span class="badge">выкл</span>{% endif %}
+          {% if route_missing.get(r.name) %}<span class="badge warn">ждёт geo</span>{% endif %}
+          {% for iss in route_issues_by_name.get(r.name, []) if iss.level == 'error' %}
+          <span class="badge err" title="{{ iss.msg }}">ERR</span>
+          {% endfor %}
+          <svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg>
+        </button>
+        <div class="rt-detail" hidden>
+          <div class="cond">
+            {% if r.inbound_all %}<div><span class="dim">inbound:</span> <span class="mono">all</span></div>{% endif %}
+            {% for key, label in [('domain', 'domain'), ('ip', 'ip'), ('user', 'user'), ('source', 'source'), ('protocol', 'protocol'), ('inbound_tags', 'inbound')] %}
+              {% set v = r.get(key) %}
+              {% if v and not (key == 'inbound_tags' and r.inbound_all) %}
+              <div><span class="dim">{{ label }}:</span> <span class="mono">{% if key == 'source' and v is not string %}{% for ip in v %}{{ route_ip_labels.get(ip, ip) }}{% if not loop.last %}, {% endif %}{% endfor %}{% else %}{{ (v if v is string else v|join(', '))|truncate(160) }}{% endif %}</span></div>
+              {% endif %}
+            {% endfor %}
+            {% if r.network %}<div><span class="dim">network:</span> {{ r.network }}</div>{% endif %}
+            {% if r.port %}<div><span class="dim">port:</span> {{ r.port }}</div>{% endif %}
+          </div>
+          <div class="kv">
+            <div><span class="lbl">Outbound</span><span class="val">{{ outbound_label(store, r.outbound or r.outbound_tag or 'direct') }}</span></div>
+          </div>
+          <div class="actions">
+            <button type="button" class="btn ghost sm" onclick='openRouteEdit({{ r|tojson }})'>{{ ic.icon('edit') }}Изменить</button>
+            <form method="post" action="{{ bp }}/routing/{{ r.name|urlencode }}/up"><button class="btn ghost sm" {% if loop.first %}disabled{% endif %}>{{ ic.icon('up') }}</button></form>
+            <form method="post" action="{{ bp }}/routing/{{ r.name|urlencode }}/down"><button class="btn ghost sm" {% if loop.last %}disabled{% endif %}>{{ ic.icon('down') }}</button></form>
+            <form method="post" action="{{ bp }}/routing/{{ r.name|urlencode }}/toggle"><button class="btn ghost sm">{{ ic.icon('power') }}</button></form>
+            <form method="post" action="{{ bp }}/routing/{{ r.name|urlencode }}/delete" onsubmit="return confirm('Удалить правило {{ r.name }}?')"><button class="btn danger sm">{{ ic.icon('trash') }}</button></form>
+          </div>
+        </div>
+      </li>
+      {% endfor %}
+    </ul>
+    {% else %}
+    <div class="empty">Своих правил нет: клиенты идут в свой outbound, остальное — direct</div>
+    {% endif %}
+  </div>
+</div>
+<div class="hint">Порядок: API → эти правила → подписки по странам → outbound клиента → outbound inbound → direct.
+  Domain и IP в одном правиле — «или». Sniffing (http/tls/quic, routeOnly) на user-inbound включается принудительно при apply — доменные правила не зависят от галочки в inbound.
+  Балансеры в правилах не переключаются на fallback из‑за probe health (это делает Xray observatory). Теги <code>blackhole</code>/<code>blocked</code> → <code>block</code>.
+  Outbound <b>Мастер</b>: для клиентов Direct (подключение сразу к ноде) трафик уходит на панель и выходит в интернет с IP мастера; на самом мастере это обычный direct.</div>
+
+<dialog id="dlg-add" style="max-width:760px">
+  <form method="post" action="{{ bp }}/routing" id="form-route-add">
+    <div class="card-head"><h3>Новое правило</h3><button type="button" class="btn ghost sm" onclick="this.closest('dialog').close()">✕</button></div>
+    {% include "_route_form_fields.html" %}
+    <div class="actions mt"><button class="btn">{{ t('Добавить') }}</button></div>
+  </form>
+</dialog>
+
+<dialog id="dlg-edit" style="max-width:760px">
+  <form method="post" action="{{ bp }}/routing/" id="form-route-edit">
+    <div class="card-head"><h3>Изменить правило</h3><button type="button" class="btn ghost sm" onclick="this.closest('dialog').close()">✕</button></div>
+    {% include "_route_form_fields.html" %}
+    <div class="actions mt"><button class="btn">{{ t('Сохранить') }}</button></div>
+  </form>
+</dialog>
+{% endblock %}
+{% block scripts %}
+<script>
+  function toggleRoute(btn) {
+    var item = btn.closest('.rt-item');
+    var open = !item.classList.contains('open');
+    document.querySelectorAll('.rt-item.open').forEach(function (el) {
+      if (el !== item) {
+        el.classList.remove('open');
+        var d = el.querySelector('.rt-detail');
+        var b = el.querySelector('.rt-row');
+        if (d) d.hidden = true;
+        if (b) b.setAttribute('aria-expanded', 'false');
+      }
+    });
+    item.classList.toggle('open', open);
+    var detail = item.querySelector('.rt-detail');
+    if (detail) detail.hidden = !open;
+    btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+  }
+
+  function _lines(v) {
+    if (!v) return '';
+    return Array.isArray(v) ? v.join('\n') : String(v);
+  }
+  function _list(v) {
+    if (!v) return [];
+    if (Array.isArray(v)) return v.map(String);
+    return String(v).split(/[\n,]+/).map(function (s) { return s.trim(); }).filter(Boolean);
+  }
+  function _selectMulti(sel, values) {
+    if (!sel) return;
+    var want = {};
+    _list(values).forEach(function (v) { want[v] = true; });
+    Array.prototype.forEach.call(sel.options, function (opt) {
+      opt.selected = !!want[opt.value];
+    });
+  }
+  function fillRouteForm(form, r) {
+    form.querySelector('[name="name"]').value = r.name || '';
+    form.querySelector('[name="outbound"]').value = r.outbound || r.outbound_tag || 'direct';
+    form.querySelector('[name="domain"]').value = _lines(r.domain);
+    form.querySelector('[name="ip"]').value = _lines(r.ip);
+    _selectMulti(form.querySelector('select[name="user"]'), r.user);
+    form.querySelector('[name="network"]').value = r.network || '';
+    form.querySelector('[name="port"]').value = r.port || '';
+    var en = form.querySelector('[name="enabled"]');
+    if (en) en.checked = r.enabled !== false;
+    var protos = r.protocol || [];
+    ['http', 'tls', 'quic', 'bittorrent'].forEach(function (p) {
+      var cb = form.querySelector('[name="proto_' + p + '"]');
+      if (cb) cb.checked = protos.indexOf(p) >= 0;
+    });
+    var tags = r.inbound_tags || [];
+    var allIb = form.querySelector('[name="inbound_all"]');
+    if (allIb) {
+      allIb.checked = !!r.inbound_all;
+    }
+    form.querySelectorAll('[name="inbound_tags"]').forEach(function (cb) {
+      cb.checked = !r.inbound_all && tags.indexOf(cb.value) >= 0;
+      cb.disabled = !!r.inbound_all;
+    });
+  }
+  function toggleRouteInboundAll(allCb) {
+    var form = allCb && allCb.form;
+    if (!form) return;
+    var on = !!allCb.checked;
+    form.querySelectorAll('[name="inbound_tags"]').forEach(function (cb) {
+      cb.checked = on;
+      cb.disabled = on;
+    });
+  }
+  function syncRouteInboundAll(form) {
+    if (!form) return;
+    var allCb = form.querySelector('[name="inbound_all"]');
+    if (!allCb || allCb.checked) return;
+    var boxes = form.querySelectorAll('[name="inbound_tags"]');
+    if (!boxes.length) return;
+    var allOn = true;
+    Array.prototype.forEach.call(boxes, function (cb) {
+      if (!cb.checked) allOn = false;
+    });
+    if (allOn) {
+      allCb.checked = true;
+      toggleRouteInboundAll(allCb);
+    }
+  }
+  function openRouteEdit(r) {
+    var form = document.getElementById('form-route-edit');
+    var name = r.name || '';
+    form.action = {{ bp|tojson }} + '/routing/' + encodeURIComponent(name) + '/save';
+    fillRouteForm(form, r || {});
+    document.getElementById('dlg-edit').showModal();
+  }
+  function openDlg(id) {
+    var dlg = document.getElementById(id);
+    if (!dlg) return;
+    if (id === 'dlg-add') {
+      var form = document.getElementById('form-route-add');
+      if (form) {
+        form.reset();
+        _selectMulti(form.querySelector('select[name="user"]'), []);
+        var allIb = form.querySelector('[name="inbound_all"]');
+        if (allIb) {
+          allIb.checked = false;
+          toggleRouteInboundAll(allIb);
+        }
+      }
+    }
+    dlg.showModal();
+  }
+</script>
+{% endblock %}

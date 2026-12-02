@@ -1,0 +1,662 @@
+{% extends "base.html" %}
+{% import "_macros.html" as m %}
+{% import "_icons.html" as ic %}
+{% block title %}{{ t('Настройки') }} · {{ app_name }}{% endblock %}
+{% block page_title %}{{ t('Настройки') }}{% endblock %}
+{% block page_sub %}Панель, подписки, Telegram, безопасность, API, сертификаты, бэкапы{% endblock %}
+{% macro cert_picker(cert_id, key_id) -%}
+{% if certs %}<div class="hint">Сертификаты:
+  {% for c in certs %}<a href="#" onclick="document.getElementById('{{ cert_id }}').value='{{ c.cert_file }}';document.getElementById('{{ key_id }}').value='{{ c.key_file }}';return false">{{ c.domain }}</a> {% endfor %}</div>{% endif %}
+{%- endmacro %}
+{% block content %}
+<div class="tabs">
+  {% for k, l in [('panel', t('Панель')), ('sub', t('Подписки')), ('tg', 'Telegram'), ('webhooks', 'Webhooks'), ('nodes', 'Nodes agent'), ('tspu', 'TSPU'), ('security', t('Безопасность')), ('api', 'API'), ('certs', t('Сертификаты')), ('backup', t('Бэкап')), ('system', t('Система')), ('iplimit', 'IP limit')] %}
+  <a href="?tab={{ k }}" class="{% if tab == k %}active{% endif %}">{{ l }}</a>
+  {% endfor %}
+  <a href="{{ bp }}/settings/versions" class="{% if tab == 'versions' %}active{% endif %}">Версии</a>
+</div>
+
+{% if tab == 'panel' %}{% set p = s.panel %}
+<form class="card" method="post" action="{{ bp }}/settings/save" style="max-width:820px">
+  <input type="hidden" name="section" value="panel">
+  <div class="row">
+    <div><label class="f">Название панели</label><input name="title" value="{{ p.title }}"></div>
+    <div><label class="f">Основной домен (HTTPS :443) <span class="req">*</span></label><input name="public_host" value="{{ p.public_host }}" placeholder="test.gentle-den.cc" required aria-required="true"></div>
+  </div>
+  <div class="hint">Основной адрес для клиентов: <code>https://домен/</code> — подписки и share-ссылки. A-запись → IP сервера; сертификат Let's Encrypt выпускается автоматически.</div>
+  <label class="f">Дополнительные домены панели</label>
+  <textarea name="extra_hosts" rows="3" placeholder="panel2.example.com&#10;admin.example.net">{{ (p.extra_hosts or [])|join('\n') }}</textarea>
+  <div class="hint">По одному домену на строку. На каждом открывается та же панель (<code>/{{ p.base_path or '…' }}/</code>, <code>/sub/</code>, <code>/health</code>). Подписки по-прежнему канонически на основном домене. Для каждого доп. домена нужен DNS и сертификат (выпустится автоматически при apply).</div>
+  <div class="row">
+    <div><label class="f">Язык</label><select name="lang"><option value="ru">Русский</option><option value="en" {% if p.lang == 'en' %}selected{% endif %}>English</option></select></div>
+    <div><label class="f">Тема по умолчанию</label><select name="theme"><option value="dark">Тёмная</option><option value="light" {% if p.theme == 'light' %}selected{% endif %}>Светлая</option></select></div>
+    <div><label class="f">Часовой пояс</label><input name="timezone" value="{{ p.timezone }}" list="tzs"></div>
+    <div><label class="f">Сессия, часов</label><input name="session_hours" type="number" step="0.5" min="0.5" value="{{ p.session_hours }}"></div>
+  </div>
+  <datalist id="tzs">{% for z in ('Europe/Moscow', 'UTC', 'Europe/Berlin', 'Europe/Kiev', 'Asia/Tehran', 'Asia/Almaty', 'Asia/Yekaterinburg', 'Asia/Novosibirsk', 'Asia/Vladivostok') %}<option>{{ z }}</option>{% endfor %}</datalist>
+  <label class="f">Секретный путь панели (обязателен)</label>
+  <input name="base_path" value="{{ p.base_path }}" pattern="[A-Za-z0-9_-]+" placeholder="латиница, цифры, _ и -">
+  <div class="hint">Панель: <code>https://{{ public_host or 'домен' }}/{{ p.base_path }}/</code> (и то же на доп. доменах). Всё остальное на домене (кроме подписок <code>/sub/</code>) уводит на ya.ru. Пустое поле — путь не меняется. Новый случайный путь и текущий адрес: CLI <code>l2x reset-path</code> / <code>l2x url</code>.</div>
+  <div class="actions mt"><button class="btn">{{ t('Сохранить') }}</button></div>
+</form>
+
+{% elif tab == 'sub' %}{% set sb = s.sub %}
+<form class="card" method="post" action="{{ bp }}/settings/save" style="max-width:820px">
+  <input type="hidden" name="section" value="sub">
+  {{ m.check('enabled', sb.enabled, 'Подписки включены') }}
+  {{ m.check('show_page', sb.show_page, 'Страница подписки в браузере') }}
+  <div class="row">
+    <div><label class="f">Название профиля (profile-title)</label><input name="title" value="{{ sb.title }}" placeholder="{{ app_name }} · email"></div>
+    <div style="max-width:160px"><label class="f">Интервал обновления, ч</label><input name="update_hours" type="number" min="1" value="{{ sb.update_hours }}"></div>
+  </div>
+  <div class="row">
+    <div style="max-width:160px"><label class="f">Путь</label><input name="path" value="{{ sb.path }}" placeholder="sub"></div>
+  </div>
+  <div class="hint">Канонические ссылки: <code>https://{{ public_host or 'домен' }}/{{ sb.path or 'sub' }}/&lt;token&gt;</code> (:443). Форматы: base64, <code>?format=plain|json|clash|singbox|html</code>.</div>
+
+  <h3 class="mt">Happ: подпись и кнопки</h3>
+  <div class="hint">
+    Текст под полоской трафика и кнопки слева/справа (ℹ сайт, ✈ Telegram/поддержка).
+    Расширенный баннер с кнопкой работает при заданном <b>Happ Provider ID</b>.
+  </div>
+  <label class="f">Подпись (announce)</label>
+  <textarea name="announce" rows="2" maxlength="200" placeholder="Покупка и продление на сайте brathe.cc и бот тг @brathe_vpn_bot">{{ sb.announce }}</textarea>
+  <div class="row">
+    <div><label class="f">Ссылка подписи (announce-url)</label>
+      <input name="announce_url" value="{{ sb.announce_url or '' }}" placeholder="https://brathe.cc"></div>
+    <div><label class="f">Кнопка слева — сайт (profile-web-page-url)</label>
+      <input name="web_page_url" value="{{ sb.web_page_url or '' }}" placeholder="https://brathe.cc"></div>
+  </div>
+  <div class="row">
+    <div><label class="f">Кнопка справа — поддержка (support-url)</label>
+      <input name="support_url" value="{{ sb.support_url }}" placeholder="https://t.me/brathe_vpn_bot"></div>
+  </div>
+
+  <h4 class="mt">Расширенный баннер (Provider ID)</h4>
+  <label class="f">Текст баннера (sub-info-text)</label>
+  <textarea name="sub_info_text" rows="2" maxlength="200" placeholder="Покупка и продление — кнопка ниже">{{ sb.sub_info_text or '' }}</textarea>
+  <div class="row">
+    <div style="max-width:160px">
+      <label class="f">Цвет</label>
+      {% set sic = sb.sub_info_color or 'blue' %}
+      <select name="sub_info_color">
+        <option value="blue" {% if sic == 'blue' %}selected{% endif %}>blue</option>
+        <option value="green" {% if sic == 'green' %}selected{% endif %}>green</option>
+        <option value="red" {% if sic == 'red' %}selected{% endif %}>red</option>
+      </select>
+    </div>
+    <div><label class="f">Текст кнопки (≤25)</label>
+      <input name="sub_info_button_text" value="{{ sb.sub_info_button_text or '' }}" maxlength="25" placeholder="Купить / продлить"></div>
+    <div><label class="f">Ссылка кнопки</label>
+      <input name="sub_info_button_link" value="{{ sb.sub_info_button_link or '' }}" placeholder="https://brathe.cc или https://t.me/…"></div>
+  </div>
+  <div class="row mt">
+    <div>{{ m.check('sub_expire', sb.sub_expire if sb.sub_expire is defined else false, 'Показывать блок «подписка истекает» (за 3 дня)') }}</div>
+    <div><label class="f">Ссылка кнопки «Продлить»</label>
+      <input name="sub_expire_button_link" value="{{ sb.sub_expire_button_link or '' }}" placeholder="https://brathe.cc"></div>
+  </div>
+
+  <h3 class="mt">Совместимость старых ссылок</h3>
+  <div class="hint">Токен клиента при миграции сохраняется. Если в старой панели путь был не <code>/sub/</code> (например <code>/zdgdjmy3kho5i6qg/</code>) и/или порт <code>2096</code> — укажите их здесь, чтобы старые URL продолжили открываться без смены у пользователей.</div>
+  <label class="f">Доп. пути подписки (по одному в строке)</label>
+  <textarea name="path_aliases" class="mono" rows="2" placeholder="zdgdjmy3kho5i6qg">{%- for a in (sb.path_aliases or []) -%}
+{{ a }}
+{% endfor %}</textarea>
+  <div class="row">
+    <div style="max-width:280px">
+      <label class="f">Доп. HTTP-порты (через запятую)</label>
+      <input name="legacy_ports" value="{{ (sb.legacy_ports or [])|join(', ') }}" placeholder="2096">
+    </div>
+    <div style="max-width:280px">
+      <label class="f">Доп. HTTPS-порты (через запятую)</label>
+      <input name="legacy_tls_ports" value="{{ (sb.legacy_tls_ports or [])|join(', ') }}" placeholder="8000">
+    </div>
+  </div>
+  <div class="hint">HTTP — <b>без TLS</b> (старые sub-ссылки, <code>http://host:2096/…</code>). HTTPS — с сертификатом публичного домена (PasarGuard <code>https://host:8000/sub/…</code>). iptables не блокирует эти порты.</div>
+
+  <label class="f">PasarGuard / Marzban JWT secret (по одному в строке)</label>
+  <textarea name="legacy_jwt_secrets" class="mono" rows="2" placeholder="значение jwt.secret_key из БД PasarGuard">{%- for k in (sb.legacy_jwt_secrets or []) -%}
+{{ k }}
+{% endfor %}</textarea>
+  <div class="hint">Токены подписки PasarGuard подписаны этим ключом — с ним панель принимает <b>любые</b> ранее выданные ссылки клиентов (поиск по id пользователя PasarGuard). Заполняется автоматически при импорте бэкапа.</div>
+
+  <h3 class="mt">Здоровье outbound в подписке</h3>
+  {{ m.check('hide_unhealthy', sb.hide_unhealthy if sb.hide_unhealthy is defined else true, 'Скрывать disconnected / high-loss outbound из подписки') }}
+  <div class="row">
+    <div style="max-width:220px">
+      <label class="f">Макс. потери пакетов, %</label>
+      <input name="max_loss_pct" type="number" min="0" max="100" value="{{ sb.max_loss_pct if sb.max_loss_pct is defined else 20 }}">
+    </div>
+    <div style="max-width:220px">
+      <label class="f">Интервал probe, сек</label>
+      <input name="ob_probe_sec" type="number" min="30" max="3600" value="{{ sb.ob_probe_sec if sb.ob_probe_sec is defined else 60 }}">
+    </div>
+  </div>
+  <div class="hint">Каждый enabled custom/node outbound пингуется по расписанию (generate_204 + Xray observatory). Loss считается по окну последних проб. При disconnect/connect и loss выше порога — уведомление в Telegram (если включено). Нездоровые outbound скрываются из подписки, пока не восстановятся.</div>
+
+  <h3 class="mt">JSON-подписка: Fragment / Noise / Mux</h3>
+  <div class="hint"><code>?format=json</code> — один Xray-профиль с каскадом транспортов (Reality→HY2→XHTTP→…) и маршрутизацией (RU/private→direct, block UDP/443). Старый формат (массив профилей): <code>?format=json&amp;flat=1</code>. Fragment/Noise/Mux вставляются в первый hop. <b>Mux по умолчанию выключен</b>. Пример Mux: <code>{"enabled":true,"concurrency":8,"xudpConcurrency":16,"xudpProxyUDP443":"reject"}</code>.</div>
+  <label class="f">Fragment JSON</label>
+  <textarea name="json_fragment" class="mono" rows="4" placeholder='{"packets":"tlshello","length":"100-200","interval":"10-20"}'>{{ sb.json_fragment }}</textarea>
+  <label class="f">Noise / finalmask.udp JSON</label>
+  <textarea name="json_noise" class="mono" rows="3" placeholder='[{"type":"rand","packet":"100-200","delay":"10-20"}]'>{{ sb.json_noise }}</textarea>
+  <label class="f">Mux JSON</label>
+  <textarea name="json_mux" class="mono" rows="2" placeholder='выкл; для WS: {"enabled":true,"concurrency":8,"xudpConcurrency":16}'>{{ sb.json_mux }}</textarea>
+
+  <h3 class="mt">HWID и смена адреса (Happ)</h3>
+  {{ m.check('hwid_required', sb.hwid_required, 'Обязательный HWID: без заголовка X-HWID подписка не выдаётся') }}
+  <div class="hint">Клиент получает 404 с <code>X-Hwid-Not-Supported</code>, пока не включит отправку HWID. Happ дополнительно получает <code>subscription-always-hwid-enable: 1</code> и не даст отключить HWID (нужен Provider ID). Устройства видны в карточке клиента.</div>
+  {% set fb = sb.hwid_fallback or 'device' %}
+  <label class="f">Приложения без X-HWID (при лимите устройств)</label>
+  <select name="hwid_fallback" style="max-width:520px">
+    <option value="device" {% if fb == 'device' %}selected{% endif %}>Считать по приложению + ОС + модели (X-Device-OS / X-Device-Model)</option>
+    <option value="ua" {% if fb == 'ua' %}selected{% endif %}>То же, а если ОС и модели нет — по одному приложению (неточно)</option>
+    <option value="off" {% if fb == 'off' %}selected{% endif %}>Не выдавать подписку без X-HWID</option>
+  </select>
+  <div class="hint">Работает только у клиентов с лимитом устройств и при выключенном «Обязательном HWID». Версия приложения не учитывается, поэтому обновление не создаёт новое устройство. Режим «по одному приложению» считает два телефона с одним и тем же приложением за одно устройство — дополняйте его <b>лимитом одновременных IP</b>.</div>
+  {{ m.check('migrate_url', sb.migrate_url, 'Переносить клиентов на текущий адрес подписки при следующем обновлении (new-url)') }}
+  <div class="hint">Если клиент обновляет подписку по старому адресу (другой домен, порт или http), в ответе уходит <code>new-url</code> с актуальной ссылкой: домен/порт/путь из настроек выше. Старый адрес должен продолжать открываться, пока клиенты не обновятся. Работает в Happ при заданном Provider ID.</div>
+  <label class="f">Happ Provider ID</label>
+  <input name="happ_provider_id" value="{{ sb.happ_provider_id }}" placeholder="из личного кабинета happ-proxy.com" style="max-width:360px">
+  <div class="actions mt"><button class="btn">{{ t('Сохранить') }}</button></div>
+</form>
+
+{% elif tab == 'webhooks' %}{% set wh = s.webhooks %}
+<form class="card" method="post" action="{{ bp }}/settings/save" style="max-width:820px">
+  <input type="hidden" name="section" value="webhooks">
+  {{ m.check('enabled', wh.enabled, 'Webhooks включены') }}
+  <label class="f">URL (по одному на строку)</label>
+  <textarea name="urls" class="mono" rows="4" placeholder="https://example.com/hook">{{ wh.urls|join('\n') }}</textarea>
+  <label class="f">Секрет (заголовок X-L2X-Secret)</label>
+  <input name="secret" value="{{ wh.secret }}" class="mono">
+  <h3 class="mt">События</h3>
+  {% for e in ['client.created','client.updated','client.deleted','client.expired','client.limited','client.hwid_full','tunnel.down','tunnel.up','login','backup','node.sync'] %}
+  <label class="check"><input type="checkbox" name="ev_{{ e }}" value="1" {% if e in wh.events %}checked{% endif %}> {{ e }}</label>
+  {% endfor %}
+  <div class="hint">POST JSON: <code>{"event","ts","data"}</code>. Отправка асинхронная, без ретраев.</div>
+  <div class="actions mt"><button class="btn">{{ t('Сохранить') }}</button></div>
+</form>
+
+{% elif tab == 'nodes' %}{% set ns = s.nodes %}
+<form class="card" method="post" action="{{ bp }}/settings/save" style="max-width:820px">
+  <input type="hidden" name="section" value="nodes">
+  {{ m.check('agent_enabled', ns.agent_enabled, 'Agent API включён (Bearer /agent/*) — должен быть на всех нодах, включая master') }}
+  {{ m.check('allow_master_manage', ns.allow_master_manage, 'Разрешить remote /agent/manage на этом хосте, даже если role=master (опасно)') }}
+  <label class="f">Agent token</label>
+  <input value="{% if ns.agent_token %}••••••••{{ ns.agent_token[-4:] }}{% endif %}" class="mono" readonly
+         title="Полный token скрыт; при regen новый покажется один раз в истории/после генерации — скопируйте с нод">
+  {{ m.check('regen_token', False, 'Сгенерировать новый token') }}
+  <div class="hint">
+    Agent API всегда онлайн после обновлений, перезапусков и promote (панель от root).
+    Снять галочку = выключить вручную. Обычный config-push на master отклоняется; sync с флагом
+    <code>demote_to_agent</code> (или manage <code>demote_to_agent</code>) сам переключает бывший master в agent — без переустановки.
+    Promote поднимает agent в master. Опасные manage-действия на master по умолчанию запрещены — включайте allow_master_manage только если нужно удалённое управление.
+    Смена пароля админа через agent token отключена.
+  </div>
+  <div class="actions mt"><button class="btn">{{ t('Сохранить') }}</button></div>
+</form>
+
+{% elif tab == 'tspu' %}{% set tc = s.tspu if s.tspu is defined else {} %}
+<form class="card" method="post" action="{{ bp }}/settings/save" style="max-width:820px">
+  <input type="hidden" name="section" value="tspu">
+  {{ m.check('enabled', tc.enabled if tc.enabled is defined else True, 'Автопроверка доменов нод (Cheburcheck)') }}
+  <label class="f">Интервал проверки</label>
+  <select name="interval_min" style="max-width:12rem">
+    {% for mins, label in [(0,'выкл'),(15,'15 мин'),(30,'30 мин'),(60,'1 ч'),(180,'3 ч'),(360,'6 ч'),(720,'12 ч'),(1440,'24 ч')] %}
+    <option value="{{ mins }}" {% if (tc.interval_min or 60)|int == mins %}selected{% endif %}>{{ label }}</option>
+    {% endfor %}
+  </select>
+  {{ m.check('use_probe', tc.use_probe if tc.use_probe is defined else True, 'Динамический probe (ТСПУ/SNI) — нужен API-токен') }}
+  <label class="f">API-токен Cheburcheck (опционально)</label>
+  <input name="api_token" type="password" autocomplete="off" placeholder="{% if tc.api_token %}•••• сохранён (пусто = не менять){% else %}Bearer для /api/v1/probe{% endif %}" style="max-width:420px">
+  {{ m.check('clear_api_token', False, 'Сбросить API-токен') }}
+  <div class="hint">
+    Без токена проверяются только <b>публичные списки РКН</b> — это <b>не</b> ТСПУ, колонка не будет «ок».
+    С токеном читается SSE <code>/probe</code> (сканеры: <code>tspu_block</code>, <code>sni_block</code>…).
+    Токен: <a href="https://cheburcheck.ru/kb/api" target="_blank" rel="noopener">документация API</a>.
+    Блокировка домена <b>всегда</b> шлётся админам в Telegram, даже если галочка TSPU выключена.
+    Колонка TSPU и кнопка «Проверить сейчас» — на странице Nodes.
+  </div>
+  {% if tc.last_run_at %}<div class="dim small mt">Последний запуск: {{ tc.last_run_at }}{% if tc.last_error %} · <span class="badge warn" title="{{ tc.last_error }}">ошибки</span>{% endif %}</div>{% endif %}
+  <div class="actions mt"><button class="btn">{{ t('Сохранить') }}</button></div>
+</form>
+
+{% elif tab == 'tg' %}{% set tg = s.tg %}
+<form class="card" method="post" action="{{ bp }}/settings/save" style="max-width:820px">
+  <input type="hidden" name="section" value="tg">
+  {{ m.check('enabled', tg.enabled, 'Telegram-бот включён') }}
+  {{ m.check('receive_commands', tg.receive_commands if tg.receive_commands is defined else True, 'Принимать команды (long polling) на этой панели') }}
+  <div class="hint">Если один и тот же токен включён на нескольких нодах — оставьте polling только на master, иначе Telegram отвечает 409 Conflict и бот «молчит».</div>
+  <label class="f">Токен бота</label>
+  <input name="token" value="{{ tg.token }}" type="password" autocomplete="off" placeholder="123456:ABC… (пусто = не менять)" style="max-width:520px">
+  <label class="f">Chat ID администраторов (несколько)</label>
+  <textarea name="admin_ids" class="mono" rows="4" placeholder="По одному на строку или через запятую&#10;539690033&#10;123456789">{{ tg.admin_ids|join('\n') }}</textarea>
+  <div class="hint">Несколько админов: каждый пишет боту <code>/id</code> и присылает свой chat id. Все получают уведомления и могут команды. В боте: <code>/admins</code>.</div>
+  <h3 class="mt">Уведомления</h3>
+  {{ m.check('notify_login', tg.notify_login, 'Входы в панель') }}
+  {{ m.check('notify_quota', tg.notify_quota, 'Истечение срока / исчерпание трафика / авто-сброс') }}
+  {{ m.check('notify_iplimit', tg.notify_iplimit, 'Блокировки по лимиту IP') }}
+  {{ m.check('notify_nodes', tg.notify_nodes if tg.notify_nodes is defined else True, 'Ноды: online/offline, sync, update, provision, promote, любые изменения') }}
+  {{ m.check('notify_tspu', tg.notify_tspu if tg.notify_tspu is defined else True, 'TSPU: разблокировка домена (блокировка приходит админам всегда)') }}
+  {{ m.check('notify_outbounds', tg.notify_outbounds if tg.notify_outbounds is defined else True, 'Outbounds: disconnect / connect и высокие потери пакетов') }}
+  {{ m.check('notify_changes', tg.notify_changes if tg.notify_changes is defined else True, 'Изменения: кто (логин+IP) и что сделал — клиенты, inbounds, outbounds, settings, DoH…') }}
+  {{ m.check('notify_updates', tg.notify_updates if tg.notify_updates is defined else True, 'Обновления: новая версия Xray или панели на GitHub') }}
+  <div class="row">
+    <div><label class="f">Предупреждать об истечении за, дн</label><input name="notify_expire_days" type="number" step="0.5" value="{{ tg.notify_expire_days }}"></div>
+    <div><label class="f">Порог CPU, %</label><input name="cpu_threshold" type="number" value="{{ tg.cpu_threshold }}"></div>
+    <div><label class="f">Отчёт каждые, ч (0 — нет)</label><input name="report_hours" type="number" step="0.5" value="{{ tg.report_hours }}"></div>
+    <div><label class="f">Бэкап каждые, ч (0 — нет)</label><input name="backup_hours" type="number" step="0.5" value="{{ tg.backup_hours }}"></div>
+  </div>
+  <div class="hint">Автобэкап: zip → Telegram → файл удаляется с сервера. То же расписание на вкладке «Бэкап».</div>
+
+  {% set px = tg.proxy if tg.proxy is defined else {} %}
+  <h3 class="mt">Прокси для Telegram</h3>
+  <div class="hint">Весь трафик бота и уведомлений к <code>api.telegram.org</code> (long-poll, sendMessage, бэкапы) идёт через прокси.
+    <b>MTProto</b> для Bot API не подходит (это протокол клиентов) — используйте HTTP/SOCKS5 или outbound VLESS из панели.</div>
+  {{ m.check('proxy_enabled', px.enabled, 'Прокси включён') }}
+  <div class="row">
+    <div>
+      <label class="f">Тип</label>
+      <select name="proxy_type" id="tg-proxy-type">
+        <option value="socks5" {% if (px.type or 'socks5') == 'socks5' %}selected{% endif %}>SOCKS5</option>
+        <option value="socks4" {% if px.type == 'socks4' %}selected{% endif %}>SOCKS4</option>
+        <option value="http" {% if px.type == 'http' %}selected{% endif %}>HTTP / HTTPS</option>
+        <option value="outbound" {% if px.type == 'outbound' %}selected{% endif %}>Outbound панели (VLESS / Trojan / …)</option>
+      </select>
+    </div>
+  </div>
+  <div id="tg-proxy-direct">
+    <label class="f">URL (опционально)</label>
+    <input name="proxy_url" class="mono" value="{{ px.url or '' }}" placeholder="socks5://user:pass@host:1080  или  http://host:8080" style="max-width:520px">
+    <div class="row">
+      <div style="flex:1.4"><label class="f">Хост</label><input name="proxy_host" value="{{ px.host or '' }}" placeholder="1.2.3.4 / proxy.example.com"></div>
+      <div style="max-width:120px"><label class="f">Порт</label><input name="proxy_port" type="number" min="1" max="65535" value="{{ px.port or 1080 }}"></div>
+    </div>
+    <div class="row">
+      <div><label class="f">Логин</label><input name="proxy_user" value="{{ px.user or '' }}" autocomplete="off"></div>
+      <div><label class="f">Пароль</label><input name="proxy_password" type="password" value="" autocomplete="off" placeholder="{{ '•••• сохранён — оставьте пустым' if px.password else 'пароль прокси' }}"></div>
+    </div>
+  </div>
+  <div id="tg-proxy-outbound" style="display:none">
+    <label class="f">Outbound</label>
+    <select name="proxy_outbound">
+      <option value="">— выберите —</option>
+      {% for o in (tg_outbounds or []) %}
+      <option value="{{ o.tag }}" {% if px.outbound == o.tag %}selected{% endif %}>{{ o.label }}</option>
+      {% endfor %}
+    </select>
+    <div class="hint">Панель поднимет локальный SOCKS <code>127.0.0.1:10929</code> в Xray и направит его в выбранный outbound (VLESS и т.п.).</div>
+  </div>
+  <script>
+  (function () {
+    var sel = document.getElementById('tg-proxy-type');
+    var direct = document.getElementById('tg-proxy-direct');
+    var ob = document.getElementById('tg-proxy-outbound');
+    function sync() {
+      var v = (sel && sel.value) || 'socks5';
+      if (direct) direct.style.display = v === 'outbound' ? 'none' : '';
+      if (ob) ob.style.display = v === 'outbound' ? '' : 'none';
+    }
+    if (sel) { sel.addEventListener('change', sync); sync(); }
+  })();
+  </script>
+
+  <div class="hint">Команды админа: /status /report /online /clients /tunnels /usage &lt;email&gt; /backup /restart_xray.
+    Клиент может <b>привязать Telegram на странице подписки</b> — в боте /status (срок, оставшиеся ГБ), /unlink.
+    Уведомления пользователю: за N дней до конца срока — раз в день; если осталось &lt; 5 ГБ — один раз (до сброса трафика).</div>
+  <div class="actions mt"><button class="btn">{{ t('Сохранить') }}</button></div>
+</form>
+
+{% elif tab == 'security' %}
+<div class="card mb">
+  <h3>Администраторы панели</h3>
+  <div class="hint">Несколько учётных записей с полным доступом. 2FA ниже — общая для всех входов.</div>
+  <table class="tbl mt">
+    <thead><tr><th>Логин</th><th></th></tr></thead>
+    <tbody>
+    {% for a in admins %}
+      <tr>
+        <td class="mono">
+          {{ a.username }}
+          {% if session_user and a.username == session_user %}<span class="badge sm">вы</span>{% endif %}
+        </td>
+        <td class="right">
+          {% if a.username != session_user %}
+          <form method="post" action="{{ bp }}/settings/admins/{{ a.id }}/remove" class="inline"
+                onsubmit="return confirm('Удалить администратора {{ a.username }}?');">
+            <input name="current" type="password" required placeholder="Ваш пароль" autocomplete="current-password" class="sm">
+            <button type="submit" class="btn danger sm">Удалить</button>
+          </form>
+          {% else %}
+          <span class="small muted">—</span>
+          {% endif %}
+        </td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  <form class="mt" method="post" action="{{ bp }}/settings/admins/add">
+    <h4 class="mb">Добавить администратора</h4>
+    <div class="grid g2">
+      <label class="f">Логин <span class="req">*</span><input name="username" required aria-required="true" minlength="1" maxlength="64" autocomplete="username"></label>
+      <label class="f">Пароль (мин. 8) <span class="req">*</span><input name="password" type="password" required aria-required="true" minlength="8" autocomplete="new-password"></label>
+    </div>
+    <label class="f mt">Ваш текущий пароль (подтверждение) <span class="req">*</span><input name="current" type="password" required aria-required="true" autocomplete="current-password"></label>
+    <div class="actions mt"><button class="btn">Добавить</button></div>
+  </form>
+</div>
+<div class="grid g2">
+  <form class="card" method="post" action="{{ bp }}/settings/account">
+    <h3>Моя учётная запись</h3>
+    <label class="f">{{ t('Логин') }} <span class="req">*</span></label><input name="username" value="{{ admin.username }}" required aria-required="true">
+    <label class="f">Новый пароль (пусто — не менять)</label><input name="new_password" type="password" minlength="8" autocomplete="new-password">
+    <label class="f">Текущий пароль <span class="req">*</span></label><input name="current" type="password" required aria-required="true" autocomplete="current-password">
+    <div class="actions mt"><button class="btn">{{ t('Сохранить') }}</button></div>
+  </form>
+  <div class="card">
+    <h3>Двухфакторная аутентификация</h3>
+    {% if s.security.totp_enabled %}
+      <span class="badge ok">2FA включена</span>
+      <form method="post" action="{{ bp }}/settings/totp/disable" class="mt">
+        <label class="f">Код из приложения для отключения</label>
+        <div class="flex"><input name="code" inputmode="numeric" maxlength="6" required><button class="btn danger">Отключить</button></div>
+      </form>
+    {% else %}
+      <div class="small muted">Отсканируйте QR в Google Authenticator / Aegis / 1Password и введите код.</div>
+      <div class="flex mt" style="align-items:flex-start">
+        <div class="qr">{{ totp_qr|safe }}</div>
+        <div style="flex:1;min-width:0"><label class="f">Секрет</label><input value="{{ totp_secret }}" readonly class="mono">
+          <form method="post" action="{{ bp }}/settings/totp/enable">
+            <label class="f">Код</label>
+            <div class="flex"><input name="code" inputmode="numeric" maxlength="6" required><button class="btn">Включить</button></div>
+          </form>
+        </div>
+      </div>
+    {% endif %}
+    <div class="hint mt">Если потеряли доступ к 2FA — CLI на сервере: <code>l2x</code> → «Отключить 2FA».</div>
+  </div>
+</div>
+
+{% elif tab == 'api' %}
+<div class="card">
+  <div class="card-head"><h3>API-токены</h3><a class="btn ghost sm" href="{{ bp }}/api-docs">Документация API</a></div>
+  <div class="hint">Базовый URL: <code>{{ bp }}/panel/api/…</code> (только под секретным путём панели). Старые токены без scopes = полный доступ; новые по умолчанию read+clients (без backup/xray).</div>
+  {% if new_token %}
+  <div class="card" style="background:var(--ok-soft);border-color:var(--ok)">
+    <b>Новый токен — сохраните сейчас, больше он не будет показан:</b>
+    <div class="mt">{{ m.copy_field('newtok', new_token) }}</div>
+  </div>
+  {% endif %}
+  <table>
+    <thead><tr><th>Имя</th><th>Токен</th><th>Scopes</th><th>Создан</th><th></th></tr></thead>
+    <tbody>
+    {% for tk in s.api_tokens %}
+      <tr><td>{{ tk.name }}</td><td class="mono">l2x_…{{ tk.last4 }}</td>
+        <td class="small mono">{{ (tk.scopes or ['admin'])|join(', ') }}</td>
+        <td class="small">{{ fmt_dt(tk.created) }}</td>
+        <td class="right"><form method="post" action="{{ bp }}/settings/api-token/delete" onsubmit="return confirm('Отозвать токен?')"><input type="hidden" name="token_id" value="{{ tk.id }}"><button class="btn danger sm">Отозвать</button></form></td></tr>
+    {% else %}<tr><td colspan="5" class="empty">Токенов нет</td></tr>{% endfor %}
+    </tbody>
+  </table>
+  <form method="post" action="{{ bp }}/settings/api-token/create" class="mt">
+    <div class="flex" style="gap:.75rem;flex-wrap:wrap;align-items:end">
+      <div style="flex:1;min-width:200px"><label class="f">Имя</label><input name="name" placeholder="billing-bot"></div>
+      <button class="btn">Создать токен</button>
+    </div>
+    <div class="mt" style="display:flex;flex-wrap:wrap;gap:.5rem 1rem">
+      <label class="check"><input type="checkbox" name="scope_read" value="1" checked> read</label>
+      <label class="check"><input type="checkbox" name="scope_clients" value="1" checked> clients</label>
+      <label class="check"><input type="checkbox" name="scope_inbounds" value="1"> inbounds</label>
+      <label class="check"><input type="checkbox" name="scope_xray" value="1"> xray</label>
+      <label class="check"><input type="checkbox" name="scope_backup" value="1"> backup</label>
+      <label class="check"><input type="checkbox" name="scope_admin" value="1"> admin (всё)</label>
+    </div>
+  </form>
+</div>
+
+{% elif tab == 'certs' %}
+<div class="grid g2">
+  <form class="card" method="post" action="{{ bp }}/settings/cert">
+    <h3>Выпустить сертификат Let's Encrypt</h3>
+    <label class="f">Домен или IP сервера <span class="req">*</span></label>
+    <div class="row" style="align-items:center">
+      <div><input name="domain" id="acme_domain" required aria-required="true" placeholder="vpn.example.com или {{ public_host }}"></div>
+      <div style="flex:0 0 auto"><button type="button" class="btn ghost" onclick="document.getElementById('acme_domain').value='{{ public_host }}'">IP сервера</button></div>
+    </div>
+    <label class="f">Email</label><input name="email" type="email">
+    <div class="hint">acme.sh через nginx (webroot): проверка идёт без остановки панели. Без nginx — standalone, веб-сервер на :80 останавливается на время проверки. Сертификаты: /etc/l2xpanel/certs, автопродление acme.sh.</div>
+    <div class="hint">Для IP домен не нужен: Let's Encrypt выдаёт сертификат на 6 дней (профиль shortlived), acme.sh продлевает его каждые ~3 дня автоматически. Порт 80 должен быть открыт снаружи.</div>
+    <div class="actions mt"><button class="btn">Выпустить</button></div>
+  </form>
+  <div class="card">
+    <h3>Сертификаты</h3>
+    <table><tbody>
+    {% for c in certs %}<tr><td><b>{{ c.domain }}</b><div class="mono small dim">{{ c.cert_file }}</div></td><td class="small">{{ c.expires }}</td></tr>
+    {% else %}<tr><td class="empty">Нет сертификатов</td></tr>{% endfor %}
+    </tbody></table>
+  </div>
+</div>
+{% include "_jobs.html" %}
+
+{% elif tab == 'backup' %}
+{% set tg = s.tg or {} %}
+<div class="grid g2">
+  <div class="card">
+    <h3>Создать бэкап</h3>
+    <div class="small muted">Полный архив: store.json (клиенты, inbounds, outbounds, DNS, DoH/Pi-hole настройки, Telegram…), admin, secret_key, TLS-сертификаты (<code>/etc/l2xpanel/certs</code>), каталог DoH/Pi-hole (<code>/opt/l2xpanel/doh</code> — compose, .env, gravity/lists).</div>
+    <div class="actions mt">
+      <a class="btn" href="{{ bp }}/backup/download">{{ ic.icon('download') }}Скачать .zip</a>
+      <form method="post" action="{{ bp }}/backup/telegram"><button class="btn ghost" {% if not tg.enabled %}disabled title="Telegram-бот выключен"{% endif %}>Отправить в Telegram</button></form>
+    </div>
+    <div class="hint mt">При отправке в Telegram файл сначала пишется в <code>/var/lib/l2xpanel/backups/</code>, после успешной доставки — <b>удаляется с сервера</b>.</div>
+  </div>
+  <form class="card" method="post" action="{{ bp }}/backup/restore" enctype="multipart/form-data" onsubmit="return confirm('Восстановить из бэкапа? Текущие данные будут заменены (копия сохранится).')">
+    <h3>Восстановить</h3>
+    <label class="f">Файл бэкапа <span class="req">*</span></label>
+    <input type="file" name="file" accept=".zip" required aria-required="true">
+    <div class="hint">Перед восстановлением создаётся страховочная копия pre-restore-*.zip в каталоге данных (хранится только последняя).</div>
+    <div class="actions mt"><button class="btn danger">Восстановить</button></div>
+  </form>
+</div>
+
+<form class="card mt" method="post" action="{{ bp }}/settings/save" style="max-width:640px">
+  <input type="hidden" name="section" value="backup">
+  <h3>Расписание в Telegram</h3>
+  <div class="hint">Только на master. Нужны включённый бот и admin chat id (вкладка Telegram). После каждой успешной отправки zip удаляется с диска.</div>
+  <div class="row" style="align-items:end">
+    <div>
+      <label class="f">Автобэкап каждые, ч (0 — выкл)</label>
+      <input name="backup_hours" type="number" step="0.5" min="0" max="720" value="{{ tg.backup_hours if tg.backup_hours is defined else 24 }}">
+    </div>
+    <div class="actions"><button class="btn">Сохранить</button></div>
+  </div>
+  {% if tg.last_backup_at %}
+  <table class="mt"><tbody>
+    <tr>
+      <td class="dim">Последняя отправка</td>
+      <td class="small">{{ fmt_ts(tg.last_backup_at) }}{% if tg.last_backup_name %} · <code>{{ tg.last_backup_name }}</code>{% endif %}
+        {% if tg.last_backup_ok %}<span class="badge ok">ok</span>{% elif tg.last_backup_ok is sameas false %}<span class="badge err">ошибка</span>{% endif %}
+      </td>
+    </tr>
+    {% if tg.last_backup_error %}<tr><td class="dim">Ошибка</td><td class="small">{{ tg.last_backup_error }}</td></tr>{% endif %}
+  </tbody></table>
+  {% else %}
+  <div class="hint mt">Ещё не отправляли по расписанию.</div>
+  {% endif %}
+</form>
+
+{% elif tab == 'system' %}
+{% set pu = store.get('panel_update_state') if store is defined else {} %}
+{% set pu = pu or {} %}
+{% set prels = panel_releases if panel_releases is defined else [] %}
+<div class="card">
+  <div class="card-head"><h3>Обновление панели</h3>
+    <form method="post" action="{{ bp }}/panel/update/check"><button class="btn ghost sm">{{ ic.icon('refresh') }}Проверить</button></form></div>
+  <table><tbody>
+    <tr><td class="dim">Установлена</td><td class="mono">v{{ panel_version }}</td></tr>
+    <tr><td class="dim">Последняя на GitHub</td><td class="mono">{{ pu.latest or '—' }}{% if pu.url %} · <a href="{{ pu.url }}" target="_blank" rel="noopener">релиз</a>{% endif %}</td></tr>
+    <tr><td class="dim">Проверено</td><td class="small">{{ fmt_dt(pu.checked_at) if pu.checked_at else 'ещё не проверялось' }}{% if pu.error %} · <span style="color:var(--danger)">{{ pu.error }}</span>{% endif %}</td></tr>
+  </tbody></table>
+  {% if pu.available %}
+  <form method="post" action="{{ bp }}/panel/update/install" class="mt"
+        onsubmit="return confirm('Обновить панель {{ panel_version }} → {{ pu.latest }}?\nСервис перезапустится, данные сохранятся.')">
+    <input type="hidden" name="version" value="{{ pu.latest }}">
+    <input type="hidden" name="confirm" value="yes">
+    <div class="actions"><button class="btn">{{ ic.icon('download') }}Установить {{ pu.latest }}</button></div>
+  </form>
+  {% elif pu.latest %}
+  <div class="hint mt">Установлена актуальная версия.</div>
+  {% endif %}
+  <div class="hint">Быстрое обновление (<code>l2x update</code>): только код + restart панели. При падении /health — авто-откат на предыдущую рабочую версию. Полный цикл: <code>l2x update --full</code>.</div>
+</div>
+<div class="card">
+  <h3>Откат / установка версии панели</h3>
+  <div class="hint">Выберите любой релиз GitHub. Данные и Xray не меняются. При ошибке запуска — авто-откат на снимок.</div>
+  <form method="post" action="{{ bp }}/panel/update/rollback" class="mt"
+        onsubmit="return confirm('Установить панель '+this.version.value+'?\nТекущая: v{{ panel_version }}\nДанные сохранятся, Xray не трогаем.')">
+    <input type="hidden" name="confirm" value="yes">
+    <label class="f">Релиз <span class="req">*</span></label>
+    <select name="version" required aria-required="true" style="max-width:280px">
+      {% for r in prels %}
+      <option value="{{ r.tag }}" {% if r.tag.lstrip('v') == panel_version %}disabled{% endif %}>{{ r.tag }}{% if r.prerelease %} (pre){% endif %}</option>
+      {% else %}<option value="">нет списка релизов — проверьте GitHub</option>{% endfor %}
+    </select>
+    <div class="actions mt"><button class="btn danger" {% if not prels %}disabled{% endif %}>Откатить / установить выбранную</button></div>
+  </form>
+  <div class="hint">CLI: <code>l2x update v1.9.72</code> или <code>L2X_BRANCH=v1.9.72 SKIP_XRAY=1 bash install.sh --update</code></div>
+</div>
+{% include "_jobs.html" %}
+<div class="grid g2">
+  <div class="card">
+    <h3>TCP BBR</h3>
+    <div class="small">Congestion: <b>{{ bbr.congestion }}</b> · qdisc: <b>{{ bbr.qdisc }}</b></div>
+    <form method="post" action="{{ bp }}/settings/bbr" class="actions mt">
+      {% if bbr.enabled %}<button class="btn ghost" name="enable" value="0">Выключить BBR</button>{% else %}<button class="btn" name="enable" value="1">Включить BBR</button>{% endif %}
+    </form>
+  </div>
+  <div class="card">
+    <h3>Speedtest</h3>
+    <div class="small muted">Скачивание 25 МБ с Cloudflare через основной интерфейс.</div>
+    <form method="post" action="{{ bp }}/settings/speedtest" class="actions mt"><button class="btn ghost">Запустить</button></form>
+  </div>
+</div>
+
+{% elif tab == 'masterdns' %}{% set md = md or s.masterdns %}
+<div class="grid g2" style="align-items:start">
+<form class="card" method="post" action="{{ bp }}/settings/save" style="max-width:720px">
+  <input type="hidden" name="section" value="masterdns">
+  <h3>MasterDNS · l2x-dnsd</h3>
+  <div class="hint">Свой DNS-tunnel сервер (wire-совместим с клиентом MasterDnsVPN). Не зависит от их бинарников — панель ставит <code>l2x-dnsd</code> из релизов L2X.</div>
+  <label class="check mt"><input type="checkbox" name="enabled" value="1" {% if md.enabled %}checked{% endif %}> Включить сервер</label>
+  <label class="f mt">Tunnel domain <span class="req">*</span></label>
+  <input name="domain" value="{{ md.domain or '' }}" placeholder="v.example.com" required aria-required="true">
+  <div class="grid g2 mt">
+    <div><label class="f">NS hostname</label><input name="ns_hostname" value="{{ md.ns_hostname or '' }}" placeholder="ns.example.com"></div>
+    <div><label class="f">NS A / IP сервера</label><input name="ns_ip" value="{{ md.ns_ip or '' }}" placeholder="203.0.113.10"></div>
+  </div>
+  <label class="f mt">Listen</label>
+  <input name="listen" value="{{ md.listen or ':53' }}" placeholder=":53">
+  <label class="f mt">Шифрование</label>
+  <select name="encryption_method">
+    {% for mid, mname in md_methods.items() %}
+    <option value="{{ mid }}" {% if md.encryption_method == mid %}selected{% endif %}>{{ mid }} — {{ mname }}</option>
+    {% endfor %}
+  </select>
+  <label class="f mt">Ключ (ENCRYPTION_KEY)</label>
+  <input name="encryption_key" value="{{ md.encryption_key or '' }}" class="mono">
+  <label class="check mt"><input type="checkbox" name="regen_key" value="1"> Сгенерировать новый ключ при сохранении</label>
+  <label class="f mt">Резолверы для клиента (по одному в строке)</label>
+  <textarea name="resolvers" rows="8">{{ (md.resolvers or [])|join('\n') }}</textarea>
+  <div class="hint">Как у рабочих V2Box/kprf профилей: Google + Yandex + Quad9 + AdGuard + OpenDNS + DNS.WATCH (≥10). Попадают в <code>masterdns://</code>.</div>
+  <div class="grid g2 mt">
+    <div><label class="f">Client SOCKS listen IP</label><input name="client_listen_ip" value="{{ md.client_listen_ip or '127.0.0.1' }}"></div>
+    <div><label class="f">Client SOCKS port</label><input name="client_listen_port" type="number" value="{{ md.client_listen_port or 52301 }}"></div>
+  </div>
+  <div class="hint">Локальный SOCKS на телефоне (в ссылке поле <code>port</code>), не порт DNS сервера. У kprf обычно ~52xxx.</div>
+  <div class="actions mt">
+    <button class="btn">{{ t('Сохранить') }}</button>
+    <a class="btn ghost" href="{{ bp }}/settings/masterdns/client.zip">Скачать client zip</a>
+  </div>
+</form>
+<div>
+  {% if md_link %}
+  <div class="card">
+    <h3>Ссылка для клиентов</h3>
+    <div class="hint">V2Box: тот же формат, что у kprf — <code>masterdns://</code> + pretty JSON (<code>domain/key/method/port/protocol/ps/resolvers/v</code>). Нужен <code>l2x-dnsd</code> ≥ v1.9.159 (шифрование TXT). WhiteDNS → <code>stormdns://</code>.</div>
+    <div class="flex mt" style="gap:1.25rem;align-items:flex-start;flex-wrap:wrap">
+      <div class="qr">{{ md_qr|safe }}</div>
+      <div style="flex:1;min-width:220px">
+        {% if md_links and md_links.masterdns %}
+        <label class="f">V2Box · masterdns://</label>
+        <div class="copy"><input id="mdlink" value="{{ md_links.masterdns }}" readonly onclick="this.select()"><button class="btn sm" type="button" onclick="copyText('mdlink', this)">Копировать</button></div>
+        {% endif %}
+        {% if md_links and md_links.masterdns_official %}
+        <label class="f mt">MasterDnsVPN · JSON</label>
+        <div class="copy"><input id="mdlink_off" value="{{ md_links.masterdns_official }}" readonly onclick="this.select()"><button class="btn sm" type="button" onclick="copyText('mdlink_off', this)">Копировать</button></div>
+        {% endif %}
+        {% if md_links and md_links.masterdns_query %}
+        <label class="f mt">Альтернатива · query</label>
+        <div class="copy"><input id="mdlink_q" value="{{ md_links.masterdns_query }}" readonly onclick="this.select()"><button class="btn sm" type="button" onclick="copyText('mdlink_q', this)">Копировать</button></div>
+        {% endif %}
+        {% if md_links and md_links.stormdns %}
+        <label class="f mt">WhiteDNS · stormdns://</label>
+        <div class="copy"><input id="mdlink2" value="{{ md_links.stormdns }}" readonly onclick="this.select()"><button class="btn sm" type="button" onclick="copyText('mdlink2', this)">Копировать</button></div>
+        {% endif %}
+        {% if md_links and md_links.dnst %}
+        <label class="f mt">Throne · dnst://</label>
+        <div class="copy"><input id="mdlink3" value="{{ md_links.dnst }}" readonly onclick="this.select()"><button class="btn sm" type="button" onclick="copyText('mdlink3', this)">Копировать</button></div>
+        {% endif %}
+        <div class="actions mt"><a class="btn ghost sm" href="{{ bp }}/settings/masterdns/link" target="_blank">Все ссылки (.txt)</a></div>
+      </div>
+    </div>
+  </div>
+  {% endif %}
+  <div class="card">
+    <div class="card-head"><h3>Статус</h3>
+      <span class="badge {% if md_status.active %}ok{% else %}warn{% endif %}">{% if md_status.active %}active{% else %}stopped{% endif %}</span>
+    </div>
+    <div class="small muted">
+      binary: {% if md_status.binary %}есть{% else %}нет{% endif %}
+      · config: {% if md_status.config %}есть{% else %}нет{% endif %}
+      · unit: {% if md_status.unit %}есть{% else %}нет{% endif %}
+      {% if md_status.enabled %} · systemd: {{ md_status.enabled }}{% endif %}
+    </div>
+    {% if md_status.health %}<pre class="mt" style="max-height:180px">{{ md_status.health }}</pre>
+    {% elif md_status.health_error %}<div class="hint mt">health: {{ md_status.health_error }}
+      {% if not md_status.active %} — сервис не слушает :9111 (не запущен или упал).{% endif %}
+    </div>{% endif %}
+    {% if md_status.resolved_conflict or md_status.listen_hint %}
+    <div class="hint mt" style="color:var(--warn)">{{ md_status.listen_hint }}</div>
+    {% endif %}
+    {% if md_status.listen53 %}<pre class="mt small" style="max-height:100px">:53 → {{ md_status.listen53 }}</pre>{% endif %}
+    {% if not md_status.active and md_status.journal %}
+    <div class="hint mt">journalctl -u l2x-dnsd:</div>
+    <pre class="mt" style="max-height:220px">{{ md_status.journal }}</pre>
+    {% elif not md_status.active and md_status.status_text %}
+    <pre class="mt" style="max-height:180px">{{ md_status.status_text }}</pre>
+    {% endif %}
+    <div class="actions mt">
+      <form method="post" action="{{ bp }}/settings/masterdns/start"><button class="btn">Start / Restart</button></form>
+      <form method="post" action="{{ bp }}/settings/masterdns/install"><button class="btn ghost">Install / Update binary</button></form>
+    </div>
+    {% if not md.enabled %}<div class="hint mt">Чекбокс «Включить сервер» выключен — Start всё равно включит и запустит.</div>{% endif %}
+  </div>
+  <div class="card">
+    <h3>DNS делегирование</h3>
+    <ul class="hint" style="padding-left:1.1rem">
+      {% for h in md_hints %}<li><code>{{ h }}</code></li>{% endfor %}
+    </ul>
+  </div>
+</div>
+</div>
+{% elif tab == 'iplimit' %}
+<form class="card" method="post" action="{{ bp }}/settings/save" style="max-width:640px">
+  <input type="hidden" name="section" value="iplimit">
+  <label class="f">Блокировка лишних IP, минут</label><input name="ban_minutes" type="number" min="1" value="{{ s.iplimit.ban_minutes }}">
+  <div class="hint">Если у клиента задан лимит IP, а онлайн больше адресов, самые новые IP блокируются iptables-цепочкой L2X_IPLIMIT на это время. Список, разбан и статистика — на странице <a href="{{ bp }}/bans">Баны IP</a> и в карточке клиента.</div>
+  <label class="f mt">Макс. TCP-соединений с одного IP на :443</label><input name="max_conn_per_ip" type="number" min="0" value="{{ s.iplimit.max_conn_per_ip if s.iplimit.max_conn_per_ip is defined else 256 }}">
+  <div class="hint">0 — выкл. Иначе iptables <code>connlimit</code> + точечный prune лишних ESTAB. По умолчанию 256 — XHTTP/xmux держит много параллельных сокетов; слишком низкий лимит (например 64) ломает XHTTP. Flood по-прежнему режется RST сверх лимита.</div>
+  <div class="actions mt"><button class="btn">{{ t('Сохранить') }}</button></div>
+</form>
+{% endif %}
+{% endblock %}

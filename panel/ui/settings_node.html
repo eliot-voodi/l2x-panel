@@ -1,0 +1,249 @@
+{% extends "base.html" %}
+{% import "_macros.html" as m %}
+{% import "_icons.html" as ic %}
+{% block title %}Settings Node · {{ app_name }}{% endblock %}
+{% block page_title %}Settings Node{% endblock %}
+{% block page_sub %}Удалённое управление другой нодой: Xray, настройки, логи, обновление{% endblock %}
+{% block content %}
+
+{% if not is_master %}
+<div class="card">
+  <div class="badge warn">Доступно только на master. Эта панель — agent.</div>
+</div>
+{% else %}
+
+<div class="card">
+  <h3>Выбор ноды</h3>
+  <div class="hint">Управление идёт по agent token ноды (работает и если удалённая панель сейчас master). Нужна версия ≥ 1.6.6.</div>
+  <form method="get" action="{{ bp }}/settings-node" class="row mt" style="align-items:end;max-width:720px">
+    <div style="flex:2">
+      <label class="f">Нода</label>
+      <select name="id" required onchange="this.form.submit()">
+        <option value="">— выберите —</option>
+        {% for n in items %}
+        <option value="{{ n.id }}" {% if node and node.id == n.id %}selected{% endif %}>
+          {{ n.name }} · {{ n.domain or n.url }}{% if n.panel_version %} · v{{ n.panel_version }}{% endif %}
+        </option>
+        {% endfor %}
+      </select>
+    </div>
+    <div><button class="btn ghost">Открыть</button></div>
+  </form>
+  {% if not items %}
+  <div class="empty mt">Нод нет — сначала добавьте на странице Nodes.</div>
+  {% endif %}
+</div>
+
+{% if node %}
+{% set snap = remote or {} %}
+{% set ok = snap.get('ok') %}
+{% set err = snap.get('error') %}
+
+<div class="card">
+  <div class="flex between" style="flex-wrap:wrap;gap:.75rem;align-items:center">
+    <div>
+      <h3 style="margin:0">{{ node.name }}</h3>
+      <div class="dim small mono">{{ node.domain or node.url }}{% if node.base_path %} · /{{ node.base_path }}/{% endif %}</div>
+    </div>
+    <div class="actions" style="flex-wrap:wrap">
+      {% if login_url %}
+      <a class="btn ghost sm" href="{{ login_url }}" target="_blank" rel="noopener">Открыть панель ↗</a>
+      {% endif %}
+      <form method="get" action="{{ bp }}/settings-node"><input type="hidden" name="id" value="{{ node.id }}"><button class="btn ghost sm">{{ ic.icon('refresh') }} Обновить</button></form>
+      <a class="btn ghost sm" href="{{ bp }}/nodes">Nodes</a>
+    </div>
+  </div>
+  {% if not ok %}
+  <div class="badge err mt" style="display:inline-block">{{ err or 'нет связи' }}</div>
+  {% else %}
+  <div class="row mt" style="gap:1rem;flex-wrap:wrap">
+    <div><span class="dim small">Роль</span><div><span class="badge {% if snap.role=='master' %}ok{% else %}warn{% endif %}">{{ snap.role or '?' }}</span></div></div>
+    <div><span class="dim small">Версия</span><div class="mono">{{ snap.version or '?' }}</div></div>
+    <div><span class="dim small">Xray</span><div>{% if (snap.xray or {}).active %}<span class="badge ok">up {{ (snap.xray or {}).version }}</span>{% else %}<span class="badge err">down{% if (snap.xray or {}).state %} · {{ (snap.xray or {}).state }}{% endif %}</span>{% endif %}</div></div>
+    <div><span class="dim small">Клиенты</span><div class="mono">{{ (snap.counts or {}).clients or 0 }}</div></div>
+    <div><span class="dim small">Outbounds</span><div class="mono">{{ (snap.counts or {}).custom or 0 }}</div></div>
+  </div>
+  {% if snap.sys %}
+  {% set mem = snap.sys.mem or {} %}{% set dsk = snap.sys.disk or {} %}
+  <div class="row mt small dim" style="gap:1.2rem">
+    <span>CPU {{ (snap.sys.cpu or 0)|round(0) }}%</span>
+    <span>RAM {% if mem.total %}{{ ((mem.used or 0) * 100 / mem.total)|round(0) }}%{% else %}—{% endif %}</span>
+    <span>Disk {% if dsk.total %}{{ ((dsk.used or 0) * 100 / dsk.total)|round(0) }}%{% else %}—{% endif %}</span>
+  </div>
+  {% endif %}
+  {% endif %}
+</div>
+
+{% if ok or node.nat %}
+<div class="tabs">
+  {% for k, l in [('overview','Обзор'), ('settings','Настройки'), ('system','Система'), ('logs','Логи')] %}
+  <a href="{{ bp }}/settings-node?id={{ node.id }}&tab={{ k }}" class="{% if tab == k %}active{% endif %}">{{ l }}</a>
+  {% endfor %}
+</div>
+
+{% if not ok and node.nat and tab != 'system' %}
+<div class="card"><div class="badge warn">NAT: manage HTTP недоступен — версия Xray из последнего pull; обновление через очередь agent pull (вкладка Система).</div></div>
+{% endif %}
+
+{% if tab == 'overview' and ok %}
+<div class="card">
+  <h3>Быстрые действия</h3>
+  <div class="actions" style="flex-wrap:wrap">
+    <form method="post" action="{{ bp }}/settings-node/{{ node.id }}/action"><input type="hidden" name="action" value="check_xray"><button class="btn ghost">Проверить Xray</button></form>
+    <form method="post" action="{{ bp }}/settings-node/{{ node.id }}/action"
+          onsubmit="return confirm('Обновить Xray на ноде до latest?')"><input type="hidden" name="action" value="update_xray"><button class="btn">Обновить Xray</button></form>
+    <form method="post" action="{{ bp }}/settings-node/{{ node.id }}/action"><input type="hidden" name="action" value="restart_xray"><button class="btn ghost">Restart Xray</button></form>
+    <form method="post" action="{{ bp }}/settings-node/{{ node.id }}/action"><input type="hidden" name="action" value="apply_xray"><button class="btn ghost">Apply config</button></form>
+    <form method="post" action="{{ bp }}/nodes/{{ node.id }}/sync"><button class="btn ghost">Sync с мастера</button></form>
+  </div>
+  <div class="hint mt">Sync пушит конфиг с этого master. Остальные кнопки выполняются на удалённой ноде.</div>
+</div>
+<div class="card">
+  <h3>Сводка</h3>
+  <div class="mono small" style="white-space:pre-wrap">{{ snap.summary or '' }}</div>
+</div>
+
+{% elif tab == 'settings' and ok %}
+{% set p = snap.panel or {} %}
+<form class="card" method="post" action="{{ bp }}/settings-node/{{ node.id }}/action" style="max-width:820px">
+  <input type="hidden" name="action" value="save_panel">
+  <h3>Панель на ноде</h3>
+  <div class="row">
+    <div><label class="f">Название</label><input name="title" value="{{ p.title or '' }}"></div>
+    <div><label class="f">Публичный домен <span class="req">*</span></label><input name="public_host" value="{{ p.public_host or '' }}" required aria-required="true"></div>
+  </div>
+  <div class="row">
+    <div><label class="f">Язык</label><select name="lang"><option value="ru">Русский</option><option value="en" {% if p.lang=='en' %}selected{% endif %}>English</option></select></div>
+    <div><label class="f">Тема</label><select name="theme"><option value="dark">Тёмная</option><option value="light" {% if p.theme=='light' %}selected{% endif %}>Светлая</option></select></div>
+    <div><label class="f">Часовой пояс</label><input name="timezone" value="{{ p.timezone or '' }}"></div>
+  </div>
+  <label class="f">Секретный путь (base_path)</label>
+  <input name="base_path" value="{{ p.base_path or '' }}" class="mono" pattern="[A-Za-z0-9_-]*">
+  <div class="hint">Смена base_path меняет URL агента — обновите base_path/token у ноды в Nodes после сохранения.</div>
+  <div class="actions mt"><button class="btn">Сохранить на ноде</button></div>
+</form>
+
+<div class="card" style="max-width:520px">
+  <h3>Пароль админа ноды</h3>
+  <div class="hint">
+    Смена пароля через agent token отключена (безопасность). Зайдите на ноду локально:
+    Settings → Admins. Логин на ноде: <code>{{ snap.admin_user or 'admin' }}</code>
+  </div>
+</div>
+
+{% elif tab == 'system' %}
+{% set xr = snap.xray or {} %}
+<div class="card">
+  <h3>Xray на ноде</h3>
+  <table><tbody>
+    <tr><td class="dim">На ноде</td><td class="mono">{% if xr.active %}<span class="badge ok">up</span>{% else %}<span class="badge err">down</span>{% endif %} {{ xr.version or node.xray_version or '?' }}</td></tr>
+    <tr><td class="dim">На мастере</td><td class="mono">{{ master_xray or '?' }}</td></tr>
+    {% if node.xray_latest %}
+    <tr><td class="dim">GitHub latest</td><td class="mono">{{ node.xray_latest }}{% if node.xray_available %} <span class="badge warn">есть обновление</span>{% else %} <span class="badge ok">актуально</span>{% endif %}</td></tr>
+    {% endif %}
+    {% if node.xray_checked_at %}<tr><td class="dim">Проверено</td><td class="small">{{ fmt_dt(node.xray_checked_at) }}</td></tr>{% endif %}
+  </tbody></table>
+  <div class="actions mt" style="flex-wrap:wrap">
+    <form method="post" action="{{ bp }}/settings-node/{{ node.id }}/action">
+      <input type="hidden" name="action" value="check_xray"><button class="btn ghost">Проверить версию</button>
+    </form>
+    <form method="post" action="{{ bp }}/settings-node/{{ node.id }}/action"
+          onsubmit="return confirm('Обновить Xray на ноде {{ node.name }} до latest с GitHub?\n{% if node.nat %}NAT: очередь через agent pull (≤20 с).{% else %}Ядро перезапустится; при ошибке — откат.{% endif %}')">
+      <input type="hidden" name="action" value="update_xray"><button class="btn">Обновить до latest</button>
+    </form>
+    <form method="post" action="{{ bp }}/settings-node/{{ node.id }}/action"><input type="hidden" name="action" value="restart_xray"><button class="btn ghost">Restart Xray</button></form>
+    <form method="post" action="{{ bp }}/settings-node/{{ node.id }}/action"
+          onsubmit="return confirm('Откатить Xray на ноде {{ node.name }} на локальный .bak?')">
+      <input type="hidden" name="action" value="rollback_xray"><button class="btn ghost">Откат Xray (.bak)</button>
+    </form>
+  </div>
+  <form method="post" action="{{ bp }}/settings-node/{{ node.id }}/action" class="mt" style="max-width:420px"
+        onsubmit="return confirm('Установить выбранную версию Xray на {{ node.name }}?')">
+    <input type="hidden" name="action" value="update_xray">
+    <label class="f">Или выбрать релиз (установка / откат)</label>
+    <div class="flex" style="gap:.5rem;align-items:end">
+      <select name="version" style="flex:1">
+        {% for v in xray_releases %}<option {% if (xr.version or node.xray_version) and v.lstrip('v') == (xr.version or node.xray_version) %}selected{% endif %}>{{ v }}</option>{% else %}<option value="">нет списка — укажите вручную ниже</option>{% endfor %}
+      </select>
+      <button class="btn ghost">Установить</button>
+    </div>
+    <div class="hint mt">{% if node.nat %}NAT: manage HTTP недоступен — проверка по последнему pull, обновление через очередь agent pull.{% else %}Проверка сравнивает с GitHub; установка качает бинарник на ноде и делает xray -test + restart с откатом.{% endif %}</div>
+  </form>
+</div>
+
+<div class="card">
+  <h3>Скорость до ноды (iperf3)</h3>
+  {% set ip = node.iperf3_last or {} %}
+  {% if node.iperf3_running or ip.error == 'running…' %}
+  <div class="badge warn">идёт замер… обновите страницу</div>
+  {% elif ip.at %}
+  <table class="mt"><tbody>
+    <tr><td class="dim">↓ master → node</td><td class="mono">{% if ip.down_mbps is not none %}{{ ip.down_mbps }} Mbps{% else %}—{% endif %}</td></tr>
+    <tr><td class="dim">↑ node → master</td><td class="mono">{% if ip.up_mbps is not none %}{{ ip.up_mbps }} Mbps{% else %}—{% endif %}</td></tr>
+    <tr><td class="dim">Когда</td><td class="small">{{ fmt_dt(ip.at) }}{% if ip.mode %} · {{ ip.mode }}{% endif %}{% if ip.seconds %} · {{ ip.seconds }}s{% endif %}</td></tr>
+    {% if ip.error %}<tr><td class="dim">Ошибка</td><td class="small">{{ ip.error }}</td></tr>{% endif %}
+  </tbody></table>
+  {% else %}
+  <div class="hint">Ещё не измеряли. Master поднимает iperf3-сервер, нода подключается клиентом (NAT — через agent pull).</div>
+  {% endif %}
+  <form method="post" action="{{ bp }}/settings-node/{{ node.id }}/action" class="mt" style="max-width:420px"
+        onsubmit="return confirm('Замерить скорость master ↔ {{ node.name }} через iperf3?\nЗаймёт ~20–50 с.')">
+    <input type="hidden" name="action" value="iperf3_bench">
+    <label class="f">Длительность одного направления, сек</label>
+    <div class="flex" style="gap:.5rem;align-items:end">
+      <input name="seconds" type="number" min="3" max="20" value="8" style="max-width:100px">
+      <button class="btn">Замерить iperf3</button>
+    </div>
+  </form>
+  <div class="hint mt">Нужен <code>public_host</code> мастера и открытый входящий TCP 5201–5299 на время теста. На ноде iperf3 ставится автоматически.</div>
+</div>
+
+<div class="card">
+  <h3>Система</h3>
+  <div class="actions" style="flex-wrap:wrap">
+    <form method="post" action="{{ bp }}/settings-node/{{ node.id }}/action" onsubmit="return confirm('Обновить панель на ноде до последнего релиза?')">
+      <input type="hidden" name="action" value="update_panel"><button class="btn">Обновить панель</button>
+    </form>
+    <form method="post" action="{{ bp }}/settings-node/{{ node.id }}/action" onsubmit="return confirm('Принудительно сделать эту ноду MASTER?')">
+      <input type="hidden" name="action" value="restore_master"><button class="btn ghost">Restore MASTER на ноде</button>
+    </form>
+    <form method="post" action="{{ bp }}/settings-node/{{ node.id }}/action">
+      <input type="hidden" name="action" value="restart_panel"><button class="btn ghost">Restart l2xpanel</button>
+    </form>
+  </div>
+  <form method="post" action="{{ bp }}/settings-node/{{ node.id }}/action" class="mt" style="max-width:420px"
+        onsubmit="return confirm('Откатить панель на ноде {{ node.name }} на '+this.version.value+'?\nXray на ноде не меняется.')">
+    <input type="hidden" name="action" value="rollback_panel">
+    <label class="f">Откат панели на тег</label>
+    <div class="flex" style="gap:.5rem;align-items:end">
+      <input name="version" class="mono" placeholder="v1.9.72" required style="flex:1">
+      <button class="btn danger">Откатить панель</button>
+    </div>
+  </form>
+  <div class="hint mt">Update ставит latest; откат панели — любой GitHub-тег (SKIP_XRAY). Restore MASTER — аварийный возврат роли.</div>
+</div>
+
+{% elif tab == 'logs' and ok %}
+<div class="card">
+  <form method="get" action="{{ bp }}/settings-node" class="row" style="align-items:end;max-width:640px">
+    <input type="hidden" name="id" value="{{ node.id }}">
+    <input type="hidden" name="tab" value="logs">
+    <div>
+      <label class="f">Источник</label>
+      <select name="src">
+        {% for s in ['xray','panel','access'] %}
+        <option value="{{ s }}" {% if log_src==s %}selected{% endif %}>{{ s }}</option>
+        {% endfor %}
+      </select>
+    </div>
+    <div style="max-width:100px"><label class="f">Строк</label><input name="n" type="number" value="{{ log_n }}" min="50" max="2000"></div>
+    <div style="flex:1"><label class="f">Фильтр</label><input name="q" value="{{ log_q }}" placeholder="grep"></div>
+    <div><button class="btn ghost">Показать</button></div>
+  </form>
+  <pre class="mono small mt" style="max-height:480px;overflow:auto;background:var(--bg);padding:1rem;border-radius:10px;border:1px solid var(--border)">{{ log_text or '(пусто)' }}</pre>
+</div>
+{% endif %}
+{% endif %}{# ok or nat #}
+{% endif %}{# node #}
+{% endif %}{# is_master #}
+{% endblock %}
