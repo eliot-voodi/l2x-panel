@@ -1627,12 +1627,32 @@ def _tg_backup() -> tuple[str, bytes]:
 
 def _send_backup_to_telegram(*, caption: str = "Бэкап L2X Panel", scheduled: bool = False) -> dict:
     """Write backup to disk → send to Telegram admins → delete the file on success."""
+    try:
+        ops.prune_corrupt_stores(DATA, keep_newest=3)
+    except Exception:
+        pass
     written = ops.write_backup(DATA)
     if not written.get("ok"):
         return {"ok": False, "error": written.get("error") or "write failed"}
     path = written["path"]
     name = written["name"]
     blob = written.get("bytes") or Path(path).read_bytes()
+    max_b = int(getattr(ops, "TG_BACKUP_MAX_BYTES", 48 * 1024 * 1024) or 48 * 1024 * 1024)
+    if len(blob) > max_b:
+        # Do not upload — Telegram returns 413 and a retry storm burned CPU for hours.
+        ops.delete_backup_file(path)
+        ops.cleanup_staged_backups(DATA, keep_newest=0)
+        return {
+            "ok": False,
+            "error": (
+                f"бэкап {len(blob)} байт > лимита Telegram ({max_b}); "
+                "скачайте с панели (Настройки → Бэкап), в TG не отправляется"
+            ),
+            "name": name,
+            "size": len(blob),
+            "deleted": True,
+            "too_large": True,
+        }
     try:
         sent = BOT.send_document(name, blob, caption)
     except Exception as exc:  # noqa: BLE001
@@ -2502,9 +2522,13 @@ def _tg_backup_cycle() -> None:
             tg = st.setdefault("settings", {}).setdefault("tg", {})
             tg["last_backup_ok"] = False
             tg["last_backup_error"] = str(res.get("error") or "")[:300]
-            # Soft bump so we don't hammer Telegram every minute on persistent failure
-            if not last:
-                tg["last_backup_at"] = time.time() - hours * 3600 + 600
+            # Always backoff on failure — previously only bumped when last was empty,
+            # so after the interval expired we re-zipped ~100MB and hit TG 413 every minute.
+            # too_large / persistent errors: wait full schedule; other errors: at least 30 min.
+            if res.get("too_large"):
+                tg["last_backup_at"] = time.time()
+            else:
+                tg["last_backup_at"] = time.time() - hours * 3600 + max(1800.0, min(hours * 3600, 7200.0))
         _refresh_settings_cache()
 
 

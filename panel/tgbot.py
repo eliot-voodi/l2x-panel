@@ -272,8 +272,16 @@ class Bot:
                 return {"ok": False, "error": "inactive panel slot (skip Telegram API)"}
         except Exception:
             pass
-        with self._api_lock:
+        # Do not wait out a long getUpdates hold — that froze panel login.
+        wait = 1.5 if method == "sendMessage" else 8.0
+        got = self._api_lock.acquire(timeout=wait)
+        try:
+            if not got:
+                return {"ok": False, "error": "telegram api busy"}
             return self._call_locked(method, params, timeout)
+        finally:
+            if got:
+                self._api_lock.release()
 
     def _call_locked(self, method: str, params: dict | None = None, timeout: int = 30) -> dict:
         now = time.time()
@@ -367,7 +375,7 @@ class Bot:
                 "text": text[:4000],
                 "parse_mode": "HTML",
                 "disable_web_page_preview": "true",
-            })
+            }, timeout=6)
             if not res.get("ok"):
                 plain = text.replace("<b>", "").replace("</b>", "").replace("<code>", "").replace("</code>", "")
                 plain = plain.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
@@ -432,8 +440,12 @@ class Bot:
                         self._note_flood(ra)
             except urllib.error.HTTPError as exc:
                 log.warning("sendDocument failed chat=%s: %s", cid, exc)
-                if int(getattr(exc, "code", 0) or 0) == 429:
+                code = int(getattr(exc, "code", 0) or 0)
+                if code == 429:
                     self._note_flood(30)
+                elif code == 413:
+                    # Entity too large — do not retry this cycle; panel backup loop backs off.
+                    self._note_flood(120)
             except Exception as exc:  # noqa: BLE001
                 log.warning("sendDocument failed chat=%s: %s", cid, exc)
         return ok_any

@@ -1155,7 +1155,9 @@ def list_certs() -> list[dict]:
 
 # ---------------------------------------------------------------- backup
 
-BACKUP_EXCLUDE = {"history.json"}
+BACKUP_EXCLUDE = {"history.json", "outbound_history.json", "conn_analytics.json", "ip_geo_cache.json"}
+# Telegram Bot API soft limit for sendDocument (~50 MiB); keep headroom for multipart.
+TG_BACKUP_MAX_BYTES = 48 * 1024 * 1024
 # Max size for a single file in promote JSON bundles (certs / DoH); larger files stay on disk backup only
 PROMOTE_FILE_MAX = 8 * 1024 * 1024
 
@@ -1168,7 +1170,26 @@ def _safe_zip_name(name: str) -> bool:
     return bool(name) and not name.startswith("/") and ".." not in name.split("/")
 
 
-def _add_tree_to_zip(z: zipfile.ZipFile, root: Path, prefix: str) -> int:
+_DOH_SKIP_NAMES = {
+    "gravity.db", "gravity_old.db", "pihole-FTL.db", "pihole-FTL.db-journal",
+    "gravity.db.1", "gravity.db.2", "gravity.db.3", "gravity.db.4", "gravity.db.5",
+}
+_DOH_SKIP_DIR_PARTS = ("listsCache", "gravity_backups", "config_backups")
+
+
+def _skip_doh_heavy(rel: str, name: str) -> bool:
+    """Pi-hole gravity/list caches are 100MB+ and regenerable — never zip for TG."""
+    if name in _DOH_SKIP_NAMES or name.endswith(".db") or name.endswith(".db-journal"):
+        return True
+    parts = rel.replace("\\", "/").split("/")
+    if any(p in _DOH_SKIP_DIR_PARTS for p in parts):
+        return True
+    if name.endswith(".domains") or name.endswith(".raw"):
+        return True
+    return False
+
+
+def _add_tree_to_zip(z: zipfile.ZipFile, root: Path, prefix: str, *, skip_heavy_doh: bool = True) -> int:
     """Write files under root into the zip as ``prefix/rel``. Returns file count."""
     if not root.is_dir():
         return 0
@@ -1178,6 +1199,14 @@ def _add_tree_to_zip(z: zipfile.ZipFile, root: Path, prefix: str) -> int:
             continue
         rel = p.relative_to(root).as_posix()
         if not _safe_zip_name(rel):
+            continue
+        if skip_heavy_doh and prefix == "doh" and _skip_doh_heavy(rel, p.name):
+            continue
+        # Skip multi‑MB blobs that blow past Telegram limits
+        try:
+            if p.stat().st_size > 8 * 1024 * 1024:
+                continue
+        except OSError:
             continue
         z.write(p, f"{prefix}/{rel}")
         n += 1
@@ -1195,6 +1224,51 @@ def backups_dir(data_dir: Path) -> Path:
     return d
 
 
+def _skip_backup_file(p: Path, data_dir: Path, staged: Path) -> bool:
+    """True = do not put this path into the TG/system zip."""
+    name = p.name
+    if name in BACKUP_EXCLUDE or name.startswith("pre-restore-"):
+        return True
+    # Corrupt store snapshots can be dozens of multi‑MB files → 100MB+ zips → TG 413 + CPU burn
+    if name.startswith("store.corrupt.") or name.endswith(".corrupt.json"):
+        return True
+    if name.endswith(".bak") and name.startswith("store"):
+        return True
+    if name == "migrate_preview.json":
+        return True
+    try:
+        if staged in p.parents or p.parent == staged:
+            return True
+    except Exception:
+        pass
+    rel = p.relative_to(data_dir).as_posix()
+    if not _safe_zip_name(rel) or rel.startswith("backups/"):
+        return True
+    # Settings history snaps are huge and not needed for restore of live store
+    if rel.startswith("settings_versions/"):
+        return True
+    return False
+
+
+def prune_corrupt_stores(data_dir: Path, *, keep_newest: int = 3) -> int:
+    """Delete old store.corrupt.*.json (keep a few newest). Returns removed count."""
+    files = sorted(
+        (p for p in Path(data_dir).glob("store.corrupt.*.json") if p.is_file()),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    removed = 0
+    for i, p in enumerate(files):
+        if i < max(0, int(keep_newest or 0)):
+            continue
+        try:
+            p.unlink()
+            removed += 1
+        except OSError:
+            pass
+    return removed
+
+
 def make_backup(data_dir: Path) -> bytes:
     """Full system backup: panel data + TLS certs + DoH/Pi-hole compose volumes."""
     buf = io.BytesIO()
@@ -1204,17 +1278,9 @@ def make_backup(data_dir: Path) -> bytes:
         for p in sorted(data_dir.rglob("*")):
             if not p.is_file():
                 continue
-            # Skip staged TG backups and restore safety copies (avoid zip-in-zip bloat)
-            if p.name in BACKUP_EXCLUDE or p.name.startswith("pre-restore-"):
+            if _skip_backup_file(p, Path(data_dir), staged):
                 continue
-            try:
-                if staged in p.parents or p.parent == staged:
-                    continue
-            except Exception:
-                pass
             rel = p.relative_to(data_dir).as_posix()
-            if not _safe_zip_name(rel) or rel.startswith("backups/"):
-                continue
             z.write(p, rel)
             counts["data"] += 1
         counts["certs"] = _add_tree_to_zip(z, CERT_DIR, "certs")
