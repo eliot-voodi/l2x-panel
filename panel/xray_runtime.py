@@ -1663,18 +1663,22 @@ def client_capable_inbounds(store: dict) -> list[dict]:
     """Inbounds assignable to clients/groups.
 
     Master live list first (same object refs — needed by ``build_config`` identity
-    checks), then unique tags from non-inherit core snapshots so groups can assign
-    inbounds that exist only on node cores.
+    checks), then every non-inherit core snapshot inbound.
+
+    Dedup key is ``(core_id, tag)`` — NOT tag alone. Independent cores often clone
+    the same tags (``ws`` / ``grpc`` / ``rality-vk``); collapsing by tag dropped
+    Germany/Polsha from subscriptions while Finland kept the shared names.
     """
     out: list[dict] = []
-    seen: set[str] = set()
+    seen: set[tuple[str, str]] = set()
     for i in ensure_inbounds(store):
         if not _is_client_capable_inbound(i):
             continue
         tag = str(i.get("tag") or "")
-        if tag in seen:
+        key = ("", tag)
+        if not tag or key in seen:
             continue
-        seen.add(tag)
+        seen.add(key)
         out.append(i)
     try:
         import cores as cores_mod
@@ -1687,9 +1691,10 @@ def client_capable_inbounds(store: dict) -> list[dict]:
                 if not _is_client_capable_inbound(raw):
                     continue
                 tag = str(raw.get("tag") or "")
-                if tag in seen:
+                key = (cid, tag)
+                if not tag or key in seen:
                     continue
-                seen.add(tag)
+                seen.add(key)
                 ib = copy.deepcopy(raw)
                 try:
                     P.ensure_inbound_shape(ib)
@@ -1700,6 +1705,58 @@ def client_capable_inbounds(store: dict) -> list[dict]:
                 out.append(ib)
     except Exception:
         pass
+    return out
+
+
+def _inbounds_for_core_ids(store: dict, core_ids: list[str]) -> list[dict]:
+    """All capable inbounds owned by the given cores (no cross-core tag collapse)."""
+    want = {str(x or "").strip() for x in (core_ids or []) if str(x or "").strip()}
+    if not want:
+        return []
+    out: list[dict] = []
+    try:
+        import cores as cores_mod
+        cores = list(cores_mod.ensure_cores(store) or [])
+    except Exception:
+        return []
+    for core in cores:
+        if not isinstance(core, dict):
+            continue
+        cid = str(core.get("id") or "").strip()
+        if cid not in want:
+            continue
+        cname = str(core.get("name") or cid)
+        if core.get("inherit_master"):
+            for ib in ensure_inbounds(store):
+                if not _is_client_capable_inbound(ib):
+                    continue
+                if not ib.get("enabled", True):
+                    continue
+                item = ib
+                # Annotate without mutating live master objects permanently
+                if not ib.get("_core_id"):
+                    item = dict(ib)
+                    item["_core_id"] = cid
+                    item["_from_core"] = cname
+                out.append(item)
+            continue
+        try:
+            ibs = cores_mod.apply_exclude_inbounds(list(core.get("inbounds") or []), core)
+        except Exception:
+            ibs = list(core.get("inbounds") or [])
+        for raw in ibs:
+            if not isinstance(raw, dict) or not _is_client_capable_inbound(raw):
+                continue
+            if not raw.get("enabled", True):
+                continue
+            ib = copy.deepcopy(raw)
+            try:
+                P.ensure_inbound_shape(ib)
+            except Exception:
+                pass
+            ib["_from_core"] = cname
+            ib["_core_id"] = cid
+            out.append(ib)
     return out
 
 
@@ -1944,18 +2001,41 @@ def client_effective_inbounds(store: dict, client: dict) -> list[str]:
 
 
 def client_inbounds(store: dict, client: dict) -> list[dict]:
+    """Inbounds that appear in this client's subscription / identities.
+
+    When the group selects **cores**, pull every inbound from those cores directly
+    (same tag on Finland + Germany + Polsha → three entries). Tag-only filtering
+    is kept for personal lists and legacy groups.
+    """
+    g = client_group(store, client)
+    personal = [str(t).strip() for t in (client.get("inbounds") or []) if str(t).strip()]
+    if (
+        g is not None
+        and list_mode(g, list_key="cores", mode_key="core_mode") == "select"
+    ):
+        cores = [str(x).strip() for x in (g.get("cores") or []) if str(x).strip()]
+        if not cores and not personal:
+            return []
+        out = _inbounds_for_core_ids(store, cores) if cores else []
+        if personal:
+            want = {t.lower() for t in personal}
+            have = {
+                (str(i.get("_core_id") or ""), str(i.get("tag") or "").strip().lower())
+                for i in out
+            }
+            for i in client_capable_inbounds(store):
+                tag = str(i.get("tag") or "").strip().lower()
+                if tag not in want:
+                    continue
+                key = (str(i.get("_core_id") or ""), tag)
+                if key in have:
+                    continue
+                have.add(key)
+                out.append(i)
+        return out
     wanted = client_effective_inbounds(store, client)
     capable = client_capable_inbounds(store)
     if not wanted:
-        g = client_group(store, client)
-        # select-group with no cores → explicitly none (not «all»)
-        if (
-            g is not None
-            and list_mode(g, list_key="cores", mode_key="core_mode") == "select"
-            and not (g.get("cores") or [])
-            and not (client.get("inbounds") or [])
-        ):
-            return []
         return capable
     # Case-insensitive: UI / legacy data may store BUHAREST vs Buharest
     want = {str(t).strip().lower() for t in wanted if str(t).strip()}
