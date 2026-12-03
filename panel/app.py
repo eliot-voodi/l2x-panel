@@ -2157,6 +2157,13 @@ def _watchdog_cycle() -> None:
     if _is_direct_agent():
         _direct_agent_quota_cycle()
         return
+    # Dual-slot HA: if this process's upstream peer is down, nginx already has backup;
+    # if *we* are healthy but primary slot file points at a dead peer, flip permanently.
+    try:
+        if nodes_mod.is_master(_load_store()):
+            ops.heal_panel_upstream()
+    except Exception:
+        pass
     need_apply = False
     with STORE_LOCK:
         store = _load_store()

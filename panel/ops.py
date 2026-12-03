@@ -23,6 +23,7 @@ UA = {"User-Agent": "l2xpanel"}
 JOBS: dict[str, dict] = {}
 
 PANEL_SLOT_FILE = Path("/etc/l2xpanel/panel_slot")
+PANEL_UPSTREAM_STATE = Path("/etc/l2xpanel/panel_upstream")
 UPDATE_UNIT = "l2xpanel-update"
 UPDATE_LOG = Path("/var/log/l2xpanel-update.log")
 UPDATE_RC = Path("/run/l2xpanel-update.rc")
@@ -30,15 +31,140 @@ UPDATE_RC = Path("/run/l2xpanel-update.rc")
 ACTIVE_UNIT_SH = ('u=l2xpanel; [ "$(tr -d "[:space:]" </etc/l2xpanel/panel_slot 2>/dev/null)" = next ] '
                   '&& u=l2xpanel-next')
 
+_SLOT_META = {
+    "live": {"unit": "l2xpanel", "addr": "127.0.0.1:8090", "port": 8090},
+    "next": {"unit": "l2xpanel-next", "addr": "127.0.0.1:8091", "port": 8091},
+}
+
+
+def active_panel_slot() -> str:
+    try:
+        if PANEL_SLOT_FILE.read_text(encoding="utf-8").strip() == "next":
+            return "next"
+    except OSError:
+        pass
+    return "live"
+
 
 def active_panel_unit() -> str:
     """systemd unit currently serving the panel (dual-slot: l2xpanel or l2xpanel-next)."""
+    return _SLOT_META[active_panel_slot()]["unit"]
+
+
+def standby_panel_slot() -> str:
+    return "live" if active_panel_slot() == "next" else "next"
+
+
+def standby_panel_unit() -> str:
+    return _SLOT_META[standby_panel_slot()]["unit"]
+
+
+def _panel_health(port: int, timeout: float = 2.0) -> bool:
     try:
-        if PANEL_SLOT_FILE.read_text(encoding="utf-8").strip() == "next":
-            return "l2xpanel-next"
-    except OSError:
-        pass
-    return "l2xpanel"
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=timeout) as resp:
+            return 200 <= int(getattr(resp, "status", 200) or 200) < 500
+    except Exception:
+        return False
+
+
+def ensure_standby_panel() -> dict:
+    """Make sure the inactive slot is running so nginx ``backup`` can absorb primary restarts."""
+    slot = standby_panel_slot()
+    meta = _SLOT_META[slot]
+    unit = meta["unit"]
+    port = int(meta["port"])
+    if _panel_health(port):
+        return {"ok": True, "unit": unit, "port": port, "already": True}
+    r = _run(["systemctl", "start", unit], 30)
+    deadline = time.time() + 25
+    while time.time() < deadline:
+        if _panel_health(port):
+            return {"ok": True, "unit": unit, "port": port, "started": True}
+        time.sleep(0.5)
+    return {
+        "ok": False,
+        "unit": unit,
+        "port": port,
+        "error": (r.get("stderr") or r.get("stdout") or "standby /health timeout")[:300],
+    }
+
+
+def safe_restart_panel_unit(unit: str | None = None) -> dict:
+    """Restart a panel slot without exposing ERR_CONNECTION_RESET.
+
+    Ensures standby is up (nginx backup), then restarts ``unit`` and waits for /health.
+    If the restarted unit was primary and never comes back, flip nginx to standby.
+    """
+    unit = (unit or active_panel_unit()).strip() or active_panel_unit()
+    primary = active_panel_unit()
+    standby = ensure_standby_panel()
+    if unit == primary and not standby.get("ok"):
+        return {"ok": False, "error": f"standby not ready: {standby.get('error')}", "standby": standby}
+
+    try:
+        import front as front_mod
+        addr = _SLOT_META[active_panel_slot()]["addr"]
+        if front_mod.ensure_panel_upstream_conf(addr):
+            _run(["nginx", "-t"], 10)
+            _run(["systemctl", "reload", "nginx"], 15)
+    except Exception as exc:
+        standby = {**standby, "nginx_warn": str(exc)[:200]}
+
+    r = _run(["systemctl", "restart", unit], 45)
+    if not r.get("ok"):
+        return {"ok": False, "error": (r.get("stderr") or "systemctl restart failed")[:300], "standby": standby}
+
+    port = 8091 if "next" in unit else 8090
+    deadline = time.time() + 40
+    while time.time() < deadline:
+        if _panel_health(port):
+            return {"ok": True, "unit": unit, "port": port, "standby": standby}
+        time.sleep(0.5)
+
+    if unit == primary:
+        try:
+            import front as front_mod
+            other = _SLOT_META[standby_panel_slot()]["addr"]
+            front_mod.ensure_panel_upstream_conf(other)
+            PANEL_SLOT_FILE.write_text(standby_panel_slot() + "\n", encoding="utf-8")
+            _run(["nginx", "-t"], 10)
+            _run(["systemctl", "reload", "nginx"], 15)
+            return {
+                "ok": False,
+                "flipped": True,
+                "error": f"{unit} /health timeout — nginx flipped to {other}",
+                "standby": standby,
+            }
+        except Exception as exc:
+            return {"ok": False, "error": f"{unit} down; flip failed: {exc}", "standby": standby}
+    return {"ok": False, "error": f"{unit} /health timeout", "standby": standby}
+
+
+def heal_panel_upstream() -> dict | None:
+    """If primary /health is down but standby is up, flip nginx to standby. Else None."""
+    primary_slot = active_panel_slot()
+    primary = _SLOT_META[primary_slot]
+    standby_slot = standby_panel_slot()
+    standby = _SLOT_META[standby_slot]
+    if _panel_health(int(primary["port"])):
+        try:
+            ensure_standby_panel()
+        except Exception:
+            pass
+        return None
+    if not _panel_health(int(standby["port"])):
+        ensure_standby_panel()
+        if not _panel_health(int(standby["port"])):
+            return {"ok": False, "error": "primary and standby /health down"}
+    try:
+        import front as front_mod
+        front_mod.ensure_panel_upstream_conf(standby["addr"])
+        PANEL_SLOT_FILE.write_text(standby_slot + "\n", encoding="utf-8")
+        _run(["nginx", "-t"], 10)
+        _run(["systemctl", "reload", "nginx"], 15)
+        return {"ok": True, "flipped": True, "from": primary_slot, "to": standby_slot}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)[:300]}
 
 
 def _in_panel_cgroup() -> bool:

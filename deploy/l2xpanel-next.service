@@ -14,8 +14,9 @@ Environment=HOST=127.0.0.1
 Environment=PORT=8091
 ExecStart=/bin/sh -c 'exec /opt/l2xpanel-next/.venv/bin/uvicorn app:app --host 127.0.0.1 --port 8091 --proxy-headers --forwarded-allow-ips 127.0.0.1'
 # Keep running across cutover; installer enables only the active slot for boot.
-Restart=on-failure
-RestartSec=3
+# always: brief crash/restart must not leave nginx with a dead primary.
+Restart=always
+RestartSec=2
 
 [Install]
 WantedBy=multi-user.target

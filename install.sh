@@ -313,7 +313,7 @@ _req_hash() {
   fi
 }
 
-# ---- dual-slot helpers (live :8090 / next :8091; nginx flips once; old unit stops after health)
+# ---- dual-slot helpers (live :8090 / next :8091; nginx flips once; old unit stays as HA backup)
 active_slot() { tr -d '[:space:]' <"$PANEL_SLOT_FILE" 2>/dev/null || echo live; }
 slot_dir()  { [ "${1:-}" = next ] && echo "$NEXT_DIR" || echo "$LIVE_DIR"; }
 slot_port() { [ "${1:-}" = next ] && echo "$NEXT_PORT" || echo "$LIVE_PORT"; }
@@ -380,11 +380,13 @@ ensure_slot_layout() {
 }
 
 enable_active_unit() {
+  # Enable BOTH slots on boot: primary serves traffic, inactive is hot-standby for
+  # nginx backup (avoids ERR_CONNECTION_RESET when primary restarts).
   local on off
   on=$(active_unit)
   off=$(inactive_unit)
-  systemctl disable "$off" 2>/dev/null || true
   systemctl enable "$on" 2>/dev/null || true
+  systemctl enable "$off" 2>/dev/null || true
 }
 
 snapshot_panel() {
@@ -647,12 +649,20 @@ wait_panel() {
 
 write_panel_upstream() {
   # Named nginx upstream used by front configs (dual-slot cutover flips only this file).
-  local addr=${1:-$PANEL_LIVE_ADDR}
+  # Always include the other slot as ``backup`` so a restart of the primary does not
+  # surface ERR_CONNECTION_RESET to browsers (proxy_next_upstream retries backup).
+  local addr=${1:-$PANEL_LIVE_ADDR} standby
+  if [ "$addr" = "$PANEL_NEXT_ADDR" ]; then
+    standby=$PANEL_LIVE_ADDR
+  else
+    standby=$PANEL_NEXT_ADDR
+  fi
   mkdir -p "$(dirname "$PANEL_UPSTREAM_CONF")" "$ETC_DIR"
   cat >"$PANEL_UPSTREAM_CONF" <<EOF
 # managed by l2x-panel — generated, edits are overwritten
 upstream l2x_panel_backend {
-    server ${addr};
+    server ${addr} max_fails=1 fail_timeout=3s;
+    server ${standby} backup;
     keepalive 32;
 }
 EOF
@@ -745,10 +755,12 @@ cutover_blue_green() {
     die "nginx reload на новый слот не удался"
   fi
 
-  step "Остановка старой службы $old_unit (клиенты уже на новой)"
-  systemctl stop "$old_unit" 2>/dev/null || true
+  step "Старый слот $old_unit остаётся hot-standby (nginx backup)"
+  # Do NOT stop old_unit — it backs the new primary during restarts / brief crashes.
+  # prepare/cutover for the *next* update stops the inactive unit before replacing code.
   write_panel_slot "$new_slot"
   enable_active_unit
+  systemctl start "$old_unit" 2>/dev/null || true
 
   # Prove the new slot still answers after ownership flip (same process — should be instant).
   if ! wait_panel_health_port "$new_port" 15; then

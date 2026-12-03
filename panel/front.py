@@ -392,6 +392,10 @@ def _panel_locations(store: dict | None = None) -> list[str]:
         "        proxy_set_header X-Forwarded-Proto https;\n"
         "        proxy_set_header Upgrade $http_upgrade;\n"
         "        proxy_set_header Connection $l2x_connection_upgrade;\n"
+        # Fail over to standby slot on reset/refused (dual-slot HA)
+        "        proxy_connect_timeout 2s;\n"
+        "        proxy_next_upstream error timeout http_502 http_503;\n"
+        "        proxy_next_upstream_tries 2;\n"
         # Console / long-lived panel WebSockets need more than a few minutes
         "        proxy_read_timeout 1d;\n"
         "        proxy_send_timeout 1d;\n"
@@ -573,6 +577,9 @@ def render(store: dict) -> tuple[str, str, list[str]]:
             "        proxy_set_header X-Real-IP $remote_addr;\n"
             "        proxy_set_header X-Forwarded-For $remote_addr;\n"
             "        proxy_set_header X-Forwarded-Proto $scheme;\n"
+            "        proxy_connect_timeout 2s;\n"
+            "        proxy_next_upstream error timeout http_502 http_503;\n"
+            "        proxy_next_upstream_tries 2;\n"
             "        proxy_read_timeout 300s;\n"
             "        client_max_body_size 16m;\n"
         )
@@ -910,13 +917,28 @@ def panel_upstream_addr(default: str = "127.0.0.1:8090") -> str:
     return default
 
 
+def panel_standby_addr(primary: str | None = None) -> str:
+    """The other dual-slot port — used as nginx ``backup`` so restarts don't reset clients."""
+    addr = (primary or panel_upstream_addr()).strip() or "127.0.0.1:8090"
+    if addr.endswith(":8091"):
+        return "127.0.0.1:8090"
+    return "127.0.0.1:8091"
+
+
 def ensure_panel_upstream_conf(addr: str | None = None) -> bool:
-    """Ensure nginx upstream for the panel exists. Returns True if file changed."""
+    """Ensure nginx upstream for the panel exists. Returns True if file changed.
+
+    Always registers both slots: primary from state, the other as ``backup``.
+    Combined with ``proxy_next_upstream``, a restart of the active uvicorn
+    no longer produces ERR_CONNECTION_RESET for the browser.
+    """
     addr = (addr or panel_upstream_addr()).strip() or "127.0.0.1:8090"
+    standby = panel_standby_addr(addr)
     body = (
         f"{MARK}\n"
         f"upstream {PANEL_UPSTREAM} {{\n"
-        f"    server {addr};\n"
+        f"    server {addr} max_fails=1 fail_timeout=3s;\n"
+        f"    server {standby} backup;\n"
         f"    keepalive 32;\n"
         f"}}\n"
     )
