@@ -232,6 +232,40 @@
       <th>Нода</th><th>Domain</th><th>TSPU</th><th>Ядро</th><th>Версия</th><th>Outbound</th><th>Зерк.</th><th>Статус</th><th>Sync</th><th class="right">{{ t('Действия') }}</th>
     </tr></thead>
     <tbody>
+    {% if master_row %}
+      {% set n = master_row %}
+      <tr style="background:rgba(59,130,246,.06)">
+        <td>
+          <b>{{ n.name }}</b>
+          <span class="badge ok">master</span>
+          <div class="dim small mono">эта панель</div>
+        </td>
+        <td class="small">
+          <span class="mono">{{ n.domain }}</span>
+          {% if n.base_path %}<div class="dim mono">/{{ n.base_path }}/</div>{% endif %}
+        </td>
+        <td class="small"><span class="dim">—</span></td>
+        <td class="small">
+          <form method="post" action="{{ bp }}/nodes/master/core" title="Ядро мастер-ноды (default)">
+            <select name="core_id" style="padding:.15rem .25rem;font-size:.68rem;max-width:7.5rem"
+                    onchange="this.form.submit()">
+              {% for c in cores or [] %}
+              <option value="{{ c.id }}" {% if n.core_id == c.id %}selected{% endif %}>{{ c.name }}{% if c.is_default %} · default{% endif %}</option>
+              {% endfor %}
+            </select>
+          </form>
+        </td>
+        <td class="small">
+          {% if n.panel_version %}<span class="badge ok">{{ n.panel_version }}</span>{% endif %}
+          {% if n.xray_version %}<div class="dim">x {{ n.xray_version }}</div>{% endif %}
+        </td>
+        <td class="small"><span class="dim">mesh peers</span></td>
+        <td class="small"><span class="dim">—</span></td>
+        <td class="small"><span class="badge ok">online</span></td>
+        <td class="small"><span class="dim">—</span></td>
+        <td class="right"><span class="dim small">локально</span></td>
+      </tr>
+    {% endif %}
     {% for n in items %}
       {% set l2x_on = n.rv_mode or (n.tunnel_mode == 'l2x_udp') %}
       <tr>
@@ -395,8 +429,35 @@
 
   {# —— Mobile accordion —— #}
   <div class="nodes-mobile">
-    {% if items %}
+    {% if master_row or items %}
     <ul class="nd-list">
+      {% if master_row %}
+      {% set n = master_row %}
+      <li class="nd-item" style="outline:1px solid rgba(59,130,246,.25)">
+        <button type="button" class="nd-row" onclick="toggleNode(this)" aria-expanded="false">
+          <span class="meta">
+            <b>{{ n.name }}</b> <span class="badge ok">master</span>
+            <span class="dim small mono">{{ n.domain }}</span>
+          </span>
+          <span class="badge ok">online</span>
+          <svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg>
+        </button>
+        <div class="nd-detail" hidden>
+          <div class="kv">
+            <div><span class="lbl">Ядро</span><span class="val">{{ (core_names or {}).get(n.core_id) or '—' }} (default)</span></div>
+            <div><span class="lbl">Панель</span><span class="val">{{ n.panel_version or '—' }}</span></div>
+          </div>
+          <form method="post" action="{{ bp }}/nodes/master/core" class="flex" style="gap:.5rem;margin:.5rem 0;align-items:center">
+            <span class="dim small">Ядро</span>
+            <select name="core_id" style="flex:1;padding:.35rem .5rem;font-size:.8rem" onchange="this.form.submit()">
+              {% for c in cores or [] %}
+              <option value="{{ c.id }}" {% if n.core_id == c.id %}selected{% endif %}>{{ c.name }}{% if c.is_default %} · default{% endif %}</option>
+              {% endfor %}
+            </select>
+          </form>
+        </div>
+      </li>
+      {% endif %}
       {% for n in items %}
       <li class="nd-item">
         <button type="button" class="nd-row" onclick="toggleNode(this)" aria-expanded="false">

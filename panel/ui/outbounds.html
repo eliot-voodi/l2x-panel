@@ -78,6 +78,7 @@
         <td class="small">{% if o.last_test %}{% if o.last_test.ok %}<span class="badge ok">{{ o.last_test.ms }} мс</span>{% else %}<span class="badge err" title="{{ o.last_test.error or '' }}">ошибка</span>{% if o.last_test.error %}<div class="dim" style="color:var(--danger);max-width:14rem;white-space:normal">{{ o.last_test.error }}</div>{% endif %}{% endif %}{% if o.last_test.loss_pct is defined and o.last_test.loss_pct is not none %}<div class="dim">loss {{ o.last_test.loss_pct }}%{% if o.last_test.samples %} · {{ o.last_test.samples }} проб{% endif %}</div>{% endif %}<div class="dim">{{ ago(o.last_test.at) }}</div>{% endif %}</td>
         <td>
           <div class="actions" style="justify-content:flex-end">
+            <button type="button" class="btn ghost icon js-ob-cfg" title="Полный конфиг JSON" data-tag="{{ o.tag }}">{{ ic.icon('file') }}</button>
             <form method="post" action="{{ bp }}/outbounds/{{ o.tag }}/test"><button class="btn ghost sm" title="Проверить через временный Xray">{{ t('Тест') }}</button></form>
             <form method="post" action="{{ bp }}/outbounds/{{ o.tag }}/reset"><button class="btn ghost icon" title="{{ t('Сбросить трафик') }}">{{ ic.icon('refresh') }}</button></form>
             {% if o.custom %}
@@ -801,5 +802,39 @@
     refresh();
   });
   refresh();
+
+  document.addEventListener('click', function (e) {
+    var btn = e.target.closest('.js-ob-cfg');
+    if (!btn) return;
+    e.preventDefault();
+    var tag = btn.getAttribute('data-tag') || '';
+    var dlg = document.getElementById('dlg-ob-cfg');
+    var body = document.getElementById('ob-cfg-body');
+    var title = document.getElementById('ob-cfg-title');
+    if (!dlg || !body) return;
+    if (title) title.textContent = 'Конфиг · ' + tag;
+    body.textContent = '…';
+    dlg.showModal();
+    fetch((window.BP || '') + '/outbounds/' + encodeURIComponent(tag) + '/config', { credentials: 'same-origin' })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j || !j.ok) { body.textContent = (j && j.error) || 'ошибка'; return; }
+        body.textContent = j.config_text || JSON.stringify(j.xray_outbound || j.config || {}, null, 2);
+      })
+      .catch(function (err) { body.textContent = String(err || 'fetch failed'); });
+  });
+  var cfgCopy = document.getElementById('ob-cfg-copy');
+  if (cfgCopy) {
+    cfgCopy.addEventListener('click', function () {
+      var t = (document.getElementById('ob-cfg-body') || {}).textContent || '';
+      if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(t);
+    });
+  }
 </script>
+<dialog id="dlg-ob-cfg">
+  <div class="card-head"><h3 id="ob-cfg-title">Конфиг outbound</h3>
+    <button type="button" class="btn ghost sm" onclick="this.closest('dialog').close()">✕</button></div>
+  <pre id="ob-cfg-body" class="mono small" style="max-height:60vh;overflow:auto;white-space:pre-wrap;margin:0;padding:.75rem;background:var(--surface-2);border-radius:8px"></pre>
+  <div class="actions mt"><button type="button" class="btn sm" id="ob-cfg-copy">Копировать</button></div>
+</dialog>
 {% endblock %}

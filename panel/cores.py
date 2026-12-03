@@ -272,6 +272,8 @@ def ensure_cores(store: dict) -> list[dict]:
             # Snapshot cores: materialize node_* outbounds referenced by routes/balancers
             if not c.get("inherit_master"):
                 _materialize_referenced_node_outbounds(store, c)
+        # Mesh: every independent core gets disabled peer node_* outbounds (neighbors)
+        ensure_mesh_peer_outbounds(store)
     return cores
 
 
@@ -545,8 +547,20 @@ def store_view_for_node(store: dict, node: dict) -> dict:
     return out
 
 
-def embed_node_outbound(store: dict, core: dict, node: dict, *, enabled: bool = True) -> dict | None:
-    """Deep-copy a node outbound stub into this core (independent; no shared list)."""
+def embed_node_outbound(
+    store: dict,
+    core: dict,
+    node: dict,
+    *,
+    enabled: bool | None = True,
+    preserve_flags: bool = True,
+) -> dict | None:
+    """Deep-copy a node outbound stub into this core (independent; no shared list).
+
+    Sync / mesh refresh updates dial ``config`` but never resets ``enabled`` /
+    ``in_sub`` when ``preserve_flags`` is True (full Sync must not wipe toggles).
+    New auto-mesh entries are created disabled (``enabled=False``, ``in_sub=False``).
+    """
     if not isinstance(core, dict) or core.get("inherit_master"):
         return None
     try:
@@ -555,8 +569,7 @@ def embed_node_outbound(store: dict, core: dict, node: dict, *, enabled: bool = 
         return None
     if not isinstance(node, dict) or not node.get("enabled", True):
         return None
-    # Refresh master stub for tunnel/bridge plumbing, then copy into the core
-    node["as_outbound"] = True
+    # Ensure master-side stub + bridge UUID/path exist for peers to dial
     nodes_mod.upsert_node_outbound(store, node)
     tag = nodes_mod.node_outbound_tag(node)
     built = next(
@@ -570,7 +583,6 @@ def embed_node_outbound(store: dict, core: dict, node: dict, *, enabled: bool = 
     if not built:
         return None
     entry = copy.deepcopy(built)
-    entry["enabled"] = bool(enabled)
     outs = core.setdefault("outbounds_custom", [])
     if not isinstance(outs, list):
         outs = []
@@ -579,14 +591,53 @@ def embed_node_outbound(store: dict, core: dict, node: dict, *, enabled: bool = 
         if not isinstance(o, dict):
             continue
         if o.get("node_id") == node.get("id") or str(o.get("tag") or "") == tag:
-            entry["in_sub"] = bool(o.get("in_sub", False))
+            if preserve_flags:
+                entry["enabled"] = bool(o.get("enabled", False))
+                entry["in_sub"] = bool(o.get("in_sub", False))
+            elif enabled is not None:
+                entry["enabled"] = bool(enabled)
             outs[i] = entry
             core["updated_at"] = now_iso()
             return entry
+    # First insert — mesh defaults to off
+    entry["enabled"] = bool(enabled) if enabled is not None else False
     entry["in_sub"] = False
     outs.append(entry)
     core["updated_at"] = now_iso()
     return entry
+
+
+def ensure_mesh_peer_outbounds(store: dict) -> None:
+    """Ensure every independent core has disabled outbounds to all *other* nodes.
+
+    So Finland/Germany/Polsha each get ``node_GM`` / ``node_POL`` / … without
+    hand-adding. Full Sync refreshes dial config but keeps enable/sub flags.
+    """
+    try:
+        import nodes as nodes_mod
+    except Exception:
+        return
+    nodes_mod.sync_all_node_outbounds(store)
+    nodes = [n for n in (store.get("nodes") or []) if isinstance(n, dict) and n.get("enabled", True) and n.get("id")]
+    if not nodes:
+        return
+    cores = [c for c in (store.get("cores") or []) if isinstance(c, dict) and not c.get("inherit_master")]
+    for core in cores:
+        cid = str(core.get("id") or "").strip()
+        if not cid:
+            continue
+        # Nodes that run THIS core are "self" — skip embedding their own tag
+        self_ids = {
+            str(n.get("id"))
+            for n in nodes
+            if str(n.get("core_id") or "").strip() == cid
+        }
+        for n in nodes:
+            nid = str(n.get("id") or "")
+            if nid in self_ids:
+                continue
+            # New peers off; existing flags preserved
+            embed_node_outbound(store, core, n, enabled=False, preserve_flags=True)
 
 
 def store_view_for_core_edit(store: dict, core_id: str) -> dict:

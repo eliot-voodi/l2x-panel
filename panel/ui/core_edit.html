@@ -252,6 +252,8 @@
             <td>{% if o.enabled is not defined or o.enabled %}<span class="badge ok">on</span>{% else %}<span class="badge">off</span>{% endif %}</td>
             <td>
               <div class="actions" style="justify-content:flex-end">
+                <button type="button" class="btn ghost icon js-ob-cfg" title="Полный конфиг JSON"
+                        data-tag="{{ o.tag }}">{{ ic.icon('file') }}</button>
                 {% if o.kind != 'node' %}
                 <button type="button" class="btn ghost icon js-ob-edit" title="Изменить"
                         data-tag="{{ o.tag }}">{{ ic.icon('edit') }}</button>
@@ -281,8 +283,14 @@
       </table>
     </div>
   </div>
-  <div class="hint">Outbound ноды добавляйте в <b>это</b> ядро (копия, не общая ссылка на мастер). Custom — тоже только здесь. Затем <b>Применить</b>.</div>
+  <div class="hint">Outbound соседних нод (<code>node_*</code>) добавляются <b>автоматически выключенными</b> — отдельные копии в этом ядре; Sync обновляет dial-config, но не сбрасывает вкл/выкл. Custom — только здесь. Затем <b>Применить</b>. Кнопка <b>{ }</b> — полный JSON конфиг.</div>
 </section>
+<dialog id="dlg-ob-cfg">
+  <div class="card-head"><h3 id="ob-cfg-title">Конфиг outbound</h3>
+    <button type="button" class="btn ghost sm" onclick="this.closest('dialog').close()">✕</button></div>
+  <pre id="ob-cfg-body" class="mono small" style="max-height:60vh;overflow:auto;white-space:pre-wrap;margin:0;padding:.75rem;background:var(--surface-2);border-radius:8px"></pre>
+  <div class="actions mt"><button type="button" class="btn sm" id="ob-cfg-copy">Копировать</button></div>
+</dialog>
 
 {# ===================== ROUTING ===================== #}
 <section class="core-panel {% if core_tab == 'routing' %}active{% endif %}" data-panel="routing">
@@ -982,7 +990,34 @@ function openCoreRouteEdit(r) {
     if (obAdd) { e.preventDefault(); openCoreOutbound(); return; }
     var obEdit = e.target.closest('.js-ob-edit');
     if (obEdit) { e.preventDefault(); openCoreOutbound(obEdit.getAttribute('data-tag') || ''); return; }
+    var obCfg = e.target.closest('.js-ob-cfg');
+    if (obCfg) {
+      e.preventDefault();
+      var tag = obCfg.getAttribute('data-tag') || '';
+      var dlg = document.getElementById('dlg-ob-cfg');
+      var body = document.getElementById('ob-cfg-body');
+      var title = document.getElementById('ob-cfg-title');
+      if (!dlg || !body) return;
+      title.textContent = 'Конфиг · ' + tag;
+      body.textContent = '…';
+      dlg.showModal();
+      fetch((window.BP || '') + '/outbounds/' + encodeURIComponent(tag) + '/config', { credentials: 'same-origin' })
+        .then(function (r) { return r.json(); })
+        .then(function (j) {
+          if (!j || !j.ok) { body.textContent = (j && j.error) || 'ошибка'; return; }
+          body.textContent = j.config_text || JSON.stringify(j.xray_outbound || j.config || {}, null, 2);
+        })
+        .catch(function (err) { body.textContent = String(err || 'fetch failed'); });
+      return;
+    }
   });
+  var cfgCopy = document.getElementById('ob-cfg-copy');
+  if (cfgCopy) {
+    cfgCopy.addEventListener('click', function () {
+      var t = (document.getElementById('ob-cfg-body') || {}).textContent || '';
+      if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(t);
+    });
+  }
 })();
 </script>
 

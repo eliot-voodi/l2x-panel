@@ -1979,9 +1979,8 @@ def upsert_node_outbound(store: dict, node: dict) -> None:
             "config": {},
         }
     else:
-        # bridge or direct
-        if plumbing or kind == "bridge":
-            ensure_bridge(node)
+        # bridge or direct — always ensure bridge UUID/path so mesh peers can dial
+        ensure_bridge(node)
         domain = (node.get("domain") or "").strip()
         if not domain:
             from urllib.parse import urlparse
@@ -2659,7 +2658,13 @@ def build_payload(store: dict, node: dict, build_config) -> dict:
         cfg_store = store
         core = None
     # NAT/reverse/l2x tunnel: no bridge inbound — egress is reverse portal or SOCKS tunnel.
-    bridge_on = bool(node.get("as_outbound")) and not rv_on and not tunnel_on
+    # Public Direct/bridge nodes always get a bridge listener so peer mesh outbounds
+    # (node_* on neighboring cores) can dial even while those outbounds stay disabled.
+    egress_kind = classify_node_egress(node) if not nat else ""
+    bridge_on = (
+        not nat and not rv_on and not tunnel_on
+        and (bool(node.get("as_outbound")) or egress_kind in ("bridge", "direct"))
+    )
     inbounds = list(cfg_store.get("inbounds") or []) if not nat else []
     # Never ship master-only system inbounds (reverse / master-backhaul) to agents
     inbounds = [
@@ -2718,9 +2723,16 @@ def build_payload(store: dict, node: dict, build_config) -> dict:
         )
         customs = []
         for o in cfg_store.get("outbounds_custom") or []:
-            if o.get("tag") in (self_tag, MASTER_EGRESS_TAG) or o.get("kind") in ("node", "master_egress", "local_direct"):
+            if not isinstance(o, dict):
                 continue
-            customs.append(o)
+            tag = str(o.get("tag") or "")
+            kind = str(o.get("kind") or "")
+            # Never ship self / system stubs; DO ship peer kind=node (mesh neighbors)
+            if tag in (self_tag, MASTER_EGRESS_TAG) or kind in ("master_egress", "local_direct"):
+                continue
+            if kind == "node" and str(o.get("node_id") or "") == str(node.get("id") or ""):
+                continue
+            customs.append(json.loads(json.dumps(o)))
         routes = _agent_safe_routes(cfg_store.get("routes") or [], keep_tags=keep_tags)
         balancers = _agent_safe_balancers(cfg_store.get("balancers") or {}, keep_tags=keep_tags)
         peers = None
@@ -3768,6 +3780,8 @@ def apply_agent_payload(store: dict, payload: dict, apply_config) -> dict:
             inbounds = remap_inbounds_for_host(inbounds, new_host=local_host, old_hosts=old)
         store["inbounds"] = inbounds
     if payload.get("outbounds_custom") is not None:
+        # Master/core is source of truth; flags are preserved there across Sync
+        # (see cores.embed_node_outbound preserve_flags + upsert_node_outbound).
         store["outbounds_custom"] = payload["outbounds_custom"]
     if payload.get("routes") is not None:
         store["routes"] = payload["routes"]
@@ -4419,6 +4433,46 @@ def node_public_domain(node: dict) -> str:
         return domain
     from urllib.parse import urlparse
     return _normalize_domain(urlparse(node.get("url") or "").hostname or "")
+
+
+def master_node_row(store: dict, *, panel_version: str = "", xray_version: str = "") -> dict:
+    """Synthetic row for the Nodes table — master host with default core selected."""
+    try:
+        import cores as cores_mod
+        cores_mod.ensure_cores(store)
+        dc = cores_mod.default_core(store) or {}
+    except Exception:
+        dc = {}
+    domain = ""
+    try:
+        import front as front_mod
+        domain = _normalize_domain(front_mod.public_domain(store) or "")
+    except Exception:
+        pass
+    if not domain:
+        domain = next(iter(sorted(master_public_domains(store))), "") or "master"
+    bp = str((((store.get("settings") or {}).get("panel") or {}).get("base_path") or "")).strip().strip("/")
+    return {
+        "id": "_master",
+        "_is_master": True,
+        "name": "Мастер",
+        "user_title": "Мастер",
+        "domain": domain,
+        "url": f"https://{domain}/{bp}/" if bp else f"https://{domain}/",
+        "base_path": bp,
+        "core_id": str(dc.get("id") or ""),
+        "enabled": True,
+        "online": True,
+        "direct_connect": False,
+        "mirror": False,
+        "as_outbound": False,
+        "panel_version": panel_version or "",
+        "xray_version": xray_version or "",
+        "last_ok": True,
+        "last_sync": "",
+        "sync_interval_min": 0,
+        "tspu_status": "",
+    }
 
 
 def master_public_domains(store: dict) -> set[str]:

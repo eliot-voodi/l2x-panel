@@ -8965,7 +8965,13 @@ def nodes_page(request: Request):
     cores = list(store.get("cores") or [])
     core_names = {c.get("id"): c.get("name") or c.get("id") for c in cores if c.get("id")}
     tspu_cfg = tspu_mod.ensure_settings(store)
+    master_row = None
+    if nodes_mod.is_master(store):
+        master_row = nodes_mod.master_node_row(
+            store, panel_version=panel_version(), xray_version=_cached_master_xray(),
+        )
     return page(request, "nodes.html", active="nodes", items=store["nodes"],
+                master_row=master_row,
                 ns=store["settings"].get("nodes") or {},
                 is_master=nodes_mod.is_master(store),
                 master_version=panel_version(),
@@ -9338,7 +9344,9 @@ async def cores_panel_action(core_id: str, tab: str, action: str, request: Reque
                     flash(request, "Не удалось собрать outbound для этой ноды", "error")
             else:
                 # Independent core — embed a deep copy into this core only
-                embedded = cores_mod.embed_node_outbound(store, core, n0, enabled=True)
+                embedded = cores_mod.embed_node_outbound(
+                    store, core, n0, enabled=True, preserve_flags=False,
+                )
                 if embedded:
                     # Keep master plumbing in sync for tunnels/bridges
                     n0["as_outbound"] = True
@@ -10888,6 +10896,77 @@ async def nodes_tunnel_profile(node_id: str, request: Request):
                 _node_push_job, node_id, f"{name}: tunnel {profile}", public_host(),
             )
     return go("/nodes")
+
+
+@app.post("/nodes/master/core")
+async def nodes_master_core(request: Request):
+    """Assign default (master-node) core from the synthetic Мастер row."""
+    if redir := _require(request):
+        return redir
+    if not nodes_mod.is_master(_load_store()):
+        flash(request, "Только на master", "error")
+        return go("/nodes")
+    form = await request.form()
+    with mutate(history_section="cores", history_note="master default core") as store:
+        cores_mod.ensure_cores(store)
+        cid = cores_mod.resolve_core_id(store, form.get("core_id"))
+        err = cores_mod.set_default_core(store, cid)
+        # Mesh peer outbounds refresh after default core change
+        cores_mod.ensure_mesh_peer_outbounds(store)
+        cname = (cores_mod.core_by_id(store, cid) or {}).get("name") or cid
+    flash(request, err or f"Мастер: ядро по умолчанию — {cname}", "error" if err else "info")
+    return go("/nodes")
+
+
+@app.get("/outbounds/{tag}/config")
+def outbound_config_view(tag: str, request: Request):
+    """Full Xray outbound JSON for inspection (mesh / custom / node)."""
+    if redir := _require(request):
+        return redir
+    store = _config_store(request)
+    tag = str(tag or "").strip()
+    found = None
+    for o in store.get("outbounds_custom") or []:
+        if isinstance(o, dict) and str(o.get("tag") or "") == tag:
+            found = o
+            break
+    if not found:
+        # Also search independent cores (mesh copies live there)
+        for c in store.get("cores") or []:
+            if not isinstance(c, dict) or c.get("inherit_master"):
+                continue
+            for o in c.get("outbounds_custom") or []:
+                if isinstance(o, dict) and str(o.get("tag") or "") == tag:
+                    found = o
+                    break
+            if found:
+                break
+    if not found:
+        return JSONResponse({"ok": False, "error": "outbound не найден"}, status_code=404)
+    cfg = found.get("config") if isinstance(found.get("config"), dict) else {}
+    # Built dial shape as Xray sees it (tag included)
+    built = dict(cfg)
+    if built and not built.get("tag"):
+        built = {**built, "tag": tag}
+    return JSONResponse({
+        "ok": True,
+        "tag": tag,
+        "kind": found.get("kind") or "custom",
+        "enabled": bool(found.get("enabled", True)),
+        "in_sub": bool(found.get("in_sub", True)),
+        "remark": found.get("remark") or "",
+        "node_id": found.get("node_id") or "",
+        "info": found.get("info") or "",
+        "entry": {
+            k: found.get(k)
+            for k in ("tag", "remark", "kind", "enabled", "in_sub", "node_id", "direct_connect",
+                      "reverse", "tunnel", "country", "info")
+            if k in found or k in ("tag", "kind", "enabled")
+        },
+        "config": cfg,
+        "xray_outbound": built,
+        "config_text": json.dumps(built or cfg, ensure_ascii=False, indent=2),
+    })
 
 
 @app.post("/nodes/{node_id}/{action}")
