@@ -2837,6 +2837,44 @@ def _direct_node_host_for_inbound(store: dict, ib: dict, master_hosts: set[str])
     return targets[0]
 
 
+def _panel_share_host(store: dict) -> str:
+    """Panel public domain (or L2XPANEL_PUBLIC_HOST) — never leave dial host empty."""
+    try:
+        import front as front_mod
+        return front_mod.normalize_host(front_mod.public_domain(store) or "") or public_host()
+    except Exception:
+        return public_host()
+
+
+def _fill_inbound_share_host(store: dict, ib: dict, host: str) -> dict:
+    """Copy inbound and ensure share_host / TLS SNI have an explicit dial host.
+
+    Empty share_host used to leak into Reality/VLESS links as blank address/SNI.
+    """
+    host = str(host or "").strip().lower() or _panel_share_host(store)
+    out = dict(ib) if isinstance(ib, dict) else {}
+    if not str(out.get("share_host") or "").strip():
+        out["share_host"] = host
+    st = out.get("stream")
+    if isinstance(st, dict):
+        st = dict(st)
+        out["stream"] = st
+        sec = str(st.get("security") or "none")
+        if sec == "tls":
+            tls = dict(st.get("tls") or {})
+            if not str(tls.get("server_name") or "").strip():
+                tls["server_name"] = str(out.get("share_host") or host)
+                st["tls"] = tls
+        elif sec == "reality":
+            reality = dict(st.get("reality") or {})
+            names = list(reality.get("server_names") or [])
+            # Keep camouflage names; only seed when the list is completely empty
+            if not any(str(n or "").strip() for n in names):
+                reality["server_names"] = [str(out.get("share_host") or host)]
+                st["reality"] = reality
+    return out
+
+
 def _dial_targets_for_inbound(
     store: dict, ib: dict, master_hosts: set[str],
 ) -> list[tuple[str, dict | None, dict | None]]:
@@ -2846,10 +2884,12 @@ def _dial_targets_for_inbound(
     returned so the subscription JSON/links list all addresses and the client
     can pick / load-balance across servers.
     """
+    panel_host = _panel_share_host(store)
     try:
         import nodes as nodes_mod
     except Exception:
-        return [("", None, None)]
+        filled = _fill_inbound_share_host(store, ib, panel_host)
+        return [(panel_host, filled, None)]
     try:
         import front as front_mod
         explicit = front_mod.normalize_host(ib.get("share_host") or "")
@@ -2888,6 +2928,8 @@ def _dial_targets_for_inbound(
             remapped = remapped_list[0] if remapped_list else None
         except Exception:
             remapped = None
+        if remapped is None:
+            remapped = _fill_inbound_share_host(store, ib, dom)
         targets.append((dom, remapped, node))
 
     if targets:
@@ -2900,7 +2942,7 @@ def _dial_targets_for_inbound(
     # No multi-node dial targets: keep legacy explicit share_host / single-node behaviour
     node = _node_for_inbound_core(store, ib)
     if explicit and explicit not in fleet_hosts:
-        return [(explicit, None, node)]
+        return [(explicit, _fill_inbound_share_host(store, ib, explicit), node)]
     if _subscription_should_dial_node(node):
         dom = nodes_mod.node_public_domain(node) or ""
         if dom and dom not in master_hosts:
@@ -2908,11 +2950,15 @@ def _dial_targets_for_inbound(
                 remapped_list = nodes_mod.remap_inbounds_for_host(
                     [ib], new_host=dom, old_hosts=fleet_hosts,
                 )
-                return [(dom, (remapped_list[0] if remapped_list else None), node)]
+                remapped = remapped_list[0] if remapped_list else None
             except Exception:
-                return [(dom, None, node)]
-    # Empty host → caller uses panel public host
-    return [("", None, None)]
+                remapped = None
+            if remapped is None:
+                remapped = _fill_inbound_share_host(store, ib, dom)
+            return [(dom, remapped, node)]
+    # No node targets — explicit panel host (never blank → broken SNI/address)
+    fallback = explicit or panel_host
+    return [(fallback, _fill_inbound_share_host(store, ib, fallback), None)]
 
 
 def _direct_ident_for_tag(client: dict, tag: str, *, label: str = "") -> dict:
@@ -3042,10 +3088,10 @@ def client_endpoints(
                     ident_use = ident
                 # Direct node inbound MUST advertise the node domain (never master).
                 # Only fall back to outbound Direct host when the inbound itself is master's.
-                host_use = core_host or dc_host or host
+                host_use = core_host or dc_host or host or _panel_share_host(store)
                 ib_use = ib_base
-                remap_to = core_host or dc_host
-                if remap_to and nodes_mod is not None:
+                remap_to = core_host or dc_host or host_use
+                if remap_to and nodes_mod is not None and (core_host or dc_host):
                     try:
                         remapped = nodes_mod.remap_inbounds_for_host(
                             [ib_base], new_host=remap_to,
@@ -3055,9 +3101,9 @@ def client_endpoints(
                             ib_use = remapped[0]
                     except Exception:
                         ib_use = ib_base
-                # Belt-and-suspenders: endpoint_for prefers share_host over host arg.
-                if remap_to and isinstance(ib_use, dict):
-                    ib_use = dict(ib_use)
+                # Always materialize share_host / SNI — empty host broke Reality/VLESS links
+                ib_use = _fill_inbound_share_host(store, ib_use if isinstance(ib_use, dict) else ib_base, host_use)
+                if remap_to:
                     ib_use["share_host"] = remap_to
                 ep = P.endpoint_for(ib_use, ident_use, host_use, remark)
                 if ep:

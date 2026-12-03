@@ -6,7 +6,7 @@
 {% block page_sub %}Редактор ядра · после правок нажмите «Применить»{% endblock %}
 {% block top_actions %}
 <a class="btn ghost" href="{{ bp }}/cores">← Ядра</a>
-<form method="post" action="{{ bp }}/cores/{{ core.id }}/apply?tab={{ core_tab or 'general' }}" style="display:inline"
+<form method="post" action="{{ bp }}/cores/{{ core.id }}/apply?tab={{ core_tab or 'general' }}" style="display:inline" data-nav="full"
       onsubmit="return confirm('Проверить конфиг (xray -test) и применить к нодам? При ошибке — откат к предыдущей версии.')">
   <button class="btn">Применить</button>
 </form>
@@ -41,7 +41,7 @@
     <div>
       <h3 style="margin:0">{{ core.name }}
         {% if summary.is_default %}<span class="badge ok">мастер-нода</span>{% endif %}
-        {% if core.inherit_master %}<span class="badge ok">наследует</span>{% else %}<span class="badge warn">снимок</span>{% endif %}
+        {% if core.inherit_master %}<span class="badge ok">live мастер</span>{% else %}<span class="badge warn">отдельная</span>{% endif %}
       </h3>
       <div class="dim small mono">{{ core.id }} · {{ core.engine or 'xray' }} · нод: {{ usage }}
         {% if applied_at %} · применено {{ applied_at }}{% elif not has_applied %} · ещё не применялось{% endif %}
@@ -62,7 +62,8 @@
   <div class="hint mt">
     Правки на вкладках сохраняются в профиль ядра. <b>Применить</b> запускает <code>xray -test</code>;
     при ошибке конфиг откатывается к последней успешной версии.
-    {% if core.inherit_master %}Сейчас <b>наследует мастер</b> — правки пишутся в live-мастер.{% endif %}
+    Каждое ядро — <b>отдельная конфигурация</b>: inbounds / outbounds / routes не линкуются с другими ядрами.
+    {% if core.inherit_master %}Сейчас это <b>live мастер</b> — правки совпадают со страницами панели Inbounds/Outbounds/Routing.{% endif %}
   </div>
 </div>
 
@@ -83,9 +84,14 @@
       <div style="flex:2"><label class="f">Название <span class="req">*</span></label><input name="name" value="{{ core.name }}" required aria-required="true"></div>
       <div style="flex:2"><label class="f">Комментарий</label><input name="remark" value="{{ core.remark or '' }}"></div>
     </div>
+    {% if summary.is_default %}
     <div class="mt">
-      {{ m.check('inherit_master', core.inherit_master, 'Наследует мастер (live). Снимите, чтобы править срезы отдельно.') }}
+      {{ m.check('inherit_master', core.inherit_master, 'Live мастер: срезы = панели Inbounds/Outbounds/Routing. Снимите, чтобы зафиксировать отдельный снимок.') }}
     </div>
+    {% else %}
+    <div class="hint mt">Это независимое ядро — свои срезы, без связи с мастером или другими профилями. Кнопка «С мастера» делает разовую копию.</div>
+    <input type="hidden" name="inherit_master" value="0">
+    {% endif %}
     <input type="hidden" name="xray_flags_form" value="1">
     <div class="mt">
       {{ m.check('stats_user_online', (core.xray_settings or {}).get('stats_user_online', True), 'Онлайн клиентов (statsUserOnline) — IP в Дашборде / лимит IP') }}
@@ -258,9 +264,9 @@
                   <input type="hidden" name="tag" value="{{ o.tag }}">
                   <button class="btn ghost icon" title="Вкл/выкл">{{ ic.icon('power') }}</button>
                 </form>
-                {% if o.kind != 'node' %}
+                {% if o.kind != 'node' or not core.inherit_master %}
                 <form method="post" action="{{ bp }}/cores/{{ core.id }}/panel/outbounds/delete"
-                      onsubmit="return confirm('Удалить {{ o.tag }}?')">
+                      onsubmit="return confirm('Удалить {{ o.tag }} из этого ядра?')">
                   <input type="hidden" name="tag" value="{{ o.tag }}">
                   <button class="btn danger icon">{{ ic.icon('trash') }}</button>
                 </form>
@@ -275,7 +281,7 @@
       </table>
     </div>
   </div>
-  <div class="hint">Конфиги нод добавляются автоматически <b>выключенными</b> — включайте вручную. Новый custom outbound тоже выключен. Затем <b>Применить</b>.</div>
+  <div class="hint">Outbound ноды добавляйте в <b>это</b> ядро (копия, не общая ссылка на мастер). Custom — тоже только здесь. Затем <b>Применить</b>.</div>
 </section>
 
 {# ===================== ROUTING ===================== #}

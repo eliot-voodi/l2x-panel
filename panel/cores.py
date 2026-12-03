@@ -69,18 +69,25 @@ def _filter_inbounds(inbounds: list | None) -> list[dict]:
     return out
 
 
-def _filter_outbounds(customs: list | None) -> list[dict]:
-    """Keep user/custom outbounds; drop live node/bridge stubs (rebuilt per node on push)."""
+def _filter_outbounds(customs: list | None, *, keep_nodes: bool = False) -> list[dict]:
+    """Copy outbounds into a core profile.
+
+    ``keep_nodes=True`` embeds kind=node stubs as a one-time copy (independent core).
+    System bridge stubs (local_direct / master_egress) are never stored on a core.
+    """
     out = []
     for o in customs or []:
         if not isinstance(o, dict):
             continue
         kind = str(o.get("kind") or "")
         tag = str(o.get("tag") or "")
-        if kind in ("node", "local_direct", "master_egress"):
+        if kind in ("local_direct", "master_egress"):
             continue
-        if tag.startswith("node_") or tag in ("master", "master-backhaul"):
+        if tag in ("master", "master-backhaul"):
             continue
+        if kind == "node" or tag.startswith("node_"):
+            if not keep_nodes:
+                continue
         out.append(copy.deepcopy(o))
     return out
 
@@ -132,7 +139,8 @@ def snapshot_from_master(store: dict, *, name: str = "Мастер", remark: str
         "sub_custom_json_template": "",
         "cascade": True,
         "inbounds": _filter_inbounds(store.get("inbounds")),
-        "outbounds_custom": _filter_outbounds(store.get("outbounds_custom")),
+        # One-time deep copy — cores never share live lists with the master
+        "outbounds_custom": _filter_outbounds(store.get("outbounds_custom"), keep_nodes=True),
         "routes": copy.deepcopy(store.get("routes") or []),
         "balancers": bals if isinstance(bals, dict) else {},
         "dns": copy.deepcopy(store.get("dns") or {}),
@@ -241,7 +249,79 @@ def ensure_cores(store: dict) -> list[dict]:
             n.setdefault("core_id", "")
             if not n.get("core_id"):
                 n["core_id"] = default_id
+        # Non-default cores are independent entities — never live-link to master slices
+        for c in cores:
+            if not isinstance(c, dict):
+                continue
+            if not c.get("is_default") and c.get("inherit_master"):
+                c["inherit_master"] = False
+                empty = (
+                    not (c.get("inbounds") or [])
+                    and not (c.get("outbounds_custom") or [])
+                    and not (c.get("routes") or [])
+                )
+                if empty:
+                    snap = snapshot_from_master(
+                        store,
+                        name=str(c.get("name") or "Core"),
+                        remark=str(c.get("remark") or ""),
+                    )
+                    for key in CORE_SLICES:
+                        c[key] = snap[key]
+                    c["updated_at"] = now_iso()
+            # Snapshot cores: materialize node_* outbounds referenced by routes/balancers
+            if not c.get("inherit_master"):
+                _materialize_referenced_node_outbounds(store, c)
     return cores
+
+
+def _materialize_referenced_node_outbounds(store: dict, core: dict) -> None:
+    """If routes/balancers mention node_* tags missing from the core, embed copies once."""
+    if not isinstance(core, dict) or core.get("inherit_master"):
+        return
+    have = {
+        str(o.get("tag") or "")
+        for o in (core.get("outbounds_custom") or [])
+        if isinstance(o, dict) and o.get("tag")
+    }
+    needed: set[str] = set()
+    for r in core.get("routes") or []:
+        if not isinstance(r, dict):
+            continue
+        t = str(r.get("outbound") or r.get("outbound_tag") or "").strip()
+        if t.startswith("node_") and t not in have:
+            needed.add(t)
+        bal = str(r.get("balancer") or r.get("balancerTag") or "").strip()
+        if bal:
+            b = (core.get("balancers") or {}).get(bal) if isinstance(core.get("balancers"), dict) else None
+            if isinstance(b, dict):
+                for m in b.get("selector") or b.get("members") or []:
+                    mt = str(m if not isinstance(m, dict) else (m.get("tag") or "")).strip()
+                    if mt.startswith("node_") and mt not in have:
+                        needed.add(mt)
+    bals = core.get("balancers") if isinstance(core.get("balancers"), dict) else {}
+    for b in bals.values():
+        if not isinstance(b, dict):
+            continue
+        for m in b.get("selector") or b.get("members") or []:
+            mt = str(m if not isinstance(m, dict) else (m.get("tag") or "")).strip()
+            if mt.startswith("node_") and mt not in have:
+                needed.add(mt)
+    if not needed:
+        return
+    nodes_by_tag = {}
+    try:
+        import nodes as nodes_mod
+        for n in store.get("nodes") or []:
+            if isinstance(n, dict) and n.get("id"):
+                nodes_by_tag[nodes_mod.node_outbound_tag(n)] = n
+    except Exception:
+        return
+    for tag in needed:
+        n = nodes_by_tag.get(tag)
+        if not n:
+            continue
+        embed_node_outbound(store, core, n, enabled=True)
 
 
 def key_needs_list(core: dict, key: str) -> bool:
@@ -374,8 +454,68 @@ def store_view_for_master(store: dict) -> dict:
     return store
 
 
+def _refresh_embedded_node_outbounds(store: dict, outs: list) -> list:
+    """Refresh kind=node dial configs from live nodes; keep core-local enable/sub/tag."""
+    try:
+        import nodes as nodes_mod
+    except Exception:
+        return [copy.deepcopy(o) for o in (outs or []) if isinstance(o, dict)]
+    by_id = {
+        str(n.get("id") or ""): n
+        for n in (store.get("nodes") or [])
+        if isinstance(n, dict) and n.get("id")
+    }
+    refreshed: list = []
+    for o in outs or []:
+        if not isinstance(o, dict):
+            continue
+        entry = copy.deepcopy(o)
+        if str(entry.get("kind") or "") != "node":
+            refreshed.append(entry)
+            continue
+        nid = str(entry.get("node_id") or "")
+        node = by_id.get(nid)
+        if not node or not node.get("enabled", True):
+            refreshed.append(entry)
+            continue
+        try:
+            kind = nodes_mod.classify_node_egress(node)
+            entry["remark"] = entry.get("remark") or nodes_mod.node_user_title(node)
+            entry["country"] = (node.get("country") or entry.get("country") or "")[:2].upper()
+            if kind == "l2x_udp":
+                entry["tunnel"] = True
+                entry["reverse"] = False
+                entry["info"] = entry.get("info") or "L2X tunnel"
+                entry["config"] = nodes_mod.tunnel_node_outbound_config(store, node)
+            elif kind == "reverse":
+                entry["tunnel"] = False
+                entry["reverse"] = True
+                entry["info"] = entry.get("info") or ("NAT" if node.get("nat") else "reverse")
+                # Dial path is provided by reverse plumbing; config may stay empty
+            else:
+                entry["tunnel"] = False
+                entry["reverse"] = False
+                entry["direct_connect"] = kind == "direct"
+                entry["info"] = entry.get("info") or ("direct" if kind == "direct" else "bridge")
+                try:
+                    cfg = nodes_mod.node_outbound_config(node)
+                    if cfg:
+                        entry["config"] = cfg
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        refreshed.append(entry)
+    return refreshed
+
+
 def store_view_for_node(store: dict, node: dict) -> dict:
-    """View of store with config slices from the node's core (for build_payload)."""
+    """View of store with config slices from the node's core (for build_payload).
+
+    Non-inherit cores are fully independent: only their own slices are used.
+    Never pull inbounds/outbounds/routes/dns/balancers from another core or from
+    the live master list into a snapshot core.
+    """
     core = core_for_node(store, node)
     out = dict(store)
     if core.get("inherit_master"):
@@ -395,26 +535,58 @@ def store_view_for_node(store: dict, node: dict) -> dict:
     out["inbounds"] = mark_fallback_inbounds(
         apply_exclude_inbounds(copy.deepcopy(core.get("inbounds") or []), core), core
     )
-    # Core customs + enabled master outbounds (node_* / custom) so routes can
-    # target server-side exits that live on the master list.
-    outs = copy.deepcopy(core.get("outbounds_custom") or [])
-    seen = {str(o.get("tag") or "") for o in outs if isinstance(o, dict) and o.get("tag")}
-    for o in store.get("outbounds_custom") or []:
-        if not isinstance(o, dict):
-            continue
-        tag = str(o.get("tag") or "")
-        if not tag or tag in seen:
-            continue
-        if not o.get("enabled", True):
-            continue
-        outs.append(copy.deepcopy(o))
-        seen.add(tag)
-    out["outbounds_custom"] = outs
+    out["outbounds_custom"] = _refresh_embedded_node_outbounds(
+        store, list(core.get("outbounds_custom") or [])
+    )
     out["routes"] = copy.deepcopy(core.get("routes") or [])
     out["balancers"] = copy.deepcopy(core.get("balancers") or {})
     out["dns"] = copy.deepcopy(core.get("dns") or {})
     out["xray_settings"] = merge_core_xray_settings(core)
     return out
+
+
+def embed_node_outbound(store: dict, core: dict, node: dict, *, enabled: bool = True) -> dict | None:
+    """Deep-copy a node outbound stub into this core (independent; no shared list)."""
+    if not isinstance(core, dict) or core.get("inherit_master"):
+        return None
+    try:
+        import nodes as nodes_mod
+    except Exception:
+        return None
+    if not isinstance(node, dict) or not node.get("enabled", True):
+        return None
+    # Refresh master stub for tunnel/bridge plumbing, then copy into the core
+    node["as_outbound"] = True
+    nodes_mod.upsert_node_outbound(store, node)
+    tag = nodes_mod.node_outbound_tag(node)
+    built = next(
+        (
+            x for x in (store.get("outbounds_custom") or [])
+            if isinstance(x, dict)
+            and (x.get("node_id") == node.get("id") or str(x.get("tag") or "") == tag)
+        ),
+        None,
+    )
+    if not built:
+        return None
+    entry = copy.deepcopy(built)
+    entry["enabled"] = bool(enabled)
+    outs = core.setdefault("outbounds_custom", [])
+    if not isinstance(outs, list):
+        outs = []
+        core["outbounds_custom"] = outs
+    for i, o in enumerate(outs):
+        if not isinstance(o, dict):
+            continue
+        if o.get("node_id") == node.get("id") or str(o.get("tag") or "") == tag:
+            entry["in_sub"] = bool(o.get("in_sub", False))
+            outs[i] = entry
+            core["updated_at"] = now_iso()
+            return entry
+    entry["in_sub"] = False
+    outs.append(entry)
+    core["updated_at"] = now_iso()
+    return entry
 
 
 def store_view_for_core_edit(store: dict, core_id: str) -> dict:
@@ -441,26 +613,40 @@ def create_core(
     ensure_cores(store)
     if clone_from:
         src = core_by_id(store, clone_from)
-        if src:
-            core = copy.deepcopy(src)
-            core["id"] = _new_id()
-            core["name"] = (name or f"{src.get('name')} copy").strip() or "Core"
-            core["remark"] = (remark if remark is not None else src.get("remark") or "").strip()
-            core["is_default"] = False
-            core["created_at"] = now_iso()
-            core["updated_at"] = now_iso()
-            store.setdefault("cores", []).append(core)
-            return core
+        if not src:
+            # Fail-fast: never silently fall through to a master snapshot
+            raise ValueError(f"clone_from: ядро «{clone_from}» не найдено")
+        core = copy.deepcopy(src)
+        core["id"] = _new_id()
+        core["name"] = (name or f"{src.get('name')} copy").strip() or "Core"
+        core["remark"] = (remark if remark is not None else src.get("remark") or "").strip()
+        core["is_default"] = False
+        # Duplicate is a new independent entity — never keep live inherit link
+        if core.get("inherit_master"):
+            # Materialize live master slices into this copy
+            snap = snapshot_from_master(
+                store,
+                name=core["name"],
+                remark=core["remark"],
+            )
+            for key in CORE_SLICES:
+                core[key] = snap[key]
+        core["inherit_master"] = False
+        core["created_at"] = now_iso()
+        core["updated_at"] = now_iso()
+        store.setdefault("cores", []).append(core)
+        return core
     if clone_master:
         core = snapshot_from_master(store, name=name or "Core", remark=remark)
     else:
+        # Empty independent profile — never live-link to another core/master
         core = {
             "id": _new_id(),
             "name": (name or "Core").strip() or "Core",
             "remark": (remark or "").strip(),
             "engine": "xray",
             "type": "xray",
-            "inherit_master": True,
+            "inherit_master": False,
             "is_default": False,
             "sort_order": len(store.get("cores") or []),
             "exclude_inbound_tags": [],
@@ -506,6 +692,9 @@ def rename_core(core: dict, name: str, remark: str | None = None) -> None:
 
 
 def set_inherit(core: dict, inherit: bool) -> None:
+    """Live-inherit is allowed only for the default (master-node) core."""
+    if inherit and not core.get("is_default"):
+        inherit = False
     core["inherit_master"] = bool(inherit)
     core["updated_at"] = now_iso()
 
@@ -528,7 +717,11 @@ def update_core_settings(core: dict, form: dict) -> list[str]:
         core["fallbacks_inbound_tags"] = parse_tag_set(form.get("fallbacks_inbound_tags"))
 
     if "inherit_master" in form:
-        core["inherit_master"] = str(form.get("inherit_master")) in ("1", "true", "on", "yes")
+        want = str(form.get("inherit_master")) in ("1", "true", "on", "yes")
+        # Only the default/master-node core may point at live panel slices
+        if want and not core.get("is_default"):
+            want = False
+        core["inherit_master"] = want
 
     xs = core.setdefault("xray_settings", {})
     if not isinstance(xs, dict):

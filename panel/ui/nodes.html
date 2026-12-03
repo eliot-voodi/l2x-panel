@@ -526,7 +526,7 @@
     <div style="flex:2"><label class="f">Конфигурация ядра</label>
       <select name="core_id">
         {% for c in cores or [] %}
-        <option value="{{ c.id }}">{{ c.name }}{% if c.inherit_master %} (наследует мастер){% endif %}</option>
+        <option value="{{ c.id }}">{{ c.name }}{% if c.inherit_master %} (live мастер){% endif %}{% if not c.inherit_master and not c.is_default %} (отдельная){% endif %}</option>
         {% endfor %}
       </select>
     </div>
@@ -563,7 +563,7 @@
       <div style="flex:2"><label class="f">Конфигурация ядра</label>
         <select name="core_id">
           {% for c in cores or [] %}
-          <option value="{{ c.id }}">{{ c.name }}{% if c.inherit_master %} (наследует мастер){% endif %}</option>
+          <option value="{{ c.id }}">{{ c.name }}{% if c.inherit_master %} (live мастер){% endif %}{% if not c.inherit_master and not c.is_default %} (отдельная){% endif %}</option>
           {% endfor %}
         </select>
       </div>

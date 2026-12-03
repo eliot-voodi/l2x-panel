@@ -37,7 +37,7 @@
     {% for c in cores or [] %}
       <label class="check"><input type="checkbox" name="cores" value="{{ c.id }}" {% if core_mode == 'all' or c.id in (g.cores or []) %}checked{% endif %}>
         <b>{{ c.name or c.id }}</b>
-        {% if c.inherit_master %}<span class="badge ok">мастер</span>{% else %}<span class="badge warn">standalone</span>{% endif %}
+        {% if c.inherit_master %}<span class="badge ok">live</span>{% else %}<span class="badge warn">отдельная</span>{% endif %}
         {% set n_ib = (c.inbounds or [])|length if not c.inherit_master else '—' %}
         <span class="dim small">inbounds: {{ n_ib }}</span>
         <span class="dim small mono">{{ c.id }}</span>

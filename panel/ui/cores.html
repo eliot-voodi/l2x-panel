@@ -11,12 +11,12 @@
 {% else %}
 
 <details class="card">
-  <summary style="cursor:pointer"><b>Как это работает (PasarGuard)</b></summary>
+  <summary style="cursor:pointer"><b>Как это работает</b></summary>
   <div class="hint mt">
-    <b>Ядро</b> — именованный CoreConfig: срезы панели + <code>exclude_inbound_tags</code>,
-    <code>fallbacks_inbound_tags</code>, JSON <code>config</code>, <code>statsUserOnline</code>.
-    Нода при Sync получает назначенное ядро. SSH-установка через мастер без изменений.
-    Ядро <b>мастер-ноды</b> нельзя удалить.
+    <b>Ядро</b> — отдельная конфигурация Xray (inbounds / outbounds / routes / DNS).
+    Данные одного ядра <b>не линкуются</b> в другое: только разовая копия («С мастера» / «Копия»).
+    Нода при Sync получает назначенное ядро. Ядро <b>мастер-ноды</b> нельзя удалить;
+    у него опционально режим live (совпадает со страницами панели).
   </div>
 </details>
 
@@ -26,7 +26,7 @@
     <div style="flex:2"><label class="f">Название <span class="req">*</span></label><input name="name" placeholder="EU Direct / FI Reality" required aria-required="true"></div>
     <div style="flex:2"><label class="f">Комментарий</label><input name="remark" placeholder="опционально"></div>
   </div>
-  <div class="mt">{{ m.check('clone_master', True, 'Скопировать текущие настройки с мастера') }}</div>
+  <div class="mt">{{ m.check('clone_master', True, 'Разовая копия настроек мастера (дальше — независимое ядро)') }}</div>
   <div class="actions mt"><button class="btn">{{ ic.icon('plus') }} Создать</button></div>
 </form>
 
@@ -48,9 +48,9 @@
           </td>
           <td>
             {% if s.inherit_master %}
-            <span class="badge ok">наследует</span>
+            <span class="badge ok">live мастер</span>
             {% else %}
-            <span class="badge warn">снимок</span>
+            <span class="badge warn">отдельная</span>
             {% endif %}
             <div class="dim small">{{ s.engine or 'xray' }}</div>
             {% if s.exclude %}<div class="badge warn" title="exclude_inbound_tags">ex {{ s.exclude }}</div>{% endif %}

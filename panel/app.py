@@ -9115,27 +9115,12 @@ def core_edit_page(core_id: str, request: Request):
     ]
     route_clients = xray.route_picker_clients(view)
     route_source_ips = xray.route_picker_source_ips(view)
-    # Node/custom outbounds live on master; snapshot cores still list them for
-    # Исходящие and for routing Outbound picker (server-side exits).
+    # Independent core: only this profile's outbounds (no master list overlay)
     preview_outs = list(view.get("outbounds_custom") or [])
-    seen_tags = {str(o.get("tag") or "") for o in preview_outs if o.get("tag")}
-    for o in (store.get("outbounds_custom") or []):
-        if not isinstance(o, dict):
-            continue
-        t = str(o.get("tag") or "")
-        if not t or t in seen_tags:
-            continue
-        # Always overlay master node stubs; also bring other customs missing from snapshot
-        if o.get("kind") == "node" or not core.get("inherit_master"):
-            preview_outs.append(o)
-            seen_tags.add(t)
-    # Store view for route form labels + outbound dropdown (core slices + master outs)
     route_store = dict(view)
     route_store["outbounds_custom"] = list(preview_outs)
-    if isinstance(view.get("balancers"), dict) and view.get("balancers"):
+    if isinstance(view.get("balancers"), dict):
         route_store["balancers"] = view["balancers"]
-    elif isinstance(store.get("balancers"), dict):
-        route_store["balancers"] = store["balancers"]
     route_ob_tags = xray.all_outbound_tags(route_store)
     node_ib_rows = nodes_mod.node_inbound_inventory(store, core_id=core_id)
     bal_choices = nodes_mod.balancer_member_choices(store, core_id=core_id)
@@ -9328,46 +9313,37 @@ async def cores_panel_action(core_id: str, tab: str, action: str, request: Reque
             if not n0.get("enabled", True):
                 flash(request, "Нода выключена — включите её на странице Узлы", "error")
                 return go(back)
-            n0["as_outbound"] = True
-            nodes_mod.upsert_node_outbound(store, n0)
-            tag0 = nodes_mod.node_outbound_tag(n0)
-            mo = store.setdefault("outbounds_custom", [])
-            o0 = next(
-                (x for x in mo if x.get("node_id") == n0.get("id") or str(x.get("tag") or "") == tag0),
-                None,
-            )
-            if o0:
-                o0["enabled"] = True
+            if inherit:
+                # Default/live master core — write into master outbounds list
+                n0["as_outbound"] = True
                 nodes_mod.upsert_node_outbound(store, n0)
-                flash(request, f"Outbound «{o0.get('tag') or tag0}» добавлен из ноды {n0.get('name')}", "info")
-            else:
-                flash(request, "Не удалось собрать outbound для этой ноды", "error")
-            return go(back)
-        # Node outbounds always on master — handle here when editing a snapshot core
-        if tab == "outbounds" and action in ("toggle", "delete", "sub") and not inherit:
-            tag0 = str(form.get("tag") or "").strip()
-            nodes_mod.sync_all_node_outbounds(store)
-            mo = store.setdefault("outbounds_custom", [])
-            o0 = next((x for x in mo if str(x.get("tag") or "") == tag0), None)
-            if o0 and o0.get("kind") == "node":
-                if action == "toggle":
-                    o0["enabled"] = not o0.get("enabled", True)
-                    if o0.get("node_id"):
-                        n0 = next(
-                            (x for x in (store.get("nodes") or []) if x.get("id") == o0.get("node_id")),
-                            None,
-                        )
-                        if n0 is not None:
-                            if o0["enabled"]:
-                                n0["as_outbound"] = True
-                            nodes_mod.upsert_node_outbound(store, n0)
-                    flash(request, f"{tag0}: {'вкл' if o0['enabled'] else 'выкл'}", "info")
-                elif action == "delete":
-                    flash(request, "Outbound ноды нельзя удалить — выключите ноду", "error")
+                tag0 = nodes_mod.node_outbound_tag(n0)
+                mo = store.setdefault("outbounds_custom", [])
+                o0 = next(
+                    (x for x in mo if x.get("node_id") == n0.get("id") or str(x.get("tag") or "") == tag0),
+                    None,
+                )
+                if o0:
+                    o0["enabled"] = True
+                    nodes_mod.upsert_node_outbound(store, n0)
+                    flash(request, f"Outbound «{o0.get('tag') or tag0}» добавлен из ноды {n0.get('name')}", "info")
                 else:
-                    o0["in_sub"] = not o0.get("in_sub", True)
-                    flash(request, f"{tag0}: подписка {'вкл' if o0.get('in_sub', True) else 'выкл'}", "info")
-                return go(back)
+                    flash(request, "Не удалось собрать outbound для этой ноды", "error")
+            else:
+                # Independent core — embed a deep copy into this core only
+                embedded = cores_mod.embed_node_outbound(store, core, n0, enabled=True)
+                if embedded:
+                    # Keep master plumbing in sync for tunnels/bridges
+                    n0["as_outbound"] = True
+                    nodes_mod.upsert_node_outbound(store, n0)
+                    flash(
+                        request,
+                        f"Outbound «{embedded.get('tag')}» скопирован в ядро «{core.get('name')}»",
+                        "info",
+                    )
+                else:
+                    flash(request, "Не удалось собрать outbound для этой ноды", "error")
+            return go(back)
 
     # Re-enter mutate with correct slice target
     with mutate(edit_core_id=target_id, history_section="cores", history_note=f"panel {tab}/{action}") as store:
@@ -9449,7 +9425,9 @@ async def cores_panel_action(core_id: str, tab: str, action: str, request: Reque
                             nodes_mod.upsert_node_outbound(store, n)
                     flash(request, f"{tag}: {'вкл' if o['enabled'] else 'выкл'}", "info")
                 elif action == "delete":
-                    if o.get("kind") == "node":
+                    # On live master, node stubs are fleet-wide — disable instead of delete.
+                    # On an independent core they are embedded copies — removable.
+                    if o.get("kind") == "node" and inherit:
                         flash(request, "Outbound ноды нельзя удалить — выключите ноду", "error")
                         return go(back)
                     # In-place mutate — reassignment would lose the core slice alias
@@ -9796,10 +9774,14 @@ async def cores_add(request: Request):
     remark = str(form.get("remark") or "").strip()
     clone = form.get("clone_master") != "0"
     clone_from = str(form.get("clone_from") or "").strip() or None
-    with mutate(history_section="cores", history_note=f"create core {name}", edit_core_id="") as store:
-        core = cores_mod.create_core(
-            store, name=name, remark=remark, clone_master=clone, clone_from=clone_from,
-        )
+    try:
+        with mutate(history_section="cores", history_note=f"create core {name}", edit_core_id="") as store:
+            core = cores_mod.create_core(
+                store, name=name, remark=remark, clone_master=clone, clone_from=clone_from,
+            )
+    except ValueError as exc:
+        flash(request, str(exc), "error")
+        return go("/cores")
     flash(request, f"Ядро «{core.get('name')}» создано", "info")
     return go(f"/cores/{core['id']}")
 
@@ -9915,14 +9897,17 @@ async def cores_action(core_id: str, action: str, request: Request):
             flash(request, f"«{core.get('name')}»: снимок обновлён с мастера", "info")
         elif action == "inherit":
             on = form.get("inherit_master") == "1"
-            cores_mod.set_inherit(core, on)
-            if on:
-                if request.session.get(cores_mod.EDIT_CORE_SESSION) == core_id:
-                    request.session.pop(cores_mod.EDIT_CORE_SESSION, None)
-                flash(request, f"«{core.get('name')}»: наследует живые настройки мастера", "info")
+            if on and not core.get("is_default"):
+                flash(request, "Live-режим только у ядра мастер-ноды — остальные ядра всегда независимы", "error")
             else:
-                cores_mod.refresh_core_from_master(store, core)
-                flash(request, f"«{core.get('name')}»: фиксированный снимок (не наследует)", "info")
+                cores_mod.set_inherit(core, on)
+                if on:
+                    if request.session.get(cores_mod.EDIT_CORE_SESSION) == core_id:
+                        request.session.pop(cores_mod.EDIT_CORE_SESSION, None)
+                    flash(request, f"«{core.get('name')}»: live мастер (срезы панели)", "info")
+                else:
+                    cores_mod.refresh_core_from_master(store, core)
+                    flash(request, f"«{core.get('name')}»: отдельный снимок", "info")
         elif action == "default":
             err = cores_mod.set_default_core(store, core_id)
             flash(request, err or f"«{core.get('name')}» — ядро по умолчанию", "error" if err else "info")

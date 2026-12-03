@@ -1198,7 +1198,7 @@ def endpoint_for(ib: dict, ident: dict, host: str, remark: str) -> dict | None:
     elif is_direct(ib) and sec == "tls" and not ep.get("sni"):
         ep["sni"] = ep["address"]
     if mode == "sni" and sec == "tls" and not ep.get("sni"):
-        ep["sni"] = ib.get("share_host") or ""
+        ep["sni"] = ib.get("share_host") or host or ""
     elif mode == "raw":
         # Certificate is the public domain's — share_host of path inbounds may differ
         domain = host or ib.get("share_host") or ""
@@ -1211,7 +1211,7 @@ def endpoint_for(ib: dict, ident: dict, host: str, remark: str) -> dict | None:
             "allow_insecure": False,
         })
     elif mode == "http":
-        domain = ib.get("share_host") or host
+        domain = ib.get("share_host") or host or ""
         # Keep explicit transport Host (ws/xhttp/httpupgrade) for client links.
         # Only fall back to the public domain when the inbound Host field is empty.
         transport_host = str(ep.get("host") or "").strip()

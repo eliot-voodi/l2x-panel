@@ -2089,9 +2089,18 @@ def node_inbound_inventory(store: dict, *, core_id: str | None = None) -> list[d
             except Exception:
                 ibs = []
         ob_tag = node_outbound_tag(n)
+        # Prefer outbounds embedded in the requested core (independent profiles)
+        ob_src = store.get("outbounds_custom") or []
+        if want and cores_mod:
+            try:
+                c_req = cores_mod.core_by_id(store, want)
+                if c_req and not c_req.get("inherit_master"):
+                    ob_src = c_req.get("outbounds_custom") or []
+            except Exception:
+                pass
         ob = next(
             (
-                o for o in (store.get("outbounds_custom") or [])
+                o for o in ob_src
                 if isinstance(o, dict)
                 and (o.get("node_id") == n.get("id") or str(o.get("tag") or "") == ob_tag)
             ),
