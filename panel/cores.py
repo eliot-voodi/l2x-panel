@@ -11,9 +11,13 @@ from __future__ import annotations
 import copy
 import json
 import secrets
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+# Prevent ensure_cores → ensure_mesh → sync_all → ensure_list → ensure_cores recursion.
+_MESH_ENSURE_DEPTH = threading.local()
 
 CORE_SLICES = (
     "inbounds",
@@ -613,31 +617,38 @@ def ensure_mesh_peer_outbounds(store: dict) -> None:
     So Finland/Germany/Polsha each get ``node_GM`` / ``node_POL`` / … without
     hand-adding. Full Sync refreshes dial config but keeps enable/sub flags.
     """
+    depth = int(getattr(_MESH_ENSURE_DEPTH, "depth", 0) or 0)
+    if depth > 0:
+        return
+    _MESH_ENSURE_DEPTH.depth = depth + 1
     try:
-        import nodes as nodes_mod
-    except Exception:
-        return
-    nodes_mod.sync_all_node_outbounds(store)
-    nodes = [n for n in (store.get("nodes") or []) if isinstance(n, dict) and n.get("enabled", True) and n.get("id")]
-    if not nodes:
-        return
-    cores = [c for c in (store.get("cores") or []) if isinstance(c, dict) and not c.get("inherit_master")]
-    for core in cores:
-        cid = str(core.get("id") or "").strip()
-        if not cid:
-            continue
-        # Nodes that run THIS core are "self" — skip embedding their own tag
-        self_ids = {
-            str(n.get("id"))
-            for n in nodes
-            if str(n.get("core_id") or "").strip() == cid
-        }
-        for n in nodes:
-            nid = str(n.get("id") or "")
-            if nid in self_ids:
+        try:
+            import nodes as nodes_mod
+        except Exception:
+            return
+        nodes_mod.sync_all_node_outbounds(store)
+        nodes = [n for n in (store.get("nodes") or []) if isinstance(n, dict) and n.get("enabled", True) and n.get("id")]
+        if not nodes:
+            return
+        cores = [c for c in (store.get("cores") or []) if isinstance(c, dict) and not c.get("inherit_master")]
+        for core in cores:
+            cid = str(core.get("id") or "").strip()
+            if not cid:
                 continue
-            # New peers off; existing flags preserved
-            embed_node_outbound(store, core, n, enabled=False, preserve_flags=True)
+            # Nodes that run THIS core are "self" — skip embedding their own tag
+            self_ids = {
+                str(n.get("id"))
+                for n in nodes
+                if str(n.get("core_id") or "").strip() == cid
+            }
+            for n in nodes:
+                nid = str(n.get("id") or "")
+                if nid in self_ids:
+                    continue
+                # New peers off; existing flags preserved
+                embed_node_outbound(store, core, n, enabled=False, preserve_flags=True)
+    finally:
+        _MESH_ENSURE_DEPTH.depth = depth
 
 
 def store_view_for_core_edit(store: dict, core_id: str) -> dict:

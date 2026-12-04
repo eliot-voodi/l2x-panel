@@ -2033,8 +2033,11 @@ def upsert_node_outbound(store: dict, node: dict) -> None:
 
 
 def sync_all_node_outbounds(store: dict) -> None:
-    for n in ensure_list(store):
-        upsert_node_outbound(store, n)
+    # Do NOT call ensure_list() here — it runs ensure_cores → ensure_mesh_peer_outbounds
+    # → sync_all_node_outbounds again (infinite recursion + 100% CPU deepcopy).
+    for n in (store.get("nodes") or []):
+        if isinstance(n, dict):
+            upsert_node_outbound(store, n)
     # drop stale node_* outbounds whose node was deleted
     ids = {n.get("id") for n in store.get("nodes") or []}
     store["outbounds_custom"] = [
