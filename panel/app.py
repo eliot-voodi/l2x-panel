@@ -7493,7 +7493,10 @@ async def doh_save(request: Request):
         doh_mod.invalidate_pihole_session(_load_store()["settings"].get("doh") or {})
         sp = doh_mod.set_pihole_password(pwd)
         if sp.get("ok"):
-            pwd_msg = " Пароль Pi-hole применён к контейнеру."
+            if sp.get("verified") is False and sp.get("warning"):
+                pwd_msg = f" Пароль Pi-hole записан в CLI ({sp.get('warning')})."
+            else:
+                pwd_msg = " Пароль Pi-hole применён к контейнеру."
         else:
             flash(request, f"DoH сохранены, но пароль Pi-hole не применён: {sp.get('error')}", "error")
             return go("/doh")
@@ -10789,6 +10792,8 @@ async def settings_node_action(node_id: str, request: Request):
                     break
         elif action == "doh_save":
             msg = "DoH настройки на ноде сохранены"
+            if res.get("password_warning") or (res.get("error") and res.get("password") == "password_ok"):
+                msg = f"{msg}. {res.get('password_warning') or res.get('error')}"
         elif action == "doh_install":
             msg = "Pi-hole install на ноде: ok" + (" (docker установлен)" if res.get("docker_installed") else "")
         elif action == "doh_stop":
@@ -12395,18 +12400,25 @@ def _manage_action(action: str, payload: dict) -> dict:
             if pwd:
                 d["pihole_password"] = pwd
         pwd_msg = ""
+        pwd_warn = ""
         if pwd:
             doh_mod.invalidate_pihole_session(_load_store()["settings"].get("doh") or {})
             sp = doh_mod.set_pihole_password(pwd)
             if not sp.get("ok"):
                 return {"ok": False, "error": f"DoH сохранены, пароль Pi-hole: {sp.get('error')}"}
             pwd_msg = "password_ok"
+            if sp.get("verified") is False and sp.get("warning"):
+                pwd_warn = str(sp.get("warning") or "")
         xr = _apply_xray(_load_store())
         snap = _manage_snapshot(_load_store())
+        err = "" if xr.get("ok") else (xr.get("error") or "apply failed")
+        if xr.get("ok") and pwd_warn:
+            err = pwd_warn  # non-fatal note for flash on master
         return {
             "ok": bool(xr.get("ok")),
-            "error": "" if xr.get("ok") else (xr.get("error") or "apply failed"),
+            "error": err,
             "password": pwd_msg,
+            "password_warning": pwd_warn,
             **snap,
         }
 

@@ -746,18 +746,55 @@ def set_pihole_password(password: str, *, update_env: bool = True) -> dict:
     except Exception:
         pass
 
-    # Verify FTL actually accepts the new password (catches ignored setpassword / stale pin)
+    # setpassword often reloads FTL/web — immediate /api/auth hits Broken pipe / reset.
+    # Retry with backoff; transient socket errors after a successful CLI are soft-ok.
     cfg = {**default_settings(), "pihole_password": pwd, "pihole_web": "127.0.0.1:8089"}
-    auth = _pihole_auth(cfg, force=True)
-    if not auth.get("ok"):
-        return {
-            "ok": False,
-            "error": f"пароль записан в CLI, но API не принял его: {auth.get('error') or 'auth failed'}",
-            "log": ((sp.get("stdout") or "") + (sp.get("stderr") or "")).strip()[-1500:],
-        }
+    auth: dict = {"ok": False, "error": "not tried"}
+    last_err = ""
+    for attempt in range(12):
+        if attempt:
+            time.sleep(0.4 + min(2.0, 0.25 * attempt))
+        try:
+            invalidate_pihole_session(cfg)
+        except Exception:
+            pass
+        auth = _pihole_auth(cfg, force=True)
+        if auth.get("ok"):
+            break
+        last_err = str(auth.get("error") or "auth failed")
+        low = last_err.lower()
+        transient = any(
+            x in low
+            for x in ("broken pipe", "connection reset", "connection refused", "timed out", "timeout", "errno 32", "errno 104")
+        )
+        if not transient and attempt >= 2:
+            # Wrong password / FTLCONF pin ignored setpassword — fail fast after a couple tries
+            break
 
     log = ((up.get("stdout") or "") + "\n" + (sp.get("stdout") or "") + (sp.get("stderr") or "")).strip()
-    return {"ok": True, "log": log[-2000:], "via": "pihole setpassword", "verified": True}
+    if auth.get("ok"):
+        return {"ok": True, "log": log[-2000:], "via": "pihole setpassword", "verified": True}
+
+    low = last_err.lower()
+    transient = any(
+        x in low
+        for x in ("broken pipe", "connection reset", "connection refused", "timed out", "timeout", "errno 32", "errno 104")
+    )
+    if transient:
+        # CLI wrote the password; API was mid-reload. Treat as success with warning.
+        return {
+            "ok": True,
+            "log": log[-2000:],
+            "via": "pihole setpassword",
+            "verified": False,
+            "warning": f"API ещё не ответил после setpassword ({last_err}); пароль в CLI применён",
+        }
+
+    return {
+        "ok": False,
+        "error": f"пароль записан в CLI, но API не принял его: {last_err}",
+        "log": log[-1500:],
+    }
 
 
 def stop_pihole() -> dict:
