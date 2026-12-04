@@ -3049,7 +3049,7 @@ def _disable_doh_if_on() -> None:
 
 def _prewarm_sub_cache() -> None:
     """Build json+base64 bodies for active clients so first Happ hit is not 40s."""
-    if _stop.wait(8):
+    if _stop.wait(3):
         return
     try:
         store = _load_store()
@@ -3168,11 +3168,18 @@ def _startup():
         except Exception:
             pass
     threading.Thread(target=_bg_pihole_dns_port, name="pihole-dns-port", daemon=True).start()
-    for target in (_sync_xray_config, _watchdog_loop, _yacloud_loop, _conn_prune_loop, _history_loop, _xray_update_loop,
-                   _panel_update_loop, _geo_update_loop, _nodes_sync_loop, _pia_loop, _outbounds_probe_loop,
-                   _agent_pull_loop, _tg_backup_loop, _tspu_loop):
-        threading.Thread(target=target, daemon=True).start()
-    threading.Thread(target=_prewarm_sub_cache, name="sub-prewarm", daemon=True).start()
+    def _bg_after_prewarm():
+        # Finish subscription cache warm BEFORE probes/agent storms compete for the GIL.
+        try:
+            _prewarm_sub_cache()
+        except Exception as exc:  # noqa: BLE001
+            print(f"[l2x] prewarm wrapper: {exc}", flush=True)
+        for target in (_sync_xray_config, _watchdog_loop, _yacloud_loop, _conn_prune_loop, _history_loop,
+                       _xray_update_loop, _panel_update_loop, _geo_update_loop, _nodes_sync_loop,
+                       _pia_loop, _outbounds_probe_loop, _agent_pull_loop, _tg_backup_loop, _tspu_loop):
+            threading.Thread(target=target, daemon=True).start()
+
+    threading.Thread(target=_bg_after_prewarm, name="boot-prewarm-then-loops", daemon=True).start()
     BOT.start()
     _sync_servers()
 

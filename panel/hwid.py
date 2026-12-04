@@ -157,9 +157,14 @@ def gate(client: dict, request_headers: dict[str, str], *, register: bool = True
             return result(True, ok_reason, kind, recorded=register)
 
     if limit > 0 and len(client["hwids"]) >= limit:
-        headers["X-Hwid-Max-Devices-Reached"] = "true"
-        headers["X-Hwid-Limit"] = "true"
-        return result(False, "full", kind)
+        # Evict oldest devices so subscription refresh never hard-404s at the limit
+        # (Happ/v2rayNG would keep the stale profile and show timeout/update errors).
+        client["hwids"].sort(
+            key=lambda d: str(d.get("last_seen") or d.get("first_seen") or ""),
+        )
+        while len(client["hwids"]) >= limit and client["hwids"]:
+            client["hwids"].pop(0)
+        headers["X-Hwid-Limit"] = str(limit)
 
     if register:
         client["hwids"].append({

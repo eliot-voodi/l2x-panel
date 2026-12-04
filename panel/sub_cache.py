@@ -34,7 +34,7 @@ def _gen_path(data_dir: Path) -> Path:
 
 
 def init(data_dir: Path) -> int:
-    """Load persisted struct_gen and warm RAM from disk index. Call once at startup."""
+    """Load persisted struct_gen and warm RAM from disk entries for that gen."""
     global _STRUCT_GEN, _DATA_DIR
     _DATA_DIR = data_dir
     data_dir.mkdir(parents=True, exist_ok=True)
@@ -47,6 +47,28 @@ def init(data_dir: Path) -> int:
         gen = 1
     with _STRUCT_LOCK:
         _STRUCT_GEN = gen
+    # Reload ready bodies into RAM so first Happ hit after restart is a hit.
+    cache_dir = data_dir / "sub_body_cache"
+    loaded = 0
+    if _DISK_ENABLED and cache_dir.is_dir():
+        try:
+            files = sorted(cache_dir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+        except OSError:
+            files = []
+        for fp in files[:_MAX_ENTRIES]:
+            try:
+                obj = json.loads(fp.read_text(encoding="utf-8"))
+            except (OSError, ValueError, json.JSONDecodeError):
+                continue
+            if not isinstance(obj, dict) or "body" not in obj or "media_type" not in obj:
+                continue
+            entry_gen = int(obj.get("gen") or 0)
+            if entry_gen and entry_gen != gen:
+                continue
+            key = fp.stem
+            put_memory(key, obj)
+            loaded += 1
+    print(f"[l2x] sub_cache init gen={gen} ram_loaded={loaded}", flush=True)
     return gen
 
 
