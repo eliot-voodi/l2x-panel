@@ -180,7 +180,7 @@ def default_settings() -> dict:
             "json_fragment": "", "json_noise": "", "json_mux": "",
             "hwid_required": False, "hwid_fallback": "device", "migrate_url": False, "happ_provider_id": "",
             # Hide disconnected / high-loss outbounds from subscription until healthy again
-            "hide_unhealthy": True, "max_loss_pct": 20, "ob_probe_sec": 60,
+            "hide_unhealthy": True, "max_loss_pct": 20, "ob_probe_sec": 300,
             # PasarGuard/Marzban jwt.secret_key values — accept signed legacy sub tokens
             "legacy_jwt_secrets": [],
         },
@@ -2206,10 +2206,10 @@ def _watchdog_cycle() -> None:
     if _is_direct_agent():
         _direct_agent_quota_cycle()
         return
-    # Dual-slot HA: if this process's upstream peer is down, nginx already has backup;
-    # if *we* are healthy but primary slot file points at a dead peer, flip permanently.
+    # Dual-slot HA / low-RAM: always heal. When hot-standby is OFF, heal stops the
+    # standby unit (both slots used to stay up forever and peg a 2-core VPS).
     try:
-        if nodes_mod.is_master(_load_store()) and ops.panel_hot_standby_enabled():
+        if nodes_mod.is_master(_load_store()):
             ops.heal_panel_upstream()
     except Exception:
         pass
@@ -3169,6 +3169,22 @@ def _startup():
             pass
     threading.Thread(target=_bg_pihole_dns_port, name="pihole-dns-port", daemon=True).start()
     def _bg_after_prewarm():
+        # Stop stray standby BEFORE prewarm/probes — dual uvicorn pegs small VPS CPUs.
+        try:
+            if nodes_mod.is_master(_load_store()):
+                ops.heal_panel_upstream()
+        except Exception as exc:  # noqa: BLE001
+            print(f"[l2x] boot heal: {exc}", flush=True)
+        # Standby slot with hot-standby OFF: skip heavy boot; heal stops this unit.
+        try:
+            if not ops.panel_hot_standby_enabled():
+                cg = Path("/proc/self/cgroup").read_text(encoding="utf-8")
+                active = ops.active_panel_unit()  # l2xpanel | l2xpanel-next
+                if f"{active}.service" not in cg:
+                    print(f"[l2x] standby idle (hot_standby off, active={active})", flush=True)
+                    return
+        except Exception:
+            pass
         # Finish subscription cache warm BEFORE probes/agent storms compete for the GIL.
         try:
             _prewarm_sub_cache()

@@ -543,9 +543,9 @@ def sub_health_settings(store: dict) -> dict:
     except (TypeError, ValueError):
         max_loss = 20.0
     try:
-        probe_sec = int(sub.get("ob_probe_sec") if sub.get("ob_probe_sec") not in (None, "") else 60)
+        probe_sec = int(sub.get("ob_probe_sec") if sub.get("ob_probe_sec") not in (None, "") else 300)
     except (TypeError, ValueError):
-        probe_sec = 60
+        probe_sec = 300
     return {
         "hide_unhealthy": bool(sub.get("hide_unhealthy", True)),
         "max_loss_pct": max(0.0, min(100.0, max_loss)),
