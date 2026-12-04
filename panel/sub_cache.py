@@ -74,32 +74,57 @@ def clear_memory() -> None:
         _MEM_BYTES = 0
 
 
+def _as_float(v: Any) -> float | None:
+    if v is None or v == "":
+        return None
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
 def health_stamp(store: dict) -> str:
-    """Cheap fingerprint of node/outbound health that affects hide_unhealthy filtering."""
+    """Fingerprint of *subscription visibility*, not raw probe floats.
+
+    Outbound ``last_test.loss_pct`` flutters every probe (e.g. 6.2→5.9) while the
+    node stays under ``max_loss_pct``. Embedding the raw loss in the cache key
+    forced a full /sub rebuild on every Happ refresh. Only the hide/show class
+    (and settings thresholds) belong in the key.
+    """
     parts: list[str] = []
     sub = (store.get("settings") or {}).get("sub") or {}
-    parts.append(f"hide={1 if sub.get('hide_unhealthy', True) else 0}")
-    parts.append(f"loss={sub.get('max_loss_pct', 20)}")
+    hide = bool(sub.get("hide_unhealthy", True))
+    try:
+        max_loss = float(sub.get("max_loss_pct") if sub.get("max_loss_pct") not in (None, "") else 20)
+    except (TypeError, ValueError):
+        max_loss = 20.0
+    parts.append(f"hide={1 if hide else 0}")
+    parts.append(f"loss={max_loss:g}")
     for n in store.get("nodes") or []:
         if not isinstance(n, dict):
             continue
         nid = str(n.get("id") or n.get("name") or "")[:36]
-        parts.append(
-            f"n:{nid}:{1 if n.get('enabled', True) else 0}:"
-            f"{1 if n.get('last_ok') else 0}:{1 if n.get('online') is False else 0}:"
-            f"{1 if n.get('reverse_ok') is False else 0}"
+        enabled = bool(n.get("enabled", True))
+        unhealthy = (
+            (not n.get("last_ok"))
+            or (n.get("online") is False)
+            or (n.get("reverse_ok") is False)
         )
+        # 1 = may appear in sub body when hide_unhealthy applies
+        vis = 1 if enabled and not (hide and unhealthy) else 0
+        parts.append(f"n:{nid}:{vis}")
     for o in store.get("outbounds_custom") or []:
         if not isinstance(o, dict):
             continue
         tag = str(o.get("tag") or "")
+        enabled = bool(o.get("enabled", True))
+        in_sub = bool(o.get("in_sub", True))
         lt = o.get("last_test") if isinstance(o.get("last_test"), dict) else {}
         ok = lt.get("ok")
-        loss = lt.get("loss_pct") if lt.get("loss_pct") is not None else lt.get("loss")
-        parts.append(
-            f"o:{tag}:{1 if o.get('enabled', True) else 0}:"
-            f"{1 if o.get('in_sub', True) else 0}:{ok}:{loss}"
-        )
+        loss_f = _as_float(lt.get("loss_pct") if lt.get("loss_pct") is not None else lt.get("loss"))
+        unhealthy = (ok is False) or (loss_f is not None and loss_f > max_loss)
+        vis = 1 if enabled and in_sub and not (hide and unhealthy) else 0
+        parts.append(f"o:{tag}:{vis}")
     return hashlib.sha1("|".join(parts).encode()).hexdigest()[:16]
 
 

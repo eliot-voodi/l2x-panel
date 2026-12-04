@@ -3412,10 +3412,13 @@ def _sub_response(request: Request, token: str) -> Response:
             body_l = base64.b64encode(body_l.encode()).decode()
         return body_l, "text/plain; charset=utf-8"
 
+    cache_hit = False
     try:
-        body, media_type, _hit = sub_cache.get_or_build(DATA, cache_key, _build_body)
+        body, media_type, cache_hit = sub_cache.get_or_build(DATA, cache_key, _build_body)
     except Exception:
         body, media_type = _build_body()
+        cache_hit = False
+    headers["x-sub-cache"] = "hit" if cache_hit else "miss"
     if fmt == "clash":
         headers["content-disposition"] = f'attachment; filename="{filename}.yaml"'
         return Response(body, media_type=media_type, headers=headers)
