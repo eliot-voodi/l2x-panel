@@ -60,9 +60,51 @@ def standby_panel_unit() -> str:
 
 
 def _panel_health(port: int, timeout: float = 2.0) -> bool:
+    """HTTP /health probe. Inside uvicorn use curl — urllib self-calls deadlock single workers."""
+    in_panel = False
+    try:
+        cg = Path("/proc/self/cgroup").read_text(encoding="utf-8")
+        in_panel = "l2xpanel.service" in cg or "l2xpanel-next.service" in cg
+    except OSError:
+        pass
+    if in_panel:
+        to = max(1, int(timeout))
+        r = _run(
+            [
+                "curl", "-sS", "-o", "/dev/null", "-w", "%{http_code}",
+                "-m", str(to),
+                f"http://127.0.0.1:{port}/health",
+            ],
+            timeout=to + 3,
+        )
+        return (r.get("stdout") or "").strip() == "200"
     try:
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=timeout) as resp:
             return 200 <= int(getattr(resp, "status", 200) or 200) < 500
+    except Exception:
+        return False
+
+
+def panel_hot_standby_enabled() -> bool:
+    """Hot-standby (both slots always up) needs ~1GB+ free RAM; default OFF on small VPS.
+
+    Override with ``/etc/l2xpanel/hot_standby`` = 1/0. Auto: MemAvailable >= 900 MiB.
+    """
+    try:
+        flag = Path("/etc/l2xpanel/hot_standby").read_text(encoding="utf-8").strip().lower()
+        if flag in ("1", "true", "yes", "on"):
+            return True
+        if flag in ("0", "false", "no", "off"):
+            return False
+    except OSError:
+        pass
+    try:
+        avail = 0
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+            if line.startswith("MemAvailable:"):
+                avail = int(line.split()[1])  # KiB
+                break
+        return avail >= 900 * 1024
     except Exception:
         return False
 
@@ -89,22 +131,40 @@ def ensure_standby_panel() -> dict:
     }
 
 
+def stop_standby_panel() -> dict:
+    """Stop inactive slot to free RAM (default on low-memory hosts)."""
+    unit = standby_panel_unit()
+    r = _run(["systemctl", "stop", unit], 30)
+    _run(["systemctl", "disable", unit], 15)
+    return {"ok": bool(r.get("ok")), "unit": unit}
+
+
 def safe_restart_panel_unit(unit: str | None = None) -> dict:
     """Restart a panel slot without exposing ERR_CONNECTION_RESET.
 
-    Ensures standby is up (nginx backup), then restarts ``unit`` and waits for /health.
-    If the restarted unit was primary and never comes back, flip nginx to standby.
+    With hot-standby: keep both slots. Otherwise briefly start standby for the
+    restart window, then stop it again (2GB hosts cannot run two uvicorn forever).
     """
     unit = (unit or active_panel_unit()).strip() or active_panel_unit()
     primary = active_panel_unit()
-    standby = ensure_standby_panel()
-    if unit == primary and not standby.get("ok"):
-        return {"ok": False, "error": f"standby not ready: {standby.get('error')}", "standby": standby}
+    hot = panel_hot_standby_enabled()
+    standby: dict = {"ok": False, "skipped": True}
+    if hot:
+        standby = ensure_standby_panel()
+        if unit == primary and not standby.get("ok"):
+            return {"ok": False, "error": f"standby not ready: {standby.get('error')}", "standby": standby}
+    else:
+        # Low-RAM: never spawn the second uvicorn just for a restart window.
+        try:
+            stop_standby_panel()
+        except Exception:
+            pass
 
     try:
         import front as front_mod
         addr = _SLOT_META[active_panel_slot()]["addr"]
-        if front_mod.ensure_panel_upstream_conf(addr):
+        # Temporarily register backup if standby came up
+        if front_mod.ensure_panel_upstream_conf(addr, force_backup=bool(hot and standby.get("ok"))):
             _run(["nginx", "-t"], 10)
             _run(["systemctl", "reload", "nginx"], 15)
     except Exception as exc:
@@ -118,6 +178,15 @@ def safe_restart_panel_unit(unit: str | None = None) -> dict:
     deadline = time.time() + 40
     while time.time() < deadline:
         if _panel_health(port):
+            if not hot:
+                try:
+                    stop_standby_panel()
+                    import front as front_mod
+                    front_mod.ensure_panel_upstream_conf(_SLOT_META[active_panel_slot()]["addr"])
+                    _run(["nginx", "-t"], 10)
+                    _run(["systemctl", "reload", "nginx"], 15)
+                except Exception:
+                    pass
             return {"ok": True, "unit": unit, "port": port, "standby": standby}
         time.sleep(0.5)
 
@@ -140,21 +209,58 @@ def safe_restart_panel_unit(unit: str | None = None) -> dict:
     return {"ok": False, "error": f"{unit} /health timeout", "standby": standby}
 
 
+_HEAL_PRIMARY_FAILS = 0
+_HEAL_LAST_RESTART = 0.0
+
+
 def heal_panel_upstream() -> dict | None:
-    """If primary /health is down but standby is up, flip nginx to standby. Else None."""
+    """If primary /health is down but standby is up, flip nginx to standby. Else None.
+
+    On low-RAM hosts hot-standby stays OFF — never auto-start the inactive slot and
+    never flip nginx to a dead :8091. Brief /health timeouts under agent load must
+    not restart the only panel process (that caused 502 loops on 2GB VPS).
+    """
+    global _HEAL_PRIMARY_FAILS, _HEAL_LAST_RESTART
     primary_slot = active_panel_slot()
     primary = _SLOT_META[primary_slot]
     standby_slot = standby_panel_slot()
     standby = _SLOT_META[standby_slot]
-    if _panel_health(int(primary["port"])):
+    hot = panel_hot_standby_enabled()
+    if not hot:
+        # Single-slot: no in-process /health probes, flip, or systemctl restart (watchdog
+        # load + self-HTTP checks were wedging uvicorn on 2GB hosts). Keep nginx pinned.
+        _HEAL_PRIMARY_FAILS = 0
+        try:
+            st = _run(["systemctl", "is-active", standby["unit"]], 5)
+            if (st.get("stdout") or "").strip() in ("active", "activating"):
+                stop_standby_panel()
+        except Exception:
+            pass
+        try:
+            import front as front_mod
+            front_mod.ensure_panel_upstream_conf(primary["addr"])
+            if PANEL_SLOT_FILE.read_text(encoding="utf-8").strip() != primary_slot:
+                PANEL_SLOT_FILE.write_text(primary_slot + "\n", encoding="utf-8")
+        except Exception:
+            pass
+        return None
+
+    # Generous timeout: panel may be busy with agent/report storms
+    primary_up = _panel_health(int(primary["port"]), timeout=5.0)
+    standby_up = _panel_health(int(standby["port"]), timeout=2.0)
+    if primary_up:
+        _HEAL_PRIMARY_FAILS = 0
         try:
             ensure_standby_panel()
         except Exception:
             pass
         return None
-    if not _panel_health(int(standby["port"])):
+
+    _HEAL_PRIMARY_FAILS += 1
+
+    if not standby_up:
         ensure_standby_panel()
-        if not _panel_health(int(standby["port"])):
+        if not _panel_health(int(standby["port"]), timeout=5.0):
             return {"ok": False, "error": "primary and standby /health down"}
     try:
         import front as front_mod

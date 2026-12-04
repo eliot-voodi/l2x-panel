@@ -373,6 +373,13 @@ def _normalize_store(data: dict) -> bool:
     xray._ensure_section(data, "dns", xray.default_dns())
     _ensure_settings(data)
     dirty = _purge_legacy_l2tp(data) or dirty
+    # Drop empty/corrupt custom outbounds ({} without tag → KeyError on dashboard/groups)
+    customs = data.get("outbounds_custom")
+    if isinstance(customs, list):
+        cleaned = [o for o in customs if isinstance(o, dict) and str(o.get("tag") or "").strip()]
+        if len(cleaned) != len(customs):
+            data["outbounds_custom"] = cleaned
+            dirty = True
     for c in data["clients"]:
         xray.ensure_client(c)
         if not c.get("sub_token"):
@@ -585,7 +592,13 @@ def mutate(*, history_section: str = "", history_note: str = "", edit_core_id: s
                 section=history_section or ("cores" if core is not None else ""),
                 note=note,
             )
-        _save_store(store, kind="mutate")
+            _save_store(store, kind="mutate")
+        else:
+            # No-op mutate (e.g. agent/pull 400 on Direct nodes) — do NOT rewrite
+            # multi-MB store.json; that was GIL-starving the panel on 2GB hosts.
+            global _STORE_MEM, _STORE_MEM_GEN
+            _STORE_MEM = store
+            _STORE_MEM_GEN += 1
 
 
 def _config_store(request: Request) -> dict:
@@ -983,6 +996,27 @@ def _agent_token_ok(ns: dict, got: str | None) -> bool:
 app = FastAPI(title=APP_NAME_DEFAULT, docs_url=None, redoc_url=None, openapi_url=None)
 
 
+class LoadShedMiddleware:
+    """Emergency shed for agent/DoH storms on small VPS (env L2XPANEL_LOAD_SHED=1).
+
+    Returns 204 quickly so nginx/clients back off while the admin UI stays up.
+    """
+
+    def __init__(self, inner):
+        self.inner = inner
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and (os.environ.get("L2XPANEL_LOAD_SHED") or "").strip() in (
+            "1", "true", "yes", "on",
+        ):
+            path = scope.get("path") or "/"
+            if path.startswith("/agent/") or path.startswith("/doh/"):
+                resp = Response(status_code=204)
+                await resp(scope, receive, send)
+                return
+        await self.inner(scope, receive, send)
+
+
 class BasePathMiddleware:
     """Serve the panel under a secret prefix; public sub/API paths stay reachable."""
 
@@ -1151,7 +1185,8 @@ class CsrfMiddleware:
         await self.inner(scope, replay, send)
 
 
-# Innermost → outermost: Csrf → Session → BasePath
+# Innermost → outermost: Csrf → Session → LoadShed → BasePath
+# LoadShed sits inside BasePath so paths are already stripped (/agent, /doh).
 _COOKIE_INSECURE = os.environ.get("L2XPANEL_COOKIE_INSECURE", "").strip() in ("1", "true", "yes")
 app.add_middleware(CsrfMiddleware)
 app.add_middleware(
@@ -1161,6 +1196,7 @@ app.add_middleware(
     same_site="lax",
     https_only=not _COOKIE_INSECURE,
 )
+app.add_middleware(LoadShedMiddleware)
 app.add_middleware(BasePathMiddleware)
 templates = Jinja2Templates(directory=str(ROOT / "ui"))
 
@@ -1443,7 +1479,7 @@ def _allowed_outbounds(store: dict) -> set[str]:
 
 # ================================================================ background workers
 
-WATCHDOG_INTERVAL = int(os.environ.get("L2XPANEL_WATCHDOG_SEC", "20"))
+WATCHDOG_INTERVAL = int(os.environ.get("L2XPANEL_WATCHDOG_SEC", "45"))
 # Direct agents count traffic + kick locally more often, then sync to master.
 DIRECT_AGENT_INTERVAL = int(os.environ.get("L2XPANEL_DIRECT_AGENT_SEC", "5"))
 # ss-based :443 per-IP prune; conntrack/connlimit alone leaks under reconnect storms.
@@ -1943,6 +1979,9 @@ def _expiry_warnings(store: dict) -> None:
 _LAST_QUOTA_DIRECT_PUSH = 0.0
 _LAST_QUOTA_PUSH_HAD_FAIL = False
 _LAST_TRAFFIC_DIRECT_PUSH = 0.0
+_AGENT_CLIENTS_REV: dict[str, str] = {}
+_AGENT_CLIENTS_REV_AT: dict[str, float] = {}
+
 # Agent-side: revision of the last clients payload pulled from master (change detection)
 _PULLED_CLIENTS_REV = ""
 _DIRECT_SYNC_LOCK = threading.Lock()
@@ -2160,17 +2199,31 @@ def _watchdog_cycle() -> None:
     # Dual-slot HA: if this process's upstream peer is down, nginx already has backup;
     # if *we* are healthy but primary slot file points at a dead peer, flip permanently.
     try:
-        if nodes_mod.is_master(_load_store()):
+        if nodes_mod.is_master(_load_store()) and ops.panel_hot_standby_enabled():
             ops.heal_panel_upstream()
     except Exception:
         pass
     need_apply = False
+    # Stats API / xray apply MUST stay outside STORE_LOCK — holding the lock during
+    # query_online/query_stats (up to 15s) freezes every /agent/report on the event loop → /health 504.
+    online: dict = {}
+    stats_snap: dict = {}
+    try:
+        online = xray.query_online()
+    except Exception:
+        online = {}
+    try:
+        stats_snap = xray.query_stats("") or {}
+    except Exception:
+        stats_snap = {}
+    events: list[dict] = []
+    limited_now = False
+    store: dict = {}
     with STORE_LOCK:
         store = _load_store()
-        events: list[dict] = []
-        # traffic + quotas
+        # traffic + quotas (stats prefetched outside lock)
         try:
-            xray.harvest_traffic(store)
+            xray.harvest_traffic(store, stats=stats_snap)
             OB_STATS.update(_ob_totals(store))
         except Exception:
             pass
@@ -2178,8 +2231,6 @@ def _watchdog_cycle() -> None:
         if xray.enforce_quotas(store):
             need_apply = True
         events.extend(store.pop("_events", []))
-        # 3) online + IP limit
-        online = xray.query_online()
         ONLINE = xray.update_online(store, online)
         ban_min = _int(store["settings"]["iplimit"].get("ban_minutes"), 30)
         for b in xray.enforce_ip_limits(store, ONLINE, ban_min):
@@ -2199,9 +2250,12 @@ def _watchdog_cycle() -> None:
         if STORE_OK:
             # Throttled disk flush — was rewriting full store (+PG) every 20s → high CPU/RAM
             _save_store(store, kind="traffic")
-        if need_apply and STORE_OK:
-            # Hot-remove users from local Xray (no full restart when possible)
+    if need_apply and STORE_OK:
+        try:
+            # Outside lock (same rule as login/UI apply paths)
             _apply_xray(store, clients_only=True)
+        except Exception:
+            pass
     if STORE_OK:
         _expiry_warnings(store)
         _notify_events(events)
@@ -3168,10 +3222,19 @@ def _sub_response(request: Request, token: str) -> Response:
     fmt = (request.query_params.get("format") or "").lower()
     ua = (request.headers.get("user-agent") or "").lower()
     accept = (request.headers.get("accept") or "").lower()
+    # Classic clients that expect URI-list / Clash / Sing-box — never force heavy Xray JSON.
+    _classic_link_ua = (
+        "v2ray", "v2box", "streisand", "shadowrocket", "quantumult", "surge", "loon",
+        "hiddify", "napsternet", "pharos", "fair", "oneclick", "foil", "npv",
+        "go-http-client", "curl/", "wget/", "python-requests", "axios",
+    )
     if not fmt:
+        # Browser HTML page FIRST — Custom JSON cores must not turn the web page into a 1MB JSON dump.
+        if "text/html" in accept and s.get("show_page", True) and "mozilla" in ua:
+            fmt = "html"
         # Clash/Mihomo family (YAML). Prefer this over json_default — Xray JSON profiles
         # are for Happ; Mihomo cannot load them and converters often drop VLESS encryption.
-        if (
+        elif (
             "clash" in ua
             or "mihomo" in ua
             or "stash" in ua
@@ -3191,17 +3254,16 @@ def _sub_response(request: Request, token: str) -> Response:
         elif "happ" in ua:
             # Happ expects full Xray JSON profiles (Ascella / Custom JSON)
             fmt = "json"
-        elif xray.client_prefers_json_sub(store, client):
-            fmt = "json"
-        elif bool(s.get("json_default")) and not any(
-            x in ua for x in ("go-http-client", "curl/", "wget/", "python-requests", "axios")
-        ):
-            # json_default is for human/VPN apps — not generic HTTP clients / converters
-            fmt = "json"
         elif "text/yaml" in accept or "application/yaml" in accept:
             fmt = "clash"
-        elif "text/html" in accept and s.get("show_page", True) and "mozilla" in ua:
-            fmt = "html"
+        elif any(x in ua for x in _classic_link_ua):
+            # v2rayNG / converters → base64 URI list (fast). Custom JSON is Happ-only.
+            fmt = "base64"
+        elif xray.client_prefers_json_sub(store, client):
+            fmt = "json"
+        elif bool(s.get("json_default")):
+            # json_default is for human/VPN apps without a known classic UA
+            fmt = "json"
     eps = xray.client_endpoints(store, client, s.get("domain") or None)
     if fmt == "html":
         links = [P.endpoint_to_link(e) for e in eps]
@@ -3420,7 +3482,7 @@ def _health_detail_authorized(request: Request) -> bool:
 
 
 @app.get("/health")
-def health(request: Request):
+async def health(request: Request):
     # Public surface is minimal; version/role/xray only with agent Bearer or session
     out = {"status": "ok" if STORE_OK else "degraded"}
     if not STORE_OK:
@@ -3597,7 +3659,12 @@ def _outbound_usage(store: dict) -> dict:
     max_loss = xray.sub_health_settings(store).get("max_loss_pct")
     kinds: dict[str, tuple[str, str]] = {"direct": ("system", "active")}
     for o in store.get("outbounds_custom") or []:
-        kinds[o["tag"]] = (
+        if not isinstance(o, dict):
+            continue
+        tag = str(o.get("tag") or "").strip()
+        if not tag:
+            continue
+        kinds[tag] = (
             o.get("kind") or "custom",
             xray.custom_outbound_status(o, max_loss_pct=max_loss),
         )
@@ -5625,13 +5692,18 @@ def outbounds_page(request: Request):
     hide_unhealthy = health_cfg["hide_unhealthy"]
     max_loss = health_cfg["max_loss_pct"]
     for o in store["outbounds_custom"]:
+        if not isinstance(o, dict):
+            continue
+        tag = str(o.get("tag") or "").strip()
+        if not tag:
+            continue
         status = xray.custom_outbound_status(o, max_loss_pct=max_loss)
         in_sub = bool(o.get("in_sub", True))
         live = status == "connected" or not hide_unhealthy
         cfg = o.get("config") or {}
         rows.append({
-            "tag": o["tag"], "kind": o.get("kind") or "custom",
-            "label": xray.outbound_label(store, o["tag"]),
+            "tag": tag, "kind": o.get("kind") or "custom",
+            "label": xray.outbound_label(store, tag),
             "enabled": o.get("enabled", True), "status": status,
             "info": o.get("info") or cfg.get("protocol"),
             "via": _outbound_via(cfg),
@@ -5643,8 +5715,15 @@ def outbounds_page(request: Request):
         tr = ot.get(r["tag"]) or {}
         r["up"], r["down"] = int(tr.get("up") or 0), int(tr.get("down") or 0)
         r.setdefault("via", "")
-    custom = {o["tag"]: {"config": o.get("config") or {}, "remark": o.get("remark") or "", "country": o.get("country") or ""}
-              for o in store["outbounds_custom"]}
+    custom = {
+        str(o.get("tag") or "").strip(): {
+            "config": o.get("config") or {},
+            "remark": o.get("remark") or "",
+            "country": o.get("country") or "",
+        }
+        for o in store["outbounds_custom"]
+        if isinstance(o, dict) and o.get("tag")
+    }
     nxt = _safe_next(request.query_params.get("next"), _core_editor_back(request, "outbounds") or "")
     return page(request, "outbounds.html", active="cores", items=rows, nord_countries=[], custom=custom,
                 dialer_tags=[r["tag"] for r in rows], ss_methods=P.SS_METHODS, fingerprints=P.FINGERPRINTS,
@@ -6210,7 +6289,11 @@ async def balancers_save(key: str, request: Request):
         raw_fb = str(form.get("fallback") or "direct").strip()
         b["fallback"] = "none" if raw_fb.lower() in ("none", "-", "off") else (raw_fb or "direct")
         members = [str(x) for x in form.getlist("members")]
-        all_custom = {o["tag"] for o in store.get("outbounds_custom") or [] if o.get("enabled", True) and o.get("tag")}
+        all_custom = {
+            str(o.get("tag") or "").strip()
+            for o in store.get("outbounds_custom") or []
+            if isinstance(o, dict) and o.get("enabled", True) and o.get("tag")
+        }
         all_auto = all_custom
         # [] = auto pool (enabled customs).
         if not members or set(members) == all_auto:
@@ -7355,7 +7438,10 @@ async def doh_dns_query(token: str, request: Request):
                 query = body
             else:
                 return Response("unsupported content-type", status_code=415)
-        answer = doh_mod.resolve_wire(
+        # UDP resolve is blocking — never run it on the asyncio loop (DoH storms
+        # otherwise serialize and starve /health + panel UI on a single worker).
+        answer = await asyncio.to_thread(
+            doh_mod.resolve_wire,
             query,
             upstream=str(cfg.get("upstream") or "127.0.0.1"),
             port=int(cfg.get("upstream_port") or doh_mod.PIHOLE_DNS_HOST_PORT),
@@ -11515,7 +11601,9 @@ def nodes_sync_all(request: Request):
 
 def _agent_rate_ok(request: Request, bucket: str) -> JSONResponse | None:
     ip = _client_ip(request)
-    if not sec.AGENT_LIMITER.allow(f"{bucket}:{ip}", limit=90, window_sec=60):
+    # Multi-node report storms GIL-starve a single uvicorn on 2GB hosts.
+    lim = 12 if bucket == "report" else 60
+    if not sec.AGENT_LIMITER.allow(f"{bucket}:{ip}", limit=lim, window_sec=60):
         return JSONResponse({"ok": False, "error": "rate limited"}, status_code=429)
     return None
 
@@ -12328,7 +12416,6 @@ async def agent_report(request: Request):
     client state to other Direct nodes in near real-time.
     """
     global ONLINE, _LAST_TRAFFIC_DIRECT_PUSH
-    store = _load_store()
     try:
         body = await request.json()
     except ValueError:
@@ -12340,83 +12427,85 @@ async def agent_report(request: Request):
     token = auth.removeprefix("Bearer ").strip() if auth.startswith("Bearer ") else ""
     if err := _agent_rate_ok(request, "report"):
         return err
-    if not nodes_mod.is_master(store):
-        return JSONResponse({"ok": False, "error": "not master"}, status_code=403)
-    if not node_id or not token:
-        return JSONResponse({"ok": False, "error": "unauthorized"}, status_code=401)
     sent_rev = str(body.get("clients_rev") or "").strip()
-    err_code, err_msg = 0, ""
-    changed = False
-    quota_hit = False
-    access: dict[str, bool] = {}
-    blocked: list[str] = []
-    node_snap: dict | None = None
-    with mutate() as st:
-        node = next((n for n in nodes_mod.ensure_list(st) if n.get("id") == node_id), None)
-        if not node or not node.get("enabled", True):
-            err_code, err_msg = 404, "unknown node"
-        elif not sec.any_token_eq(token, [node.get("token") or ""]):
-            err_code, err_msg = 401, "unauthorized"
-        elif not nodes_mod.uses_direct_connect(node):
-            err_code, err_msg = 400, "direct_connect disabled"
-        else:
-            changed = nodes_mod.apply_agent_traffic_report(
-                st, node,
-                body.get("traffic") if isinstance(body.get("traffic"), dict) else {},
-                body.get("online") if isinstance(body.get("online"), dict) else {},
-            )
-            node["last_ok"] = True
-            node["last_seen"] = nodes_mod.now_iso()
-            # Refresh online immediately from agent report (email~node_* → UI)
-            try:
-                ONLINE = xray.update_online(st, xray.query_online())
-            except Exception:
-                pass
-            st["_events"] = []
-            if xray.enforce_quotas(st):
-                quota_hit = True
-                try:
-                    _apply_xray(st, clients_only=True)
-                except Exception:
-                    pass
-            access = _clients_access_map(st)
-            blocked = [email for email, ok in access.items() if not ok]
-            node_snap = dict(node)
-    if err_code:
-        return JSONResponse({"ok": False, "error": err_msg}, status_code=err_code)
-    # Agent-initiated pull: return authoritative clients/groups + revision so the
-    # node applies the latest user data itself (no admin action, no full sync).
-    out = {
-        "ok": True,
-        "changed": bool(changed),
-        "quota_enforced": bool(quota_hit),
-        "access": access,
-        "blocked": blocked,
-    }
-    try:
-        st2 = _load_store()
-        node2 = next((n for n in nodes_mod.ensure_list(st2) if n.get("id") == node_id), None)
-        if node2 is not None:
-            cpayload = nodes_mod.build_clients_sync_payload(st2, node2)
-            rev = nodes_mod.clients_payload_rev(cpayload)
-            out["clients_rev"] = rev
-            if rev != sent_rev:
-                # Only ship the list when it actually changed since the agent's last pull
-                out["clients"] = cpayload.get("clients") or []
-                out["groups"] = cpayload.get("groups") or []
-                out["direct_connect"] = cpayload.get("direct_connect")
-                out["direct_connect_tag"] = cpayload.get("direct_connect_tag")
-                out["mirror"] = cpayload.get("mirror")
-    except Exception:
-        pass
-    # Keep legacy instant push only on quota (belt-and-suspenders); routine traffic
-    # convergence now rides the pull response above.
-    try:
-        if quota_hit:
-            _push_direct_nodes_clients(_load_store(), reason="quota-fanout", exclude_ids={node_id})
-    except Exception:
-        pass
-    return out
+    traffic = body.get("traffic") if isinstance(body.get("traffic"), dict) else {}
+    online_body = body.get("online") if isinstance(body.get("online"), dict) else {}
+
+    def _process() -> dict:
+        """Ultra-light merge: last_seen + traffic only.
+
+        Must NOT use mutate() — that runs shist.canonical_state + full _save_store on
+        every call and GIL-starves /health under multi-node report storms (2GB VPS).
+        """
+        store = _load_store()
+        if not nodes_mod.is_master(store):
+            return {"http": 403, "error": "not master"}
+        if not node_id or not token:
+            return {"http": 401, "error": "unauthorized"}
+        err_code, err_msg = 0, ""
+        changed = False
+        with STORE_LOCK:
+            if not STORE_OK:
+                return {"http": 503, "error": "store read-only"}
+            st = _load_store()
+            node = next((n for n in nodes_mod.ensure_list(st) if n.get("id") == node_id), None)
+            if not node or not node.get("enabled", True):
+                err_code, err_msg = 404, "unknown node"
+            elif not sec.any_token_eq(token, [node.get("token") or ""]):
+                err_code, err_msg = 401, "unauthorized"
+            elif not nodes_mod.uses_direct_connect(node):
+                err_code, err_msg = 400, "direct_connect disabled"
+            else:
+                changed = nodes_mod.apply_agent_traffic_report(st, node, traffic, online_body)
+                node["last_ok"] = True
+                node["last_seen"] = nodes_mod.now_iso()
+                # RAM only — watchdog flushes traffic to disk. Per-report save
+                # serialized the event loop under multi-node storms.
+                global _STORE_MEM, _STORE_MEM_GEN
+                _STORE_MEM = st
+                _STORE_MEM_GEN += 1
+        if err_code:
+            return {"http": err_code, "error": err_msg}
+        out: dict = {
+            "ok": True,
+            "changed": bool(changed),
+            "quota_enforced": False,
+            "access": {},
+            "blocked": [],
+        }
+        cached = str(_AGENT_CLIENTS_REV.get(node_id) or "").strip()
+        if sent_rev and cached and sent_rev == cached:
+            out["clients_rev"] = cached
+            return out
+        # Rebuild clients payload at most once per node per 30s
+        now = time.time()
+        last = float(_AGENT_CLIENTS_REV_AT.get(node_id) or 0)
+        if cached and (now - last) < 30:
+            out["clients_rev"] = cached
+            return out
+        try:
+            st2 = _load_store()
+            node2 = next((n for n in nodes_mod.ensure_list(st2) if n.get("id") == node_id), None)
+            if node2 is not None:
+                cpayload = nodes_mod.build_clients_sync_payload(st2, node2)
+                rev = nodes_mod.clients_payload_rev(cpayload)
+                _AGENT_CLIENTS_REV[node_id] = rev
+                _AGENT_CLIENTS_REV_AT[node_id] = now
+                out["clients_rev"] = rev
+                if rev != sent_rev:
+                    out["clients"] = cpayload.get("clients") or []
+                    out["groups"] = cpayload.get("groups") or []
+                    out["direct_connect"] = cpayload.get("direct_connect")
+                    out["direct_connect_tag"] = cpayload.get("direct_connect_tag")
+                    out["mirror"] = cpayload.get("mirror")
+        except Exception:
+            pass
+        return out
+
+    result = await asyncio.to_thread(_process)
+    if result.get("http"):
+        return JSONResponse({"ok": False, "error": result.get("error")}, status_code=int(result["http"]))
+    return result
 
 
 
@@ -12472,6 +12561,13 @@ async def agent_pull(request: Request):
     xray_upd = ""
     agent_ver = str(body.get("version") or "")
     master_ver = panel_version()
+    # Fast reject Direct/unknown nodes WITHOUT mutate()/canonical_state/full save —
+    # those no-op pulls were rewriting store.json dozens of times/min (panel wedge).
+    _pre = next((n for n in nodes_mod.ensure_list(store) if n.get("id") == node_id), None)
+    if not _pre or not _pre.get("enabled", True):
+        return JSONResponse({"ok": False, "error": "unknown node"}, status_code=404)
+    if not _pre.get("nat"):
+        return JSONResponse({"ok": False, "error": "node is not NAT mode"}, status_code=400)
     with mutate() as st:
         node = next((n for n in nodes_mod.ensure_list(st) if n.get("id") == node_id), None)
         if not node or not node.get("enabled", True):

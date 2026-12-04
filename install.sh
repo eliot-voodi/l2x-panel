@@ -379,14 +379,32 @@ ensure_slot_layout() {
   fi
 }
 
+hot_standby_wanted() {
+  # Dual uvicorn ≈ 1GB; default OFF on small VPS. Flag /etc/l2xpanel/hot_standby=1 forces ON.
+  local flag avail
+  flag=$(tr -d '[:space:]' </etc/l2xpanel/hot_standby 2>/dev/null || true)
+  case "$flag" in
+    1|true|yes|on) return 0 ;;
+    0|false|no|off) return 1 ;;
+  esac
+  avail=$(awk '/MemAvailable:/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)
+  [ "${avail:-0}" -ge 921600 ]  # 900 MiB in KiB
+}
+
 enable_active_unit() {
-  # Enable BOTH slots on boot: primary serves traffic, inactive is hot-standby for
-  # nginx backup (avoids ERR_CONNECTION_RESET when primary restarts).
+  # Enable primary always. Hot-standby (second slot on boot) only when RAM allows —
+  # otherwise two ~500MB uvicorn processes thrash a 2GB host and neither works.
   local on off
   on=$(active_unit)
   off=$(inactive_unit)
   systemctl enable "$on" 2>/dev/null || true
-  systemctl enable "$off" 2>/dev/null || true
+  if hot_standby_wanted; then
+    systemctl enable "$off" 2>/dev/null || true
+  else
+    systemctl disable "$off" 2>/dev/null || true
+    mkdir -p "$ETC_DIR"
+    printf '0\n' >"$ETC_DIR/hot_standby"
+  fi
 }
 
 snapshot_panel() {
@@ -649,8 +667,7 @@ wait_panel() {
 
 write_panel_upstream() {
   # Named nginx upstream used by front configs (dual-slot cutover flips only this file).
-  # Always include the other slot as ``backup`` so a restart of the primary does not
-  # surface ERR_CONNECTION_RESET to browsers (proxy_next_upstream retries backup).
+  # With hot-standby: primary + backup. On low-RAM: single primary (avoids OOM).
   local addr=${1:-$PANEL_LIVE_ADDR} standby
   if [ "$addr" = "$PANEL_NEXT_ADDR" ]; then
     standby=$PANEL_LIVE_ADDR
@@ -658,7 +675,8 @@ write_panel_upstream() {
     standby=$PANEL_NEXT_ADDR
   fi
   mkdir -p "$(dirname "$PANEL_UPSTREAM_CONF")" "$ETC_DIR"
-  cat >"$PANEL_UPSTREAM_CONF" <<EOF
+  if hot_standby_wanted; then
+    cat >"$PANEL_UPSTREAM_CONF" <<EOF
 # managed by l2x-panel — generated, edits are overwritten
 upstream l2x_panel_backend {
     server ${addr} max_fails=1 fail_timeout=3s;
@@ -666,6 +684,15 @@ upstream l2x_panel_backend {
     keepalive 32;
 }
 EOF
+  else
+    cat >"$PANEL_UPSTREAM_CONF" <<EOF
+# managed by l2x-panel — single active slot (low-RAM)
+upstream l2x_panel_backend {
+    server ${addr};
+    keepalive 32;
+}
+EOF
+  fi
   printf '%s\n' "$addr" >"$PANEL_UPSTREAM_STATE"
 }
 
@@ -755,12 +782,16 @@ cutover_blue_green() {
     die "nginx reload на новый слот не удался"
   fi
 
-  step "Старый слот $old_unit остаётся hot-standby (nginx backup)"
-  # Do NOT stop old_unit — it backs the new primary during restarts / brief crashes.
-  # prepare/cutover for the *next* update stops the inactive unit before replacing code.
   write_panel_slot "$new_slot"
   enable_active_unit
-  systemctl start "$old_unit" 2>/dev/null || true
+  if hot_standby_wanted; then
+    step "Старый слот $old_unit остаётся hot-standby (nginx backup)"
+    systemctl start "$old_unit" 2>/dev/null || true
+  else
+    step "Остановка старого слота $old_unit (low-RAM: один процесс панели)"
+    systemctl stop "$old_unit" 2>/dev/null || true
+    systemctl disable "$old_unit" 2>/dev/null || true
+  fi
 
   # Prove the new slot still answers after ownership flip (same process — should be instant).
   if ! wait_panel_health_port "$new_port" 15; then

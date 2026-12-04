@@ -782,7 +782,10 @@ def balancer_member_tags(store: dict, balancer: dict, *, healthy_only: bool = Fa
     if not members:
         pool_list = balancer_auto_pool(store)
     else:
-        custom = {o["tag"] for o in store.get("outbounds_custom") or [] if o.get("enabled", True)}
+        custom = {
+            o.get("tag") for o in store.get("outbounds_custom") or []
+            if isinstance(o, dict) and o.get("enabled", True) and o.get("tag")
+        }
         pool_list = [t for t in members if t in custom]
     if not healthy_only or not sub_health_settings(store)["hide_unhealthy"]:
         return pool_list
@@ -891,7 +894,12 @@ def _telegram_sticky_rules(
 def _custom_outbounds(store: dict) -> list[dict]:
     out = []
     for o in store.get("outbounds_custom") or []:
+        if not isinstance(o, dict):
+            continue
         if not o.get("enabled", True):
+            continue
+        tag = str(o.get("tag") or "").strip()
+        if not tag:
             continue
         # Xray VLESS reverse portals have no dial config (traffic via reverse.tag)
         if o.get("reverse") and not (o.get("config") or {}):
@@ -903,7 +911,7 @@ def _custom_outbounds(store: dict) -> list[dict]:
             continue
         # Panel-only markers (not part of Xray schema)
         cfg.pop("piaHostname", None)
-        cfg["tag"] = o["tag"]
+        cfg["tag"] = tag
         out.append(cfg)
     return out
 
@@ -1391,7 +1399,12 @@ def all_outbound_tags(store: dict) -> list[str]:
         tags.append(nodes_mod.MASTER_EGRESS_TAG)
     except Exception:
         tags.append("master")
-    tags += [o["tag"] for o in store.get("outbounds_custom") or [] if o.get("tag") not in tags]
+    for o in store.get("outbounds_custom") or []:
+        if not isinstance(o, dict):
+            continue
+        t = str(o.get("tag") or "").strip()
+        if t and t not in tags:
+            tags.append(t)
     tags += reverse_portal_tags(store)
     tags += balancer_tags(store)
     return tags
@@ -1415,26 +1428,29 @@ def outbound_label(store: dict, tag: str) -> str:
     if tag == "block":
         return "⛔ Block"
     for o in store.get("outbounds_custom") or []:
-        if o["tag"] == tag:
-            cc = o.get("country") or ""
-            if o.get("kind") in ("node", "local_direct") or o.get("direct_connect"):
-                icon = flag_emoji(cc) if cc else "🖥️"
-                title = ""
-                nid = o.get("node_id")
-                if nid:
-                    try:
-                        import nodes as _nodes
-                        for n in _nodes.ensure_list(store):
-                            if n.get("id") == nid:
-                                title = _nodes.node_user_title(n)
-                                break
-                    except Exception:
-                        title = ""
-                if not title:
-                    title = str(o.get("remark") or tag).strip() or tag
-                return f"{icon} {title}"
-            icon = flag_emoji(cc) if cc else "🔗"
-            return f"{icon} {o.get('remark') or tag}"
+        if not isinstance(o, dict):
+            continue
+        if (o.get("tag") or "") != tag:
+            continue
+        cc = o.get("country") or ""
+        if o.get("kind") in ("node", "local_direct") or o.get("direct_connect"):
+            icon = flag_emoji(cc) if cc else "🖥️"
+            title = ""
+            nid = o.get("node_id")
+            if nid:
+                try:
+                    import nodes as _nodes
+                    for n in _nodes.ensure_list(store):
+                        if n.get("id") == nid:
+                            title = _nodes.node_user_title(n)
+                            break
+                except Exception:
+                    title = ""
+            if not title:
+                title = str(o.get("remark") or tag).strip() or tag
+            return f"{icon} {title}"
+        icon = flag_emoji(cc) if cc else "🔗"
+        return f"{icon} {o.get('remark') or tag}"
     if tag.startswith("node_"):
         return f"🖥️ {tag}"
     return tag
@@ -2512,14 +2528,19 @@ def selectable_outbound_tags(store: dict, *, include_system: bool = True) -> lis
     if include_system:
         out.append({"tag": "direct", "label": outbound_label(store, "direct"), "kind": "system"})
     for o in store.get("outbounds_custom") or []:
+        if not isinstance(o, dict):
+            continue
+        tag = str(o.get("tag") or "").strip()
+        if not tag:
+            continue
         kind = "custom"
-        if o.get("kind") == "node" or str(o.get("tag") or "").startswith("node_"):
+        if o.get("kind") == "node" or tag.startswith("node_"):
             kind = "node"
         status = custom_outbound_status(o)
         if o.get("direct_connect") or o.get("kind") == "local_direct":
             status = "Direct" if status in ("connected", "enabled", "", None) else status
         out.append({
-            "tag": o["tag"], "label": outbound_label(store, o["tag"]), "kind": kind,
+            "tag": tag, "label": outbound_label(store, tag), "kind": kind,
             "status": status, "direct_connect": bool(o.get("direct_connect") or o.get("kind") == "local_direct"),
         })
     return out
@@ -2606,8 +2627,9 @@ def subscription_entries(store: dict, client: dict, *, ignore_quota: bool = Fals
     if not eff:
         return []
     in_sub_customs = {
-        o["tag"] for o in store.get("outbounds_custom") or []
-        if o.get("enabled", True) and o.get("in_sub", True) and o.get("tag")
+        str(o.get("tag") or "").strip()
+        for o in store.get("outbounds_custom") or []
+        if isinstance(o, dict) and o.get("enabled", True) and o.get("in_sub", True) and o.get("tag")
     }
     default = client_default_outbound(store, client)
     if balancer_by_tag(store, default):
@@ -5284,8 +5306,10 @@ def _accumulate(row: dict, up: int, down: int) -> bool:
     return changed
 
 
-def harvest_traffic(store: dict) -> bool:
-    stats = query_stats("")
+def harvest_traffic(store: dict, stats: dict | None = None) -> bool:
+    """Merge Xray Stats into store. Pass ``stats`` from outside STORE_LOCK when possible."""
+    if stats is None:
+        stats = query_stats("")
     if not stats:
         return False
     changed = False
@@ -5904,7 +5928,9 @@ def test_outbound(store: dict, tag: str, url: str = "https://www.gstatic.com/gen
 
     ob = None
     for o in _custom_outbounds(store):
-        if o["tag"] == tag:
+        if not isinstance(o, dict):
+            continue
+        if (o.get("tag") or "") == tag:
             ob = copy.deepcopy(o)
     if tag == "direct":
         ob = {"tag": "direct", "protocol": "freedom"}

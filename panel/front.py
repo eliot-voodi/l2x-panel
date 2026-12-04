@@ -925,23 +925,40 @@ def panel_standby_addr(primary: str | None = None) -> str:
     return "127.0.0.1:8091"
 
 
-def ensure_panel_upstream_conf(addr: str | None = None) -> bool:
+def _hot_standby_wanted() -> bool:
+    try:
+        import ops as ops_mod
+        return bool(ops_mod.panel_hot_standby_enabled())
+    except Exception:
+        return False
+
+
+def ensure_panel_upstream_conf(addr: str | None = None, *, force_backup: bool = False) -> bool:
     """Ensure nginx upstream for the panel exists. Returns True if file changed.
 
-    Always registers both slots: primary from state, the other as ``backup``.
-    Combined with ``proxy_next_upstream``, a restart of the active uvicorn
-    no longer produces ERR_CONNECTION_RESET for the browser.
+    With hot-standby (enough RAM / flag): primary + backup slot.
+    On low-RAM hosts: single primary only — two uvicorn processes OOM a 2GB VPS.
+    ``force_backup`` temporarily adds the other slot (e.g. during safe restart).
     """
     addr = (addr or panel_upstream_addr()).strip() or "127.0.0.1:8090"
-    standby = panel_standby_addr(addr)
-    body = (
-        f"{MARK}\n"
-        f"upstream {PANEL_UPSTREAM} {{\n"
-        f"    server {addr} max_fails=1 fail_timeout=3s;\n"
-        f"    server {standby} backup;\n"
-        f"    keepalive 32;\n"
-        f"}}\n"
-    )
+    if force_backup or _hot_standby_wanted():
+        standby = panel_standby_addr(addr)
+        body = (
+            f"{MARK}\n"
+            f"upstream {PANEL_UPSTREAM} {{\n"
+            f"    server {addr} max_fails=1 fail_timeout=3s;\n"
+            f"    server {standby} backup;\n"
+            f"    keepalive 32;\n"
+            f"}}\n"
+        )
+    else:
+        body = (
+            f"{MARK}\n"
+            f"upstream {PANEL_UPSTREAM} {{\n"
+            f"    server {addr};\n"
+            f"    keepalive 32;\n"
+            f"}}\n"
+        )
     changed = False
     try:
         PANEL_UPSTREAM_CONF.parent.mkdir(parents=True, exist_ok=True)
