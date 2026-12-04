@@ -148,8 +148,25 @@ def _as_float(v: Any) -> float | None:
         return None
 
 
+_HS_LOCK = threading.Lock()
+_HS_VAL = ""
+_HS_AT = 0.0
+# Probe/online flags flutter during a 30–250s /sub build and were producing a new
+# cache key every request (permanent miss). Sticky window keeps the key stable.
+_HS_STICKY_SEC = float(os.environ.get("L2XPANEL_SUB_HEALTH_STICKY_SEC", "180") or "180")
+
+
 def health_stamp(store: dict) -> str:
-    """Subscription visibility class only — not raw probe floats."""
+    """Subscription visibility class only — not raw probe floats.
+
+    Sticky for ``_HS_STICKY_SEC`` so in-flight builds and back-to-back refreshes
+    share one cache key even if node last_ok flips mid-request.
+    """
+    global _HS_VAL, _HS_AT
+    now = time.time()
+    with _HS_LOCK:
+        if _HS_VAL and (now - _HS_AT) < _HS_STICKY_SEC:
+            return _HS_VAL
     parts: list[str] = []
     sub = (store.get("settings") or {}).get("sub") or {}
     hide = bool(sub.get("hide_unhealthy", True))
@@ -164,11 +181,8 @@ def health_stamp(store: dict) -> str:
             continue
         nid = str(n.get("id") or n.get("name") or "")[:36]
         enabled = bool(n.get("enabled", True))
-        unhealthy = (
-            (not n.get("last_ok"))
-            or (n.get("online") is False)
-            or (n.get("reverse_ok") is False)
-        )
+        # Ignore transient last_ok / online flutter — only hard disable / reverse_ok=False.
+        unhealthy = (n.get("reverse_ok") is False)
         vis = 1 if enabled and not (hide and unhealthy) else 0
         parts.append(f"n:{nid}:{vis}")
     for o in store.get("outbounds_custom") or []:
@@ -179,11 +193,15 @@ def health_stamp(store: dict) -> str:
         in_sub = bool(o.get("in_sub", True))
         lt = o.get("last_test") if isinstance(o.get("last_test"), dict) else {}
         ok = lt.get("ok")
-        loss_f = _as_float(lt.get("loss_pct") if lt.get("loss_pct") is not None else lt.get("loss"))
-        unhealthy = (ok is False) or (loss_f is not None and loss_f > max_loss)
+        # Only hard fail (ok is False) — ignore loss flutter within threshold.
+        unhealthy = ok is False
         vis = 1 if enabled and in_sub and not (hide and unhealthy) else 0
         parts.append(f"o:{tag}:{vis}")
-    return hashlib.sha1("|".join(parts).encode()).hexdigest()[:16]
+    digest = hashlib.sha1("|".join(parts).encode()).hexdigest()[:16]
+    with _HS_LOCK:
+        _HS_VAL = digest
+        _HS_AT = now
+    return digest
 
 
 def client_stamp(client: dict) -> str:
