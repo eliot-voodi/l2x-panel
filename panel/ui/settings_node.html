@@ -250,13 +250,21 @@
   <div class="actions mt"><button class="btn">Сохранить на ноде</button></div>
 </form>
 
-<div class="card" style="max-width:520px">
-  <h3>Пароль админа ноды</h3>
-  <div class="hint">
-    Смена пароля через agent token отключена (безопасность). Зайдите на ноду локально:
-    Settings → Admins. Логин на ноде: <code>{{ snap.admin_user or 'admin' }}</code>
-  </div>
-</div>
+<form class="card" method="post" action="{{ bp }}/settings-node/{{ node.id }}/action" style="max-width:520px"
+      onsubmit="return confirm('Сбросить пароль админа на ноде {{ node.name }}?\nСтарый пароль перестанет действовать сразу.')">
+  <input type="hidden" name="action" value="set_admin_password">
+  <input type="hidden" name="confirm" value="yes">
+  <h3>Сброс пароля админа</h3>
+  <div class="hint">Логин на ноде по умолчанию: <code>{{ snap.admin_user or 'admin' }}</code>. Минимум 8 символов. Можно сгенерировать случайный — он покажется один раз в уведомлении.</div>
+  <label class="f">Логин (пусто = основной админ)</label>
+  <input name="username" value="{{ snap.admin_user or '' }}" placeholder="{{ snap.admin_user or 'admin' }}" autocomplete="username">
+  <label class="f">Новый пароль</label>
+  <input name="password" type="password" autocomplete="new-password" minlength="8" placeholder="••••••••">
+  <label class="f">Повтор пароля</label>
+  <input name="password_confirm" type="password" autocomplete="new-password" minlength="8" placeholder="••••••••">
+  {{ m.check('generate', false, 'Сгенерировать случайный пароль (поля выше можно оставить пустыми)') }}
+  <div class="actions mt"><button class="btn danger">Сбросить пароль</button></div>
+</form>
 
 {% elif tab == 'system' %}
 {% set xr = snap.xray or {} %}

@@ -10747,7 +10747,11 @@ async def settings_node_action(node_id: str, request: Request):
         if action == "update_panel" and res.get("started"):
             msg = "Обновление панели на ноде запущено"
         elif action == "set_admin_password":
-            msg = "Пароль админа на ноде обновлён"
+            u = str(res.get("username") or "admin")
+            if res.get("generated") and res.get("password"):
+                msg = f"Пароль админа «{u}» сброшен. Новый: {res.get('password')}"
+            else:
+                msg = f"Пароль админа «{u}» на ноде обновлён"
         elif action == "check_xray":
             cur = res.get("current") or "?"
             latest = res.get("latest") or "?"
@@ -12178,9 +12182,43 @@ def _manage_action(action: str, payload: dict) -> dict:
         return {"ok": True, "error": "", **_manage_snapshot(_load_store())}
 
     if action == "set_admin_password":
+        # Remote reset from Settings Node (MANAGE_ADMIN + confirm=yes).
+        generate = str(payload.get("generate") or "") in ("1", "true", "yes", "on")
+        pwd = str(payload.get("password") or payload.get("new_password") or "")
+        pwd2 = str(payload.get("password_confirm") or payload.get("confirm_password") or "")
+        username = str(payload.get("username") or "").strip()
+        generated = ""
+        if generate and not pwd:
+            generated = secrets.token_urlsafe(14)
+            pwd = generated
+            pwd2 = generated
+        if not pwd:
+            return {"ok": False, "error": "укажите новый пароль или включите generate"}
+        if pwd2 and pwd != pwd2:
+            return {"ok": False, "error": "пароли не совпадают"}
+        if len(pwd) < 8:
+            return {"ok": False, "error": "пароль минимум 8 символов"}
+        _ensure_admins()
+        if username:
+            rec = admins.get_by_username(username)
+            if not rec:
+                return {"ok": False, "error": f"админ «{username}» не найден"}
+            ok_pw, err_pw, _ = admins.update_account(str(rec.get("id") or ""), new_password=pwd)
+            if not ok_pw:
+                return {"ok": False, "error": err_pw or "не удалось сменить пароль"}
+            out_user = username
+        else:
+            ok_pw, err_pw = admins.set_primary_password(pwd)
+            if not ok_pw:
+                return {"ok": False, "error": err_pw or "не удалось сменить пароль"}
+            out_user = str((_admin() or {}).get("username") or "admin")
         return {
-            "ok": False,
-            "error": "смена пароля через agent token отключена — смените локально в Settings → Admins",
+            "ok": True,
+            "error": "",
+            "username": out_user,
+            "generated": bool(generated),
+            # Returned once so master UI can show it; not persisted in logs intentionally beyond flash.
+            "password": generated or "",
         }
 
     if action == "update_panel":

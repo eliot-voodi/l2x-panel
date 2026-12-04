@@ -193,22 +193,19 @@ MANAGE_WRITE = frozenset({
     "doh_save", "doh_install", "doh_stop", "doh_update", "doh_pihole_link",
 })
 # High-impact: need confirm + blocked on master by default.
-# set_admin_password removed from agent manage — password changes are local/UI only
-# (agent Bearer must not be cluster root for admin credentials).
+# set_admin_password: Settings Node reset of primary (or named) local admin — confirm=yes required.
 MANAGE_ADMIN = frozenset({
     "update_panel", "rollback_panel", "restart_panel", "restore_master",
-    "mint_admin_session",
+    "mint_admin_session", "set_admin_password",
 })
 # Explicitly rejected (legacy clients may still send these)
-MANAGE_FORBIDDEN = frozenset({
-    "set_admin_password",
-})
+MANAGE_FORBIDDEN = frozenset()
 
 
 def manage_action_allowed(*, action: str, is_master: bool, allow_master_manage: bool) -> tuple[bool, str]:
     a = (action or "").strip()
     if a in MANAGE_FORBIDDEN:
-        return False, "действие запрещено через agent token (смените пароль локально на ноде)"
+        return False, "действие запрещено через agent token"
     if a in MANAGE_READ:
         return True, ""
     # Recover stuck former masters without allow_master_manage / SSH reinstall.
