@@ -3071,6 +3071,11 @@ def _prewarm_sub_cache() -> None:
                 if sub_cache.get_endpoints(DATA, ek) is None:
                     eps = xray.client_endpoints(store, client, host)
                     sub_cache.put_endpoints(DATA, ek, eps)
+                ek = sub_cache.endpoints_key(store, client, host)
+                eps_warm = sub_cache.get_endpoints(DATA, ek)
+                if eps_warm is None:
+                    eps_warm = xray.client_endpoints(store, client, host)
+                    sub_cache.put_endpoints(DATA, ek, eps_warm)
                 for fmt, flat in (("json", False), ("base64", False)):
                     key = sub_cache.make_key(
                         token=tok, fmt=fmt, flat=flat, doh_url="", doh_tunnel=False,
@@ -3079,16 +3084,16 @@ def _prewarm_sub_cache() -> None:
                     if sub_cache.get(DATA, key) is not None:
                         continue
 
-                    def _build(_fmt=fmt, _flat=flat, _client=client):
+                    def _build(_fmt=fmt, _flat=flat, _client=client, _eps=eps_warm):
                         if _fmt == "json":
                             payload = xray.client_json_subscription_profiles(
                                 store, _client, extras,
                                 doh_url="", doh_in_tunnel=False,
                                 remarks=f"{title} · {_client.get('email')}", flat=_flat,
+                                endpoints=_eps,
                             )
                             return json.dumps(payload, ensure_ascii=False, indent=2), "application/json"
-                        eps_local = xray.client_endpoints(store, _client, host)
-                        body_l = "\n".join(P.endpoint_to_link(e) for e in eps_local)
+                        body_l = "\n".join(P.endpoint_to_link(e) for e in _eps)
                         body_l = base64.b64encode(body_l.encode()).decode()
                         return body_l, "text/plain; charset=utf-8"
 
@@ -3479,14 +3484,15 @@ def _sub_response(request: Request, token: str) -> Response:
     )
 
     def _build_body() -> tuple[str, str]:
+        eps_local = _cached_endpoints()
         if fmt == "json":
             title_j = s.get("title") or f"{app_title()} · {client['email']}"
             payload = xray.client_json_subscription_profiles(
                 store, client, extras,
                 doh_url=doh_url, doh_in_tunnel=doh_tunnel, remarks=title_j, flat=flat,
+                endpoints=eps_local,
             )
             return json.dumps(payload, ensure_ascii=False, indent=2), "application/json"
-        eps_local = _cached_endpoints()
         if fmt == "clash":
             cfg = P.clash_config(eps_local, doh_url=doh_url, doh_in_tunnel=doh_tunnel)
             for prox in cfg.get("proxies") or []:

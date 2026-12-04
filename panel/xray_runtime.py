@@ -3303,6 +3303,7 @@ def client_json_subscription_profiles(
     doh_in_tunnel: bool = False,
     remarks: str = "",
     flat: bool = False,
+    endpoints: list[dict] | None = None,
 ) -> list | dict:
     """Build ``?format=json`` payload.
 
@@ -3311,6 +3312,7 @@ def client_json_subscription_profiles(
 
     Custom JSON on a core replaces auto-generation for that core.
     ``flat=1`` → one profile per endpoint (legacy).
+    Pass ``endpoints`` to reuse a cached endpoint list (avoid second full build).
     """
     if not client_access_ok(client):
         return [] if flat else {}
@@ -3326,8 +3328,9 @@ def client_json_subscription_profiles(
     except Exception:
         cores_mod = None  # type: ignore
 
+    src_eps = endpoints if endpoints is not None else client_endpoints(store, client)
     all_eps = [
-        e for e in client_endpoints(store, client)
+        e for e in src_eps
         if e.get("protocol") != "wireguard"
     ]
     if not all_eps:
