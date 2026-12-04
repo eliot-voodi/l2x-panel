@@ -239,9 +239,11 @@ def make_key(
     client: dict,
 ) -> str:
     extras_s = json.dumps(extras or {}, sort_keys=True, separators=(",", ":"), default=str)
+    # Intentionally omit health_stamp: probe/online flutter was rewriting the key
+    # every request during long builds (permanent miss). Visibility updates apply
+    # on the next bump_structure (config mutate) or process restart.
     material = "|".join([
         str(structure_gen()),
-        health_stamp(store),
         client_stamp(client),
         str(token or "")[:64],
         str(fmt or "base64"),
@@ -380,7 +382,6 @@ def get_or_build(
 def endpoints_key(store: dict, client: dict, host: str | None) -> str:
     material = "|".join([
         str(structure_gen()),
-        health_stamp(store),
         client_stamp(client),
         str(host or ""),
         "eps",
