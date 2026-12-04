@@ -182,6 +182,7 @@ def required_scope(parts: list[str]) -> str:
 MANAGE_READ = frozenset({
     "", "snapshot", "status", "check_xray", "get_logs", "xray_config", "xray_debug",
     "nodes",
+    "doh_status", "doh_stats",
 })
 # Mutating ops OK on agents; blocked on master unless allow_master_manage
 MANAGE_WRITE = frozenset({
@@ -189,12 +190,14 @@ MANAGE_WRITE = frozenset({
     "save_panel", "enable_agent", "node_diag", "ensure_network_perf",
     "iperf3_ensure", "iperf3_client", "iperf3_serve",
     "console_connect",
+    "doh_save", "doh_install", "doh_stop", "doh_update", "doh_pihole_link",
 })
 # High-impact: need confirm + blocked on master by default.
 # set_admin_password removed from agent manage — password changes are local/UI only
 # (agent Bearer must not be cluster root for admin credentials).
 MANAGE_ADMIN = frozenset({
     "update_panel", "rollback_panel", "restart_panel", "restore_master",
+    "mint_admin_session",
 })
 # Explicitly rejected (legacy clients may still send these)
 MANAGE_FORBIDDEN = frozenset({

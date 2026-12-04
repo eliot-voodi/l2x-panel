@@ -55,8 +55,13 @@ import tgbot
 import totp
 import webhooks
 import security as sec
+import remote_panel as rpanel
 import xray_runtime as xray
 from copy import deepcopy
+
+# One-shot tickets for mint_admin_session → /agent/manage-session/{ticket}
+_MANAGE_SESSION_TICKETS: dict[str, dict[str, Any]] = {}
+_MANAGE_SESSION_TICKETS_LOCK = threading.Lock()
 
 try:
     import segno
@@ -1101,6 +1106,9 @@ class CsrfMiddleware:
         self.inner = inner
 
     def _exempt(self, path: str) -> bool:
+        # Proxied remote panel posts carry the *node* csrf_token; master session CSRF must not block them.
+        if "/settings-node/" in path and "/app" in path:
+            return True
         return any(path == p.rstrip("/") or path.startswith(p) for p in self.EXEMPT_PREFIXES)
 
     async def __call__(self, scope, receive, send):
@@ -3036,8 +3044,11 @@ def _ensure_agent_sticky() -> None:
 
 
 def _disable_doh_if_on() -> None:
-    """DoH storms GIL-starve /sub on small VPS — keep it off unless explicitly re-enabled later."""
+    """DoH storms GIL-starve /sub on small master VPS — never force-off on agent/mirror nodes."""
     try:
+        store = _load_store()
+        if not nodes_mod.is_master(store):
+            return
         with mutate(history_section="settings", history_note="disable DoH (sub perf)") as st:
             doh = st.setdefault("settings", {}).setdefault("doh", {})
             if doh.get("enabled"):
@@ -10507,6 +10518,14 @@ def settings_node_page(request: Request):
                     node["xray_version"] = str(xs.get("version") or "")
             elif not remote.get("error"):
                 remote = {"ok": False, "error": "нет ответа (timeout)"}
+    panel_mount = ""
+    panel_session_ok = False
+    panel_session_err = ""
+    if is_master and node and not node.get("nat") and tab == "panel" and remote.get("ok"):
+        panel_mount = rpanel.mount_path(base_path(), str(node.get("id") or ""))
+        ens = rpanel.ensure_session(node, manage_request=nodes_mod.manage_request)
+        panel_session_ok = bool(ens.get("ok"))
+        panel_session_err = str(ens.get("error") or "")
     return page(
         request, "settings_node.html", active="settings_node",
         items=items, node=node, remote=remote, is_master=is_master,
@@ -10514,6 +10533,9 @@ def settings_node_page(request: Request):
         log_text=log_text, log_src=log_src or "xray", log_n=log_n, log_q=log_q,
         xray_releases=ops.xray_releases(12) if tab == "system" else [],
         master_xray=_cached_master_xray(),
+        panel_mount=panel_mount,
+        panel_session_ok=panel_session_ok,
+        panel_session_err=panel_session_err,
     )
 
 
@@ -10609,6 +10631,22 @@ async def settings_node_action(node_id: str, request: Request):
                     "check_xray", "update_xray", "rollback_xray", "restart_xray",
                     "iperf3_bench", "ensure_network_perf"):
         tab = "system"
+    elif action in ("doh_save", "doh_install", "doh_stop", "doh_update", "doh_pihole_link", "doh_status"):
+        tab = "doh"
+    elif action in ("mint_admin_session", "open_panel_session"):
+        tab = "panel"
+
+    # Ensure remote admin session for embedded panel tab
+    if action == "open_panel_session":
+        if node.get("nat"):
+            flash(request, "NAT: встроенная панель недоступна (нет входящего HTTP)", "error")
+            return go(f"/settings-node?id={node_id}&tab=panel")
+        ens = rpanel.ensure_session(node, manage_request=nodes_mod.manage_request)
+        if ens.get("ok"):
+            flash(request, f"Сессия на ноде: {ens.get('user') or 'ok'}", "info")
+        else:
+            flash(request, f"Сессия ноды: {ens.get('error') or 'ошибка'}", "error")
+        return go(f"/settings-node?id={node_id}&tab=panel")
 
     # iperf3 master↔node — background job (NAT wait can take ~40–55 s).
     if action == "iperf3_bench":
@@ -10745,6 +10783,16 @@ async def settings_node_action(node_id: str, request: Request):
                         n["domain"] = new_host
                         n["url"] = f"https://{new_host}"
                     break
+        elif action == "doh_save":
+            msg = "DoH настройки на ноде сохранены"
+        elif action == "doh_install":
+            msg = "Pi-hole install на ноде: ok" + (" (docker установлен)" if res.get("docker_installed") else "")
+        elif action == "doh_stop":
+            msg = "Pi-hole на ноде остановлен"
+        elif action == "doh_update":
+            msg = "Обновление Pi-hole на ноде запущено"
+        elif action == "doh_pihole_link":
+            msg = f"Ссылка Pi-hole: {res.get('url') or res.get('url_path') or 'ok'}"
         flash(request, msg if msg != f"{action}: ok" else f"Нода {node.get('name')}: {action} — ok", "info")
         detail = msg if msg != f"{action}: ok" else action
         _tg_admin(
@@ -10760,6 +10808,90 @@ async def settings_node_action(node_id: str, request: Request):
             flag="notify_nodes",
         )
     return go(f"/settings-node?id={node_id}&tab={tab}")
+
+
+@app.get("/settings-node/{node_id}/doh/stats")
+def settings_node_doh_stats(node_id: str, request: Request):
+    """Proxy Pi-hole dashboard JSON from remote node."""
+    if not _user(request):
+        return JSONResponse({"ok": False, "error": "unauthorized"}, status_code=401)
+    store = _load_store()
+    if not nodes_mod.is_master(store):
+        return JSONResponse({"ok": False, "error": "master only"}, status_code=403)
+    node = next((n for n in nodes_mod.ensure_list(store) if n.get("id") == node_id), None)
+    if not node:
+        return JSONResponse({"ok": False, "error": "node not found"}, status_code=404)
+    if node.get("nat"):
+        return JSONResponse({"ok": False, "error": "NAT: manage недоступен"}, status_code=400)
+    res = nodes_mod.manage_request(node, action="doh_stats", timeout=20)
+    return JSONResponse(res if isinstance(res, dict) else {"ok": False, "error": "bad response"})
+
+
+async def _settings_node_app_proxy(node_id: str, request: Request, path: str = ""):
+    """Reverse-proxy the remote node's full panel UI under Settings Node."""
+    if redir := _require(request):
+        return redir
+    store = _load_store()
+    if not nodes_mod.is_master(store):
+        return PlainTextResponse("Только master", status_code=403)
+    node = next((n for n in nodes_mod.ensure_list(store) if n.get("id") == node_id), None)
+    if not node:
+        return PlainTextResponse("Нода не найдена", status_code=404)
+    if node.get("nat"):
+        return PlainTextResponse("NAT: встроенная панель недоступна", status_code=400)
+    ens = rpanel.ensure_session(node, manage_request=nodes_mod.manage_request)
+    if not ens.get("ok"):
+        return PlainTextResponse(f"Сессия ноды: {ens.get('error') or 'ошибка'}", status_code=502)
+    jar = rpanel.jar_get(node_id)
+    if not jar:
+        return PlainTextResponse("Нет cookie jar", status_code=502)
+    mount = rpanel.mount_path(base_path(), node_id)
+    body = await request.body() if request.method not in ("GET", "HEAD") else None
+    headers_in = {k: v for k, v in request.headers.items()}
+    result = await run_in_threadpool(
+        rpanel.proxy_request,
+        method=request.method,
+        jar=jar,
+        mount=mount,
+        rel_path=path or "",
+        query=request.url.query or "",
+        headers_in=headers_in,
+        body=body,
+        timeout=90,
+    )
+    if not result.get("ok") and result.get("error"):
+        # Session may have expired — clear and retry once
+        rpanel.jar_clear(node_id)
+        ens2 = rpanel.ensure_session(node, manage_request=nodes_mod.manage_request)
+        if ens2.get("ok") and rpanel.jar_get(node_id):
+            result = await run_in_threadpool(
+                rpanel.proxy_request,
+                method=request.method,
+                jar=rpanel.jar_get(node_id),
+                mount=mount,
+                rel_path=path or "",
+                query=request.url.query or "",
+                headers_in=headers_in,
+                body=body,
+                timeout=90,
+            )
+        else:
+            return PlainTextResponse(result.get("error") or "proxy error", status_code=502)
+    if not result.get("ok"):
+        return PlainTextResponse(result.get("error") or "proxy error", status_code=502)
+    out = Response(content=result.get("body") or b"", status_code=int(result.get("status") or 200))
+    for k, v in result.get("headers") or []:
+        if k.lower() == "set-cookie":
+            out.headers.append("Set-Cookie", v)
+        else:
+            out.headers[k] = v
+    return out
+
+
+@app.api_route("/settings-node/{node_id}/app", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"])
+@app.api_route("/settings-node/{node_id}/app/{path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"])
+async def settings_node_app_proxy(node_id: str, request: Request, path: str = ""):
+    return await _settings_node_app_proxy(node_id, request, path)
 
 
 @app.post("/nodes/add")
@@ -11845,6 +11977,21 @@ def _manage_snapshot(store: dict) -> dict:
         f"custom={len(store.get('outbounds_custom') or [])} "
         f"routes={len(store.get('routes') or [])}"
     )
+    doh_cfg = {**doh_mod.default_settings(), **((store.get("settings") or {}).get("doh") or {})}
+    try:
+        doh_st = doh_mod.status(doh_cfg)
+    except Exception as exc:  # noqa: BLE001
+        doh_st = {"ok": False, "error": str(exc)[:200]}
+    doh_clients = []
+    for c in store.get("clients") or []:
+        if not isinstance(c, dict) or not c.get("doh_enabled"):
+            continue
+        doh_clients.append({
+            "email": c.get("email"),
+            "in_tunnel": bool(c.get("doh_in_tunnel")),
+            "has_token": bool(c.get("doh_token")),
+            "url": doh_mod.public_url(store, c) if doh_cfg.get("enabled") else "",
+        })
     return {
         "ok": True,
         "role": ns.get("role") or ("agent" if ns.get("agent_enabled") else "master"),
@@ -11867,6 +12014,25 @@ def _manage_snapshot(store: dict) -> dict:
             "inbounds": len(store.get("inbounds") or []),
             "custom": len(store.get("outbounds_custom") or []),
             "routes": len(store.get("routes") or []),
+        },
+        "doh": {
+            "enabled": bool(doh_cfg.get("enabled")),
+            "path_prefix": doh_cfg.get("path_prefix") or "doh",
+            "upstream": doh_cfg.get("upstream") or "127.0.0.1",
+            "upstream_port": doh_cfg.get("upstream_port") or doh_mod.PIHOLE_DNS_HOST_PORT,
+            "pihole_web": doh_cfg.get("pihole_web") or "127.0.0.1:8089",
+            "timeout_sec": doh_cfg.get("timeout_sec") or 4,
+            "has_password": bool(str(doh_cfg.get("pihole_password") or "").strip()),
+            "status": {
+                "dns_ok": bool(doh_st.get("dns_ok")),
+                "docker": bool(doh_st.get("docker")),
+                "compose_present": bool(doh_st.get("compose_present")),
+                "pihole_running": bool(doh_st.get("pihole_running")),
+                "pihole_version": doh_st.get("pihole_version") or "",
+                "upstream": doh_st.get("upstream") or "",
+                "error": doh_st.get("error") or "",
+            },
+            "clients": doh_clients,
         },
         "xray": xs,
         "sys": snap_sys,
@@ -12133,6 +12299,121 @@ def _manage_action(action: str, payload: dict) -> dict:
             }
         return {"ok": True, "error": "", "queued": True}
 
+    if action == "mint_admin_session":
+        # One-shot ticket → GET /agent/manage-session/{ticket} sets Starlette session cookie.
+        user = str((_admin() or {}).get("username") or "admin")
+        hours = _float((SETTINGS_CACHE.get("panel") or {}).get("session_hours"), 12) or 12
+        hours = max(0.5, min(12.0, hours, 2.0))  # short-lived for remote proxy jars
+        ticket = secrets.token_urlsafe(32)
+        now = time.time()
+        with _MANAGE_SESSION_TICKETS_LOCK:
+            # prune expired
+            dead = [k for k, v in _MANAGE_SESSION_TICKETS.items() if now - float(v.get("created") or 0) > 120]
+            for k in dead:
+                _MANAGE_SESSION_TICKETS.pop(k, None)
+            _MANAGE_SESSION_TICKETS[ticket] = {
+                "user": user,
+                "exp": now + hours * 3600,
+                "created": now,
+            }
+        bp = (base_path() or "").strip().strip("/")
+        redeem_path = f"/{bp}/agent/manage-session/{ticket}" if bp else f"/agent/manage-session/{ticket}"
+        return {
+            "ok": True,
+            "ticket": ticket,
+            "redeem_path": redeem_path,
+            "base_path": bp,
+            "cookie_name": "session",
+            "session_hours": hours,
+            "user": user,
+            "ttl_sec": 60,
+        }
+
+    if action == "doh_status":
+        cfg = {**doh_mod.default_settings(), **((_load_store().get("settings") or {}).get("doh") or {})}
+        st = doh_mod.status(cfg)
+        return {"ok": True, "doh": cfg, "status": st, "has_password": bool(str(cfg.get("pihole_password") or "").strip())}
+
+    if action == "doh_stats":
+        cfg = {**doh_mod.default_settings(), **((_load_store().get("settings") or {}).get("doh") or {})}
+        return {"ok": True, **doh_mod.pihole_dashboard(cfg)}
+
+    if action == "doh_save":
+        pwd = str(payload.get("pihole_password") or "").strip()
+        with mutate() as st:
+            d = st["settings"].setdefault("doh", doh_mod.default_settings())
+            # Form checkbox omitted when off → treat missing as disabled
+            d["enabled"] = str(payload.get("enabled") or "") in ("1", "true", "yes", "on")
+            if "path_prefix" in payload or payload.get("path_prefix") is not None:
+                d["path_prefix"] = doh_mod.normalize_prefix(str(payload.get("path_prefix") or "doh"))
+            if "upstream" in payload:
+                d["upstream"] = str(payload.get("upstream") or "127.0.0.1").strip() or "127.0.0.1"
+            if "upstream_port" in payload:
+                d["upstream_port"] = max(1, _int(payload.get("upstream_port"), doh_mod.PIHOLE_DNS_HOST_PORT))
+            if "pihole_web" in payload:
+                d["pihole_web"] = str(payload.get("pihole_web") or "127.0.0.1:8089").strip()
+            if "timeout_sec" in payload:
+                d["timeout_sec"] = max(1, _float(payload.get("timeout_sec"), 4))
+            if pwd:
+                d["pihole_password"] = pwd
+        pwd_msg = ""
+        if pwd:
+            doh_mod.invalidate_pihole_session(_load_store()["settings"].get("doh") or {})
+            sp = doh_mod.set_pihole_password(pwd)
+            if not sp.get("ok"):
+                return {"ok": False, "error": f"DoH сохранены, пароль Pi-hole: {sp.get('error')}"}
+            pwd_msg = "password_ok"
+        xr = _apply_xray(_load_store())
+        snap = _manage_snapshot(_load_store())
+        return {
+            "ok": bool(xr.get("ok")),
+            "error": "" if xr.get("ok") else (xr.get("error") or "apply failed"),
+            "password": pwd_msg,
+            **snap,
+        }
+
+    if action == "doh_install":
+        store = _load_store()
+        pwd = str((store["settings"].get("doh") or {}).get("pihole_password") or "") or secrets.token_urlsafe(12)
+        res = doh_mod.install_pihole(password=pwd)
+        if not res.get("ok"):
+            return {"ok": False, "error": res.get("error") or "install failed", **res}
+        with mutate() as st:
+            st["settings"].setdefault("doh", {})["pihole_password"] = pwd
+            st["settings"]["doh"]["enabled"] = True
+            st["settings"]["doh"]["upstream"] = "127.0.0.1"
+            st["settings"]["doh"]["upstream_port"] = doh_mod.PIHOLE_DNS_HOST_PORT
+        _apply_xray(_load_store())
+        return {"ok": True, "error": "", "docker_installed": bool(res.get("docker_installed")), **_manage_snapshot(_load_store())}
+
+    if action == "doh_stop":
+        res = doh_mod.stop_pihole()
+        return {"ok": bool(res.get("ok")), "error": "" if res.get("ok") else (res.get("error") or "stop failed")}
+
+    if action == "doh_update":
+        store = _load_store()
+        pwd = str((store["settings"].get("doh") or {}).get("pihole_password") or "")
+
+        def do_upd():
+            return doh_mod.update_pihole(password=pwd)
+
+        jid = ops.start_job("pihole-update-remote", do_upd)
+        return {"ok": True, "started": True, "job": jid}
+
+    if action == "doh_pihole_link":
+        ticket = doh_mod.create_pihole_ticket(by="remote-manage")
+        bp = base_path()
+        path = f"{bp}{ticket['url_path']}"
+        host = public_host()
+        url = f"https://{host}{path}" if host else path
+        return {
+            "ok": True,
+            "url": url,
+            "url_path": ticket["url_path"],
+            "ttl_sec": ticket.get("ttl_sec") or doh_mod.PIHOLE_LINK_TTL_SEC,
+            "exp": ticket.get("exp"),
+        }
+
     return {"ok": False, "error": f"unknown action: {action}"}
 
 
@@ -12152,6 +12433,27 @@ async def agent_manage(request: Request):
         payload = {}
     action = str(payload.get("action") or "").strip()
     return _manage_action(action, payload)
+
+
+@app.api_route("/agent/manage-session/{ticket}", methods=["GET", "POST"])
+async def agent_manage_session_redeem(ticket: str, request: Request):
+    """Redeem mint_admin_session ticket → Set-Cookie session for master node proxy."""
+    store, err = _agent_manage_auth(request)
+    if err:
+        return err
+    now = time.time()
+    with _MANAGE_SESSION_TICKETS_LOCK:
+        meta = _MANAGE_SESSION_TICKETS.pop(str(ticket or "").strip(), None)
+    if not meta or now - float(meta.get("created") or 0) > 90:
+        return JSONResponse({"ok": False, "error": "ticket invalid or expired"}, status_code=403)
+    if float(meta.get("exp") or 0) <= now:
+        return JSONResponse({"ok": False, "error": "session expired"}, status_code=403)
+    request.session.clear()
+    sec.ensure_csrf(request.session)
+    request.session["user"] = str(meta.get("user") or "admin")
+    request.session["exp"] = float(meta.get("exp") or (now + 7200))
+    request.session["remote_manage"] = True
+    return JSONResponse({"ok": True, "user": request.session["user"]})
 
 
 @app.post("/agent/update")

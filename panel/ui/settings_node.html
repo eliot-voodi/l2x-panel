@@ -3,7 +3,7 @@
 {% import "_icons.html" as ic %}
 {% block title %}Settings Node · {{ app_name }}{% endblock %}
 {% block page_title %}Settings Node{% endblock %}
-{% block page_sub %}Удалённое управление другой нодой: Xray, настройки, логи, обновление{% endblock %}
+{% block page_sub %}Полное удалённое управление нодой: встроенная панель, DoH/Pi-hole, Xray, логи, обновление{% endblock %}
 {% block content %}
 
 {% if not is_master %}
@@ -71,12 +71,24 @@
     <span>Disk {% if dsk.total %}{{ ((dsk.used or 0) * 100 / dsk.total)|round(0) }}%{% else %}—{% endif %}</span>
   </div>
   {% endif %}
+  {% set doh = snap.doh or {} %}
+  {% if doh %}
+  <div class="row mt small" style="gap:1rem;align-items:center">
+    <span class="dim">DoH</span>
+    {% if doh.enabled %}<span class="badge ok">вкл</span>{% else %}<span class="badge">выкл</span>{% endif %}
+    {% set dst = doh.status or {} %}
+    {% if dst.pihole_running %}<span class="badge ok">Pi-hole up</span>{% elif dst.compose_present %}<span class="badge warn">Pi-hole down</span>{% endif %}
+    {% if dst.pihole_version %}<span class="mono dim small">{{ dst.pihole_version }}</span>{% endif %}
+    <a class="btn ghost sm" href="{{ bp }}/settings-node?id={{ node.id }}&tab=doh">DoH / Pi-hole</a>
+    {% if not node.nat %}<a class="btn ghost sm" href="{{ bp }}/settings-node?id={{ node.id }}&tab=panel">Панель ноды</a>{% endif %}
+  </div>
+  {% endif %}
   {% endif %}
 </div>
 
 {% if ok or node.nat %}
 <div class="tabs">
-  {% for k, l in [('overview','Обзор'), ('settings','Настройки'), ('system','Система'), ('logs','Логи')] %}
+  {% for k, l in [('overview','Обзор'), ('panel','Панель ноды'), ('doh','DoH / Pi-hole'), ('settings','Настройки'), ('system','Система'), ('logs','Логи')] %}
   <a href="{{ bp }}/settings-node?id={{ node.id }}&tab={{ k }}" class="{% if tab == k %}active{% endif %}">{{ l }}</a>
   {% endfor %}
 </div>
@@ -89,6 +101,10 @@
 <div class="card">
   <h3>Быстрые действия</h3>
   <div class="actions" style="flex-wrap:wrap">
+    {% if not node.nat %}
+    <a class="btn" href="{{ bp }}/settings-node?id={{ node.id }}&tab=panel">Открыть панель ноды</a>
+    <a class="btn ghost" href="{{ bp }}/settings-node?id={{ node.id }}&tab=doh">DoH / Pi-hole</a>
+    {% endif %}
     <form method="post" action="{{ bp }}/settings-node/{{ node.id }}/action"><input type="hidden" name="action" value="check_xray"><button class="btn ghost">Проверить Xray</button></form>
     <form method="post" action="{{ bp }}/settings-node/{{ node.id }}/action"
           onsubmit="return confirm('Обновить Xray на ноде до latest?')"><input type="hidden" name="action" value="update_xray"><button class="btn">Обновить Xray</button></form>
@@ -96,12 +112,123 @@
     <form method="post" action="{{ bp }}/settings-node/{{ node.id }}/action"><input type="hidden" name="action" value="apply_xray"><button class="btn ghost">Apply config</button></form>
     <form method="post" action="{{ bp }}/nodes/{{ node.id }}/sync"><button class="btn ghost">Sync с мастера</button></form>
   </div>
-  <div class="hint mt">Sync пушит конфиг с этого master. Остальные кнопки выполняются на удалённой ноде.</div>
+  <div class="hint mt">«Панель ноды» — полный UI удалённой панели (клиенты, ядра, Settings, Console…). Sync пушит конфиг с этого master.</div>
 </div>
 <div class="card">
   <h3>Сводка</h3>
   <div class="mono small" style="white-space:pre-wrap">{{ snap.summary or '' }}</div>
 </div>
+
+{% elif tab == 'panel' %}
+{% if node.nat %}
+<div class="card"><div class="badge warn">NAT: встроенная панель недоступна — нет входящего HTTP к ноде. Используйте вкладки Система / очередь agent pull.</div></div>
+{% elif not ok %}
+<div class="card"><div class="badge err">Нет связи с нодой — панель недоступна</div></div>
+{% else %}
+<div class="card">
+  <div class="flex between" style="flex-wrap:wrap;gap:.75rem;align-items:center">
+    <div>
+      <h3 style="margin:0">Панель ноды</h3>
+      <div class="hint">Полный сайдбар удалённой панели через reverse-proxy. Console (WebSocket) может требовать «Открыть ↗».</div>
+    </div>
+    <div class="actions">
+      <form method="post" action="{{ bp }}/settings-node/{{ node.id }}/action">
+        <input type="hidden" name="action" value="open_panel_session">
+        <button class="btn ghost sm">Обновить сессию</button>
+      </form>
+      {% if panel_mount %}
+      <a class="btn ghost sm" href="{{ panel_mount }}/" target="_blank" rel="noopener">Открыть ↗</a>
+      {% endif %}
+      {% if login_url %}
+      <a class="btn ghost sm" href="{{ login_url }}" target="_blank" rel="noopener">Логин ноды ↗</a>
+      {% endif %}
+    </div>
+  </div>
+  {% if panel_session_err and not panel_session_ok %}
+  <div class="badge err mt">{{ panel_session_err }}</div>
+  <div class="hint mt">Обновите панель на ноде до ≥ 2.6.0 (нужны mint_admin_session / manage-session).</div>
+  {% elif panel_mount and panel_session_ok %}
+  <iframe src="{{ panel_mount }}/" title="Remote node panel"
+          style="width:100%;height:min(78vh,920px);margin-top:1rem;border:1px solid var(--border);border-radius:12px;background:var(--bg)"></iframe>
+  {% else %}
+  <div class="hint mt">Сессия ещё не готова — нажмите «Обновить сессию».</div>
+  {% endif %}
+</div>
+{% endif %}
+
+{% elif tab == 'doh' %}
+{% if node.nat %}
+<div class="card"><div class="badge warn">NAT: DoH manage по HTTP недоступен с master. Управляйте DoH локально на ноде или через Sync/promote.</div></div>
+{% elif not ok %}
+<div class="card"><div class="badge err">{{ err or 'нет связи' }}</div></div>
+{% else %}
+{% set doh = snap.doh or {} %}
+{% set dst = doh.status or {} %}
+<div class="card" id="node-doh-dash" data-url="{{ bp }}/settings-node/{{ node.id }}/doh/stats">
+  <div class="flex between" style="flex-wrap:wrap;gap:.5rem;align-items:center">
+    <h3 style="margin:0">DoH / Pi-hole на ноде</h3>
+    <span class="badge {% if dst.pihole_running %}ok{% else %}warn{% endif %}" id="nd-badge">
+      {% if dst.pihole_running %}Pi-hole online{% elif dst.compose_present %}Pi-hole offline{% else %}нет compose{% endif %}
+    </span>
+  </div>
+  <div class="row mt" style="gap:1rem;flex-wrap:wrap">
+    <div><span class="dim small">DoH</span><div>{% if doh.enabled %}<span class="badge ok">вкл</span>{% else %}<span class="badge">выкл</span>{% endif %}</div></div>
+    <div><span class="dim small">DNS</span><div><span class="badge {% if dst.dns_ok %}ok{% else %}err{% endif %}">{{ 'ok' if dst.dns_ok else 'нет' }}</span></div></div>
+    <div><span class="dim small">Docker</span><div>{{ 'есть' if dst.docker else 'нет' }}</div></div>
+    <div><span class="dim small">Версия</span><div class="mono">{{ dst.pihole_version or '—' }}</div></div>
+    <div><span class="dim small">Upstream</span><div class="mono small">{{ dst.upstream or (doh.upstream ~ ':' ~ doh.upstream_port) }}</div></div>
+  </div>
+  {% if dst.error %}<div class="hint mt" style="color:var(--danger)">{{ dst.error }}</div>{% endif %}
+  <div class="actions mt" style="flex-wrap:wrap">
+    <form method="post" action="{{ bp }}/settings-node/{{ node.id }}/action"
+          onsubmit="return confirm('Установить Pi-hole (docker) на ноде {{ node.name }}?')"><input type="hidden" name="action" value="doh_install"><button class="btn">Установить Pi-hole</button></form>
+    <form method="post" action="{{ bp }}/settings-node/{{ node.id }}/action"
+          onsubmit="return confirm('Обновить Pi-hole на ноде до latest?')"><input type="hidden" name="action" value="doh_update"><button class="btn ghost">Обновить Pi-hole</button></form>
+    <form method="post" action="{{ bp }}/settings-node/{{ node.id }}/action"><input type="hidden" name="action" value="doh_stop"><button class="btn ghost">Остановить</button></form>
+    <form method="post" action="{{ bp }}/settings-node/{{ node.id }}/action"><input type="hidden" name="action" value="doh_pihole_link"><button class="btn ghost">Ссылка admin</button></form>
+    <a class="btn ghost" href="{{ bp }}/settings-node/{{ node.id }}/app/pihole/admin/" target="_blank" rel="noopener">Admin через proxy ↗</a>
+  </div>
+</div>
+
+<form class="card" method="post" action="{{ bp }}/settings-node/{{ node.id }}/action" style="max-width:820px">
+  <input type="hidden" name="action" value="doh_save">
+  <h3>Сервис DoH</h3>
+  {{ m.check('enabled', doh.enabled, 'DoH включён') }}
+  <div class="row">
+    <div><label class="f">Path prefix</label><input name="path_prefix" value="{{ doh.path_prefix or 'doh' }}" pattern="[A-Za-z0-9_-]+"></div>
+    <div><label class="f">Upstream DNS</label><input name="upstream" value="{{ doh.upstream or '127.0.0.1' }}"></div>
+    <div style="max-width:110px"><label class="f">Порт</label><input name="upstream_port" type="number" min="1" max="65535" value="{{ doh.upstream_port or 5353 }}"></div>
+  </div>
+  <div class="row">
+    <div><label class="f">Pi-hole web</label><input name="pihole_web" value="{{ doh.pihole_web or '127.0.0.1:8089' }}"></div>
+    <div><label class="f">Timeout, с</label><input name="timeout_sec" type="number" min="1" step="0.5" value="{{ doh.timeout_sec or 4 }}"></div>
+  </div>
+  <label class="f">Пароль Pi-hole (пусто = не менять)</label>
+  <input name="pihole_password" type="password" autocomplete="new-password" placeholder="{% if doh.has_password %}задано{% else %}не задан{% endif %}">
+  <div class="actions mt"><button class="btn">Сохранить на ноде</button></div>
+</form>
+
+<div class="card">
+  <h3>Клиенты с DoH на ноде</h3>
+  {% set dclients = doh.clients or [] %}
+  {% if dclients %}
+  <div class="table-wrap"><table>
+    <thead><tr><th>Клиент</th><th>Режим</th><th>URL</th></tr></thead>
+    <tbody>
+    {% for c in dclients %}
+      <tr>
+        <td>{{ c.email }}</td>
+        <td>{% if c.in_tunnel %}<span class="badge accent">в туннеле</span>{% else %}<span class="badge">только DoH</span>{% endif %}</td>
+        <td class="mono small">{{ c.url or '—' }}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table></div>
+  {% else %}
+  <div class="hint">На ноде нет клиентов с включённым DoH (или список пуст после sync).</div>
+  {% endif %}
+</div>
+{% endif %}
 
 {% elif tab == 'settings' and ok %}
 {% set p = snap.panel or {} %}
