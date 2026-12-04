@@ -1487,10 +1487,12 @@ def _allowed_outbounds(store: dict) -> set[str]:
 # ================================================================ background workers
 
 WATCHDOG_INTERVAL = int(os.environ.get("L2XPANEL_WATCHDOG_SEC", "45"))
-# Direct agents count traffic + kick locally more often, then sync to master.
-DIRECT_AGENT_INTERVAL = int(os.environ.get("L2XPANEL_DIRECT_AGENT_SEC", "5"))
+# Direct agents: traffic harvest / local kick — once per minute is enough on 2GB hosts.
+DIRECT_AGENT_INTERVAL = int(os.environ.get("L2XPANEL_DIRECT_AGENT_SEC", "60"))
 # ss-based :443 per-IP prune; conntrack/connlimit alone leaks under reconnect storms.
 CONN_PRUNE_INTERVAL = int(os.environ.get("L2XPANEL_CONN_PRUNE_SEC", "3"))
+# NAT agent → master config pull interval
+AGENT_PULL_INTERVAL = int(os.environ.get("L2XPANEL_AGENT_PULL_SEC", "60"))
 _stop = threading.Event()
 ONLINE: dict[str, list[str]] = {}
 HISTORY = sysmon.History(DATA / "history.json")
@@ -2439,7 +2441,8 @@ def _agent_direct_connect_report(store: dict | None = None) -> None:
         _direct_agent_quota_cycle()
         return
 
-OUTBOUND_PROBE_INTERVAL = int(os.environ.get("L2XPANEL_OB_PROBE_SEC", "60"))
+# Outbound probes = reachability/loss checks for hide_unhealthy in subscriptions.
+OUTBOUND_PROBE_INTERVAL = int(os.environ.get("L2XPANEL_OB_PROBE_SEC", "180"))
 
 
 def _tg_outbound_events(events: list[dict]) -> None:
@@ -3032,12 +3035,83 @@ def _ensure_agent_sticky() -> None:
         pass
 
 
+def _disable_doh_if_on() -> None:
+    """DoH storms GIL-starve /sub on small VPS — keep it off unless explicitly re-enabled later."""
+    try:
+        with mutate(history_section="settings", history_note="disable DoH (sub perf)") as st:
+            doh = st.setdefault("settings", {}).setdefault("doh", {})
+            if doh.get("enabled"):
+                doh["enabled"] = False
+        _refresh_settings_cache()
+    except Exception:
+        pass
+
+
+def _prewarm_sub_cache() -> None:
+    """Build json+base64 bodies for active clients so first Happ hit is not 40s."""
+    if _stop.wait(8):
+        return
+    try:
+        store = _load_store()
+        s = (store.get("settings") or {}).get("sub") or {}
+        extras = {"fragment": s.get("json_fragment"), "noise": s.get("json_noise"), "mux": s.get("json_mux")}
+        host = s.get("domain") or None
+        title = s.get("title") or app_title()
+        n = 0
+        for client in store.get("clients") or []:
+            if _stop.is_set():
+                return
+            if not xray.client_access_ok(client):
+                continue
+            tok = str(client.get("sub_token") or "").strip()
+            if not tok:
+                continue
+            try:
+                ek = sub_cache.endpoints_key(store, client, host)
+                if sub_cache.get_endpoints(DATA, ek) is None:
+                    eps = xray.client_endpoints(store, client, host)
+                    sub_cache.put_endpoints(DATA, ek, eps)
+                for fmt, flat in (("json", False), ("base64", False)):
+                    key = sub_cache.make_key(
+                        token=tok, fmt=fmt, flat=flat, doh_url="", doh_tunnel=False,
+                        extras=extras, store=store, client=client,
+                    )
+                    if sub_cache.get(DATA, key) is not None:
+                        continue
+
+                    def _build(_fmt=fmt, _flat=flat, _client=client):
+                        if _fmt == "json":
+                            payload = xray.client_json_subscription_profiles(
+                                store, _client, extras,
+                                doh_url="", doh_in_tunnel=False,
+                                remarks=f"{title} · {_client.get('email')}", flat=_flat,
+                            )
+                            return json.dumps(payload, ensure_ascii=False, indent=2), "application/json"
+                        eps_local = xray.client_endpoints(store, _client, host)
+                        body_l = "\n".join(P.endpoint_to_link(e) for e in eps_local)
+                        body_l = base64.b64encode(body_l.encode()).decode()
+                        return body_l, "text/plain; charset=utf-8"
+
+                    sub_cache.get_or_build(DATA, key, _build)
+                    n += 1
+            except Exception as exc:  # noqa: BLE001
+                print(f"[l2x] sub prewarm {client.get('email')}: {exc}", flush=True)
+        print(f"[l2x] sub prewarm done builds={n} stats={sub_cache.stats()}", flush=True)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[l2x] sub prewarm: {exc}", flush=True)
+
+
 @app.on_event("startup")
 def _startup():
     _ensure_admins()
     _ensure_base_path()
     _ensure_agent_sticky()
     _refresh_settings_cache()
+    try:
+        gen = sub_cache.init(DATA)
+        print(f"[l2x] sub_cache init gen={gen}", flush=True)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[l2x] sub_cache init: {exc}", flush=True)
     # BBR + TCP buffers — without this, upload on ~100ms RTT often caps at ~10–30 Mbps
     try:
         ops.ensure_network_perf()
@@ -3073,15 +3147,19 @@ def _startup():
                 print(f"[l2x] postgres: {db_mod.status()}", flush=True)
         except Exception as exc:  # noqa: BLE001
             print(f"[l2x] postgres boot: {exc}", flush=True)
+        _disable_doh_if_on()
 
     threading.Thread(target=_bg_store_boot, name="store-boot", daemon=True).start()
-    # Free host :53 for MasterDNS: move local Pi-hole bind 53 → 5353
+    # Free host :53 for MasterDNS only when DoH stays enabled
     def _bg_pihole_dns_port():
         try:
+            doh = ((_load_store().get("settings") or {}).get("doh")) or {}
+            if not doh.get("enabled"):
+                return
             doh_mod.ensure_pihole_dns_host_port(recreate=True)
             with mutate() as st:
-                doh = st["settings"].setdefault("doh", {})
-                doh_mod.migrate_doh_upstream_port(doh)
+                d = st["settings"].setdefault("doh", {})
+                doh_mod.migrate_doh_upstream_port(d)
         except Exception:
             pass
     threading.Thread(target=_bg_pihole_dns_port, name="pihole-dns-port", daemon=True).start()
@@ -3089,6 +3167,7 @@ def _startup():
                    _panel_update_loop, _geo_update_loop, _nodes_sync_loop, _pia_loop, _outbounds_probe_loop,
                    _agent_pull_loop, _tg_backup_loop, _tspu_loop):
         threading.Thread(target=target, daemon=True).start()
+    threading.Thread(target=_prewarm_sub_cache, name="sub-prewarm", daemon=True).start()
     BOT.start()
     _sync_servers()
 
@@ -3297,7 +3376,20 @@ def _sub_response(request: Request, token: str) -> Response:
         tg_s = store["settings"].get("tg") or {}
         tg_bot = ""
         try:
-            tg_bot = BOT.username() if (tg_s.get("enabled") and tg_s.get("token")) else ""
+            if tg_s.get("enabled") and tg_s.get("token"):
+                # Never block HTML on Telegram getMe (15s) — use cache / background refresh.
+                cached_u = str(getattr(BOT, "_username", "") or "")
+                cached_at = float(getattr(BOT, "_username_checked", 0) or 0)
+                if cached_u and (time.time() - cached_at) < 3600:
+                    tg_bot = cached_u
+                else:
+                    def _refresh_bot_user():
+                        try:
+                            BOT.username()
+                        except Exception:
+                            pass
+                    threading.Thread(target=_refresh_bot_user, daemon=True).start()
+                    tg_bot = cached_u
         except Exception:
             tg_bot = ""
         # Bind works only with enabled bot + resolvable @username; section always shown
@@ -3436,15 +3528,17 @@ def _sub_response(request: Request, token: str) -> Response:
 
 
 @app.get("/sub/{token}")
-def sub_main(token: str, request: Request):
-    return _sub_response(request, token)
+async def sub_main(token: str, request: Request):
+    # Sync handler would share the default threadpool with heavy builds; isolate via threadpool
+    # so cache-hit requests still make progress while another /sub is building.
+    return await run_in_threadpool(_sub_response, request, token)
 
 
 @app.get("/api/sub/{token}")
 @app.get("/api/sub/{token}/{client_type}")
-def sub_remnawave_alias(token: str, request: Request, client_type: str = ""):
+async def sub_remnawave_alias(token: str, request: Request, client_type: str = ""):
     """Remnawave-compatible subscription path so migrated shortUuid links keep working."""
-    return _sub_response(request, token)
+    return await run_in_threadpool(_sub_response, request, token)
 
 
 @app.post("/sub/{token}/tg/link")
@@ -13013,7 +13107,7 @@ def _agent_pull_loop() -> None:
             _agent_pull_cycle()
         except Exception:
             pass
-        if _stop.wait(20):
+        if _stop.wait(max(60, int(AGENT_PULL_INTERVAL or 60))):
             return
 
 

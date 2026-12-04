@@ -1,8 +1,7 @@
-"""Ready subscription body cache (RAM + optional disk).
+"""Ready subscription body cache (RAM + disk).
 
-Rebuilds heavy Ascella/Clash/base64 payloads once per structure+health+client
-fingerprint, then serves them on subsequent /sub hits. Traffic counters do not
-invalidate bodies — subscription-userinfo headers stay live from the client row.
+Bodies rebuild on structure changes; traffic/probe flutter does not invalidate.
+``struct_gen`` is persisted so disk keys survive process restarts.
 """
 from __future__ import annotations
 
@@ -14,9 +13,9 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-# Bumped on mutate/full store saves (not traffic flushes).
 _STRUCT_GEN = 1
 _STRUCT_LOCK = threading.Lock()
+_DATA_DIR: Path | None = None
 
 _MEM: dict[str, dict[str, Any]] = {}
 _MEM_LOCK = threading.Lock()
@@ -30,16 +29,82 @@ _DISK_ENABLED = os.environ.get("L2XPANEL_SUB_CACHE_DISK", "1").strip().lower() n
 _MEM_BYTES = 0
 
 
+def _gen_path(data_dir: Path) -> Path:
+    return data_dir / "sub_cache_gen"
+
+
+def init(data_dir: Path) -> int:
+    """Load persisted struct_gen and warm RAM from disk index. Call once at startup."""
+    global _STRUCT_GEN, _DATA_DIR
+    _DATA_DIR = data_dir
+    data_dir.mkdir(parents=True, exist_ok=True)
+    path = _gen_path(data_dir)
+    gen = 1
+    try:
+        raw = path.read_text(encoding="utf-8").strip()
+        gen = max(1, int(raw or "1"))
+    except (OSError, ValueError):
+        gen = 1
+    with _STRUCT_LOCK:
+        _STRUCT_GEN = gen
+    return gen
+
+
+def _persist_gen(data_dir: Path | None, gen: int) -> None:
+    d = data_dir or _DATA_DIR
+    if d is None:
+        return
+    path = _gen_path(d)
+    tmp = path.with_suffix(".tmp")
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(str(gen), encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+
+
 def bump_structure(data_dir: Path | None = None) -> int:
-    """Invalidate all cached bodies after config/client/node/core edits."""
+    """Invalidate RAM cache after config edits. Disk kept (keys embed gen); prune orphans."""
     global _STRUCT_GEN
+    d = data_dir or _DATA_DIR
     with _STRUCT_LOCK:
         _STRUCT_GEN += 1
         gen = _STRUCT_GEN
+    _persist_gen(d, gen)
     clear_memory()
-    if data_dir is not None and _DISK_ENABLED:
-        clear_disk(data_dir)
+    # Do NOT wipe disk wholesale — that caused empty cache with live RAM hits under dual-slot.
+    if d is not None and _DISK_ENABLED:
+        prune_disk(d, keep=96)
     return gen
+
+
+def prune_disk(data_dir: Path, *, keep: int = 96) -> None:
+    """Keep newest cache files only (orphans from old gens age out)."""
+    d = data_dir / "sub_body_cache"
+    if not d.is_dir():
+        return
+    try:
+        files = [p for p in d.glob("*.json") if p.is_file()]
+        if len(files) <= keep:
+            return
+        files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        for p in files[keep:]:
+            try:
+                p.unlink()
+            except OSError:
+                pass
+        for p in d.glob("*.tmp"):
+            try:
+                p.unlink()
+            except OSError:
+                pass
+    except OSError:
+        pass
 
 
 def clear_disk(data_dir: Path) -> None:
@@ -84,13 +149,7 @@ def _as_float(v: Any) -> float | None:
 
 
 def health_stamp(store: dict) -> str:
-    """Fingerprint of *subscription visibility*, not raw probe floats.
-
-    Outbound ``last_test.loss_pct`` flutters every probe (e.g. 6.2→5.9) while the
-    node stays under ``max_loss_pct``. Embedding the raw loss in the cache key
-    forced a full /sub rebuild on every Happ refresh. Only the hide/show class
-    (and settings thresholds) belong in the key.
-    """
+    """Subscription visibility class only — not raw probe floats."""
     parts: list[str] = []
     sub = (store.get("settings") or {}).get("sub") or {}
     hide = bool(sub.get("hide_unhealthy", True))
@@ -110,7 +169,6 @@ def health_stamp(store: dict) -> str:
             or (n.get("online") is False)
             or (n.get("reverse_ok") is False)
         )
-        # 1 = may appear in sub body when hide_unhealthy applies
         vis = 1 if enabled and not (hide and unhealthy) else 0
         parts.append(f"n:{nid}:{vis}")
     for o in store.get("outbounds_custom") or []:
@@ -129,7 +187,6 @@ def health_stamp(store: dict) -> str:
 
 
 def client_stamp(client: dict) -> str:
-    """Fields that change subscription endpoint/profile content."""
     payload = {
         "e": client.get("email"),
         "u": client.get("uuid"),
@@ -245,6 +302,7 @@ def put(data_dir: Path, key: str, *, body: str, media_type: str, fmt: str) -> di
         "fmt": fmt,
         "ts": time.time(),
         "bytes": len(body.encode("utf-8")),
+        "gen": structure_gen(),
     }
     put_memory(key, entry)
     if _DISK_ENABLED:
@@ -255,13 +313,8 @@ def put(data_dir: Path, key: str, *, body: str, media_type: str, fmt: str) -> di
             os.replace(tmp, path)
         except OSError:
             try:
-                tmp.unlink(missing_ok=True)  # type: ignore[call-arg]
-            except TypeError:
-                try:
-                    if tmp.exists():
-                        tmp.unlink()
-                except OSError:
-                    pass
+                if tmp.exists():
+                    tmp.unlink()
             except OSError:
                 pass
     return entry
@@ -272,7 +325,6 @@ def get_or_build(
     key: str,
     builder: Callable[[], tuple[str, str]],
 ) -> tuple[str, str, bool]:
-    """Return (body, media_type, cache_hit). Single-flight per key."""
     hit = get(data_dir, key)
     if hit is not None:
         return str(hit["body"]), str(hit["media_type"]), True
@@ -286,7 +338,6 @@ def get_or_build(
             leader = True
 
     if not leader:
-        # Wait for the in-flight builder (cap so a stuck build cannot hang forever).
         ev.wait(timeout=180)
         hit = get(data_dir, key)
         if hit is not None:
