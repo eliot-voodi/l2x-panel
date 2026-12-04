@@ -49,6 +49,7 @@ import cheburcheck as tspu_mod
 import conn_analytics as conn_analytics
 import yacloud as yacloud_mod
 import settings_history as shist
+import sub_cache
 import sysmon
 import tgbot
 import totp
@@ -525,6 +526,11 @@ def _save_store(
                     db_mod.save_store_blob(data)
                     if kind_l == "full" and db_mod.relational_sync_enabled():
                         db_mod.sync_clients_groups(data)
+            except Exception:
+                pass
+            # Config/client/node edits → drop ready /sub bodies (traffic flushes keep cache).
+            try:
+                sub_cache.bump_structure(DATA)
             except Exception:
                 pass
 
@@ -3264,8 +3270,22 @@ def _sub_response(request: Request, token: str) -> Response:
         elif bool(s.get("json_default")):
             # json_default is for human/VPN apps without a known classic UA
             fmt = "json"
-    eps = xray.client_endpoints(store, client, s.get("domain") or None)
+    sub_host = s.get("domain") or None
+
+    def _cached_endpoints() -> list[dict]:
+        ek = sub_cache.endpoints_key(store, client, sub_host)
+        cached_eps = sub_cache.get_endpoints(DATA, ek)
+        if cached_eps is not None:
+            return cached_eps
+        eps_built = xray.client_endpoints(store, client, sub_host)
+        try:
+            sub_cache.put_endpoints(DATA, ek, eps_built)
+        except Exception:
+            pass
+        return eps_built
+
     if fmt == "html":
+        eps = _cached_endpoints()
         links = [P.endpoint_to_link(e) for e in eps]
         tg_s = store["settings"].get("tg") or {}
         tg_bot = ""
@@ -3299,9 +3319,9 @@ def _sub_response(request: Request, token: str) -> Response:
             "masterdns_links": md_links,
             "masterdns_qr": qr_svg(md_link, 4) if md_link else "",
         }, headers={"cache-control": "no-store"})
+    # Machine-readable: gate BEFORE heavy endpoint/profile build (was causing 10–60s empty 404s).
     if not xray.client_access_ok(client):
         return PlainTextResponse(xray.client_status(client), status_code=403, headers=headers)
-    # HWID gate applies only to machine-readable subscription bodies
     req_headers = {k.lower(): v for k, v in request.headers.items()}
     fallback = s.get("hwid_fallback") if s.get("hwid_fallback") in hwid.FALLBACK_MODES else "device"
     gate = hwid.gate(client, req_headers, register=True, required=hwid_required, fallback=fallback)
@@ -3314,7 +3334,8 @@ def _sub_response(request: Request, token: str) -> Response:
             c = _find_by_token(st, token)
             if c:
                 c["hwids"] = client.get("hwids") or []
-                _save_store(st)
+                # traffic kind — do not invalidate ready /sub body cache
+                _save_store(st, kind="traffic")
         return PlainTextResponse("", status_code=404, headers=headers)
     if gate.get("recorded"):
         with STORE_LOCK:
@@ -3322,8 +3343,7 @@ def _sub_response(request: Request, token: str) -> Response:
             c = _find_by_token(st, token)
             if c:
                 c["hwids"] = client.get("hwids") or []
-                _save_store(st)
-    # Successful machine-readable sub → OS/app/city×inbound analytics
+                _save_store(st, kind="traffic")
     try:
         ua_raw = request.headers.get("user-agent") or ""
         os_hdr = request.headers.get("x-device-os") or ""
@@ -3343,42 +3363,64 @@ def _sub_response(request: Request, token: str) -> Response:
     if doh_cfg.get("enabled") and client.get("doh_enabled") and client.get("doh_in_tunnel"):
         doh_url = doh_mod.public_url(store, client)
         doh_tunnel = True
-    if fmt == "json":
-        # Default: one Ascella-style profile (cascade balancers + routing).
-        # ?flat=1 → array of per-endpoint configs.
-        # Cores with Custom JSON → always an array (custom profile per core/node + auto).
-        flat = str(request.query_params.get("flat") or "").lower() in ("1", "true", "yes")
-        title = s.get("title") or f"{app_title()} · {client['email']}"
-        payload = xray.client_json_subscription_profiles(
-            store, client, extras,
-            doh_url=doh_url, doh_in_tunnel=doh_tunnel, remarks=title, flat=flat,
-        )
-        body = json.dumps(payload, ensure_ascii=False, indent=2)
-        return Response(body, media_type="application/json", headers=headers)
-    if fmt == "clash":
-        cfg = P.clash_config(eps, doh_url=doh_url, doh_in_tunnel=doh_tunnel)
-        # Quote VLESS encryption — long mlkem/x25519 strings must stay intact for Mihomo
-        for prox in cfg.get("proxies") or []:
-            if isinstance(prox, dict) and prox.get("encryption"):
-                prox["encryption"] = str(prox["encryption"])
-        body = yaml.safe_dump(
-            cfg,
-            allow_unicode=True,
-            sort_keys=False,
-            width=10_000,
-            default_style=None,
-        )
-        headers["content-disposition"] = f'attachment; filename="{filename}.yaml"'
-        return Response(body, media_type="text/yaml; charset=utf-8", headers=headers)
+    flat = str(request.query_params.get("flat") or "").lower() in ("1", "true", "yes")
     if fmt in ("singbox", "sing-box"):
-        body = json.dumps(
-            P.singbox_config(eps, doh_url=doh_url, doh_in_tunnel=doh_tunnel),
-            ensure_ascii=False, indent=2,
-        )
-        return Response(body, media_type="application/json", headers=headers)
-    body = "\n".join(P.endpoint_to_link(e) for e in eps)
-    if fmt != "plain":
-        body = base64.b64encode(body.encode()).decode()
+        fmt = "singbox"
+    if not fmt:
+        fmt = "base64"
+    cache_key = sub_cache.make_key(
+        token=str(client.get("sub_token") or token),
+        fmt=fmt,
+        flat=flat if fmt == "json" else False,
+        doh_url=doh_url,
+        doh_tunnel=doh_tunnel,
+        extras=extras,
+        store=store,
+        client=client,
+    )
+
+    def _build_body() -> tuple[str, str]:
+        if fmt == "json":
+            title_j = s.get("title") or f"{app_title()} · {client['email']}"
+            payload = xray.client_json_subscription_profiles(
+                store, client, extras,
+                doh_url=doh_url, doh_in_tunnel=doh_tunnel, remarks=title_j, flat=flat,
+            )
+            return json.dumps(payload, ensure_ascii=False, indent=2), "application/json"
+        eps_local = _cached_endpoints()
+        if fmt == "clash":
+            cfg = P.clash_config(eps_local, doh_url=doh_url, doh_in_tunnel=doh_tunnel)
+            for prox in cfg.get("proxies") or []:
+                if isinstance(prox, dict) and prox.get("encryption"):
+                    prox["encryption"] = str(prox["encryption"])
+            body_c = yaml.safe_dump(
+                cfg,
+                allow_unicode=True,
+                sort_keys=False,
+                width=10_000,
+                default_style=None,
+            )
+            return body_c, "text/yaml; charset=utf-8"
+        if fmt == "singbox":
+            body_s = json.dumps(
+                P.singbox_config(eps_local, doh_url=doh_url, doh_in_tunnel=doh_tunnel),
+                ensure_ascii=False, indent=2,
+            )
+            return body_s, "application/json"
+        body_l = "\n".join(P.endpoint_to_link(e) for e in eps_local)
+        if fmt != "plain":
+            body_l = base64.b64encode(body_l.encode()).decode()
+        return body_l, "text/plain; charset=utf-8"
+
+    try:
+        body, media_type, _hit = sub_cache.get_or_build(DATA, cache_key, _build_body)
+    except Exception:
+        body, media_type = _build_body()
+    if fmt == "clash":
+        headers["content-disposition"] = f'attachment; filename="{filename}.yaml"'
+        return Response(body, media_type=media_type, headers=headers)
+    if fmt in ("json", "singbox"):
+        return Response(body, media_type=media_type, headers=headers)
     headers["content-disposition"] = f'attachment; filename="{filename}.txt"'
     return PlainTextResponse(body, headers=headers)
 
