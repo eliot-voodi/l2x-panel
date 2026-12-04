@@ -452,7 +452,8 @@ def _load_store() -> dict:
         dirty = _normalize_store(data)
         # Never write an empty/default store over a corrupt file.
         if dirty and STORE_OK and loaded_ok:
-            _save_store(data, _already_locked=True)
+            # Normalize-only write — must not bump /sub body cache structure gen.
+            _save_store(data, _already_locked=True, kind="traffic")
         else:
             _STORE_MEM = data
             _STORE_FILE_MTIME = _store_disk_mtime()
@@ -1977,7 +1978,8 @@ def _expiry_warnings(store: dict) -> None:
                 c.pop("tg_notify_low_gb", None)
                 changed = True
         if changed:
-            _save_store(st)
+            # Notify flags only — not a config mutate (must not invalidate /sub cache).
+            _save_store(st, kind="traffic")
     for chat, text in pending:
         BOT.send(text, chat)
 
@@ -2509,7 +2511,10 @@ def _outbounds_probe_cycle() -> None:
 
     now = xray.now_utc().isoformat()
     events: list[dict] = []
-    with mutate() as st:
+    # Probe timestamps/loss flutter — traffic save only. mutate() would bump_structure
+    # and wipe ready /sub body cache every OB_PROBE_SEC even when visibility is unchanged.
+    with STORE_LOCK:
+        st = _load_store()
         for o in st.get("outbounds_custom") or []:
             tag = o.get("tag")
             if tag not in results:
@@ -2524,6 +2529,8 @@ def _outbounds_probe_cycle() -> None:
                 obs=obs_map.get(tag),
                 max_loss_pct=max_loss,
             ))
+        if STORE_OK:
+            _save_store(st, kind="traffic")
     if events:
         try:
             _tg_outbound_events(events)
@@ -6181,7 +6188,8 @@ def outbound_action(tag: str, action: str, request: Request):
         res = xray.test_outbound(store0, tag)
         health = xray.sub_health_settings(store0)
         events: list[dict] = []
-        with mutate() as store:
+        with STORE_LOCK:
+            store = _load_store()
             o = next((x for x in store["outbounds_custom"] if x["tag"] == tag), None)
             if o:
                 try:
@@ -6197,6 +6205,8 @@ def outbound_action(tag: str, action: str, request: Request):
                     obs=obs,
                     max_loss_pct=float(health.get("max_loss_pct") or 20),
                 )
+                if STORE_OK:
+                    _save_store(store, kind="traffic")
         if events:
             try:
                 _tg_outbound_events(events)
@@ -8961,7 +8971,9 @@ def _nodes_health_cycle() -> None:
     # probe_all_health already refreshes tunnel-only peers once
     events = nodes_mod.probe_all_health(snapshot, timeout=5, store=store)
     by_id = {n.get("id"): n for n in snapshot if n.get("id")}
-    with mutate() as st:
+    # Reachability/status only — must not bump /sub body cache via mutate().
+    with STORE_LOCK:
+        st = _load_store()
         for n in nodes_mod.ensure_list(st):
             src = by_id.get(n.get("id"))
             if not src:
@@ -8978,6 +8990,8 @@ def _nodes_health_cycle() -> None:
                 n["rv_conns"] = src["rv_conns"]
             elif not n.get("nat"):
                 n.pop("rv_conns", None)
+        if STORE_OK:
+            _save_store(st, kind="traffic")
     _tg_node_events(events)
 
 
@@ -9035,8 +9049,8 @@ def _tspu_cycle(*, force: bool = False) -> list[dict]:
                 return []
             events = tspu_mod.run_cycle(store, force=force)
             if STORE_OK:
-                # status fields only — skip settings_versions history spam
-                _save_store(store, kind="mutate", _already_locked=True)
+                # status fields only — traffic kind so /sub body cache is not wiped
+                _save_store(store, kind="traffic", _already_locked=True)
         if events:
             _tg_tspu_events(events)
         return events

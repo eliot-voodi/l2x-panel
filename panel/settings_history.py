@@ -39,6 +39,11 @@ _VOLATILE_CLIENT = {
 }
 _VOLATILE_INBOUND = {"traffic"}
 _VOLATILE_NODE = {"last_seen", "last_update", "online", "version", "error", "health"}
+# Probe/status flutter must not look like a config mutate (would bump /sub body cache).
+_VOLATILE_OUTBOUND = {
+    "last_test", "probe_history", "tg_high_loss", "pia_reconnected_at",
+    "traffic", "up", "down",
+}
 
 _REDACT_SEGMENTS = {
     "token", "password", "password_hash", "secret", "api_token", "agent_token",
@@ -210,6 +215,10 @@ def _strip_inbound(ib: dict) -> dict:
     return {k: deepcopy(v) for k, v in ib.items() if k not in _VOLATILE_INBOUND}
 
 
+def _strip_outbound(o: dict) -> dict:
+    return {k: deepcopy(v) for k, v in o.items() if k not in _VOLATILE_OUTBOUND}
+
+
 def _strip_settings(s: dict) -> dict:
     s = deepcopy(s or {})
     nodes = s.get("nodes")
@@ -237,6 +246,8 @@ def canonical_state(store: dict | None) -> dict:
             out[key] = [_strip_client(c) for c in val if isinstance(c, dict)]
         elif key == "inbounds" and isinstance(val, list):
             out[key] = [_strip_inbound(i) for i in val if isinstance(i, dict)]
+        elif key == "outbounds_custom" and isinstance(val, list):
+            out[key] = [_strip_outbound(o) for o in val if isinstance(o, dict)]
         elif key == "settings" and isinstance(val, dict):
             out[key] = _strip_settings(val)
         else:
