@@ -8527,6 +8527,24 @@ async def backup_restore(request: Request, file: UploadFile = File(...)):
     return go("/settings?tab=backup")
 
 
+@app.get("/api/jobs")
+def jobs_list(request: Request):
+    """JSON list of recent background jobs — for AJAX polling without full page reload."""
+    if not _user(request):
+        return JSONResponse({"ok": False, "error": "unauthorized"}, status_code=401)
+    rows = []
+    for jid, j in sorted(ops.JOBS.items(), key=lambda kv: -float(kv[1].get("started") or 0))[:20]:
+        rows.append({
+            "id": jid,
+            "name": j.get("name") or "",
+            "status": j.get("status") or "unknown",
+            "log": j.get("log") or "",
+            "started": j.get("started") or 0,
+        })
+    running = any(r.get("status") == "running" for r in rows)
+    return JSONResponse({"ok": True, "jobs": rows, "running": running})
+
+
 @app.get("/jobs/{job_id}")
 def job_status(job_id: str, request: Request):
     if not _user(request):
@@ -11004,10 +11022,13 @@ async def nodes_provision(request: Request):
     if nodes_mod._normalize_domain(domain) == nodes_mod._normalize_domain(public_host() or ""):
         flash(request, f"нельзя провиженить сам master ({domain})", "error")
         return go("/nodes")
-    running = NODES_JOB.get("id")
-    if running and ops.JOBS.get(running, {}).get("status") == "running":
-        flash(request, "Уже идёт операция с нодами", "info")
-        return go("/nodes")
+    # Parallel provisions allowed — each domain is its own background job (no NODES_JOB lock).
+    job_slug = nodes_mod.slugify(domain or name or "node")
+    job_name = f"node-provision-{job_slug}"
+    for _jid, meta in list(ops.JOBS.items()):
+        if meta.get("status") == "running" and meta.get("name") == job_name:
+            flash(request, f"Установка {domain} уже выполняется — дождитесь окончания или смотрите фоновые задачи", "info")
+            return go("/nodes")
 
     master = _load_store()
     token = nodes_mod.agent_token(master)
@@ -11063,9 +11084,14 @@ async def nodes_provision(request: Request):
             log += f"sync: {push.get('ok')} {push.get('error') or ''}\nxray: {xr.get('ok')}"
         return {"ok": True, "log": log}
 
-    NODES_JOB["id"] = ops.start_job("node-provision", job)
+    jid = ops.start_job(job_name, job)
     _tg_admin(f"🚀 Provision ноды <b>{tgbot.escape(domain)}</b> запущен", flag="notify_nodes")
-    flash(request, f"Установка ноды {domain} по SSH запущена (несколько минут). Смотрите фоновые задачи.", "info")
+    flash(
+        request,
+        f"Установка ноды {domain} запущена в фоне (задача {jid}). "
+        f"Можно сразу ставить следующую — страница не блокируется.",
+        "info",
+    )
     return go("/nodes")
 
 

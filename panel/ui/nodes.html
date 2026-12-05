@@ -608,7 +608,8 @@
     </div>
   </div>
   <div class="hint">Другой сервер (не этот master). SSH-порт любой. Обычная нода: A-запись domain → IP, открыт :80/:443 (Let's Encrypt). За NAT: домен — произвольная метка, входящие порты не нужны; нода сама подключится к домену мастера по HTTPS.</div>
-  <div class="actions mt"><button class="btn" {% if job_running %}disabled{% endif %}>Установить по SSH</button></div>
+  <div class="hint mt">Установка идёт в фоне: можно запускать несколько нод подряд, страница не блокируется и не перезагружается сама.</div>
+  <div class="actions mt"><button class="btn">Установить по SSH</button></div>
 </form>
 
 <details class="card">
