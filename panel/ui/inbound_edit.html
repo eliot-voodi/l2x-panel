@@ -354,7 +354,12 @@
   <h3>Reality</h3>
   <div class="row">
     <div><label class="f">Dest (target)</label><input name="r_dest" id="r_dest" value="{{ r.dest }}"></div>
-    <div><label class="f">Server names</label><input name="r_names" id="r_names" value="{{ r.server_names|join(',') }}"></div>
+    <div><label class="f">Server names (SNI)</label>
+      <div class="flex gap" style="align-items:stretch">
+        <input name="r_names" id="r_names" value="{{ r.server_names|join(',') }}" style="flex:1">
+        <button type="button" class="btn sm ghost" id="btn_reality_scan" title="Проверить SNI с ноды">Проверить</button>
+      </div>
+    </div>
   </div>
   <div class="row">
     <div><label class="f">Xver</label><input name="r_xver" type="number" min="0" max="2" value="{{ r.xver or 0 }}"></div>
@@ -453,11 +458,39 @@
   {% if not is_new %}<a class="btn ghost" href="{{ bp }}/inbounds/{{ ib.id }}/export" target="_blank">Xray JSON</a>{% endif %}
 </div>
 </form>
+
+<dialog id="dlg_reality_scan" style="max-width:560px">
+  <div class="card-head">
+    <h3>Сканирование цели Reality</h3>
+    <button type="button" class="btn ghost sm" onclick="this.closest('dialog').close()">✕</button>
+  </div>
+  <p class="hint" style="margin-top:0">Проверка dest/SNI как маскировки REALITY (нужны TLS&nbsp;1.3 и HTTP/2). Скан идёт <b>с выбранной ноды</b> — именно она будет ходить на dest.</p>
+  <div class="row">
+    <div style="flex:2"><label class="f">Цели (dest)</label><input id="rs_target" class="mono" placeholder="www.cloudflare.com:443"></div>
+    <div style="max-width:7rem"><label class="f">Тайм-аут (с)</label><input id="rs_timeout" type="number" min="2" max="30" value="10"></div>
+  </div>
+  <div class="row">
+    <div><label class="f">SNI</label><input id="rs_sni" class="mono" placeholder="www.cloudflare.com"></div>
+    <div><label class="f">Нода</label>
+      <select id="rs_node">
+        <option value="">Этот сервер (мастер)</option>
+      </select>
+    </div>
+  </div>
+  <div id="rs_banner" class="mt" style="display:none;padding:.75rem 1rem;border-radius:12px;border:1px solid var(--border)"></div>
+  <div id="rs_checks" class="mt" style="display:none"></div>
+  <div id="rs_cert" class="mt hint" style="display:none"></div>
+  <div class="actions mt">
+    <button type="button" class="btn ghost" onclick="this.closest('dialog').close()">Отмена</button>
+    <button type="button" class="btn" id="rs_run">Сканировать</button>
+  </div>
+</dialog>
 {% endblock %}
 {% block scripts %}
 <script>
   var BP = {{ bp|tojson }};
   var INITIAL_ISSUES = {{ (lint_issues or [])|tojson }};
+  var REALITY_SCAN_NODES = {{ (reality_scan_nodes or [])|tojson }};
   function sync() {
     var p = document.getElementById('protocol').value;
     var n = document.getElementById('network').value;
@@ -779,6 +812,107 @@
     cc.addEventListener('change', sync);
     rm.addEventListener('input', sync);
     sync();
+  })();
+
+  (function () {
+    var btn = document.getElementById('btn_reality_scan');
+    var dlg = document.getElementById('dlg_reality_scan');
+    if (!btn || !dlg) return;
+    var sel = document.getElementById('rs_node');
+    (REALITY_SCAN_NODES || []).forEach(function (n) {
+      var o = document.createElement('option');
+      o.value = n.id || '';
+      o.textContent = (n.name || n.id) + (n.domain ? ' · ' + n.domain : '') + (n.online ? '' : ' (offline)');
+      sel.appendChild(o);
+    });
+    if (REALITY_SCAN_NODES && REALITY_SCAN_NODES.length === 1) {
+      sel.value = REALITY_SCAN_NODES[0].id || '';
+    }
+    function mark(ok, text) {
+      return '<div class="flex between" style="padding:.35rem 0;border-bottom:1px dashed var(--border);font-size:.86rem">'
+        + '<span>' + (ok ? '<span class="badge ok">✓</span> ' : '<span class="badge err">✕</span> ') + text.label + '</span>'
+        + '<span class="mono dim">' + (text.value || '—') + '</span></div>';
+    }
+    function firstName(v) {
+      v = String(v || '').trim();
+      if (!v) return '';
+      return v.split(/[\s,;]+/)[0];
+    }
+    btn.addEventListener('click', function () {
+      document.getElementById('rs_target').value = (document.getElementById('r_dest') || {}).value || '';
+      document.getElementById('rs_sni').value = firstName((document.getElementById('r_names') || {}).value || '');
+      document.getElementById('rs_banner').style.display = 'none';
+      document.getElementById('rs_checks').style.display = 'none';
+      document.getElementById('rs_cert').style.display = 'none';
+      dlg.showModal();
+    });
+    document.getElementById('rs_run').addEventListener('click', function () {
+      var runBtn = document.getElementById('rs_run');
+      var target = (document.getElementById('rs_target').value || '').trim();
+      var sni = firstName(document.getElementById('rs_sni').value || '');
+      var timeout = parseInt(document.getElementById('rs_timeout').value, 10) || 10;
+      var nodeId = sel.value || '';
+      var xver = parseInt((document.querySelector('input[name="r_xver"]') || {}).value || '0', 10) || 0;
+      if (!target) { alert('Укажите dest'); return; }
+      runBtn.disabled = true;
+      runBtn.textContent = 'Скан…';
+      fetch(BP + '/api/reality/scan', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+        body: JSON.stringify({ target: target, sni: sni, timeout: timeout, node_id: nodeId, xver: xver })
+      }).then(function (r) { return r.json(); }).then(function (d) {
+        runBtn.disabled = false;
+        runBtn.textContent = 'Сканировать';
+        var r = (d.results && d.results[0]) || d;
+        if (!r || (d.ok === false && !r.target && d.error)) {
+          alert(d.error || d.node_error || 'ошибка сканирования');
+          return;
+        }
+        var banner = document.getElementById('rs_banner');
+        var ok = !!r.feasible;
+        banner.style.display = '';
+        banner.style.borderColor = ok ? 'var(--ok)' : 'var(--danger)';
+        banner.style.background = ok ? 'var(--ok-soft)' : 'var(--danger-soft)';
+        var where = r.via || d.via || (nodeId ? 'node' : 'local');
+        var ipLine = (r.host || sni || '') + (r.ip ? ' (' + r.ip + ')' : '') + ':' + (r.port || 443)
+          + (r.latency_ms ? ' · ' + r.latency_ms + ' ms' : '')
+          + (where ? ' · ' + where : '');
+        if (d.node_fallback) ipLine += ' · fallback мастер (' + (d.node_error || '') + ')';
+        banner.innerHTML = '<div class="flex between" style="gap:.75rem;flex-wrap:wrap"><b>'
+          + (ok ? 'Подходящая цель Reality' : 'Неподходящая цель Reality') + '</b>'
+          + '<span class="mono small">' + ipLine + '</span></div>'
+          + (r.reason && !ok ? '<div class="small mt">' + r.reason + '</div>' : '');
+        var checks = document.getElementById('rs_checks');
+        checks.style.display = '';
+        checks.innerHTML =
+          mark(!!r.tls13, { label: 'TLS 1.3', value: r.tls_version ? ('TLS ' + r.tls_version) : '—' })
+          + mark(!!r.h2, { label: 'HTTP/2 (ALPN)', value: r.alpn || '—' })
+          + mark(!!r.x25519, { label: 'Обмен ключами X25519', value: r.curve_id || (r.x25519 ? 'X25519' : '—') })
+          + mark(!!r.pq, { label: 'Постквантовый (X25519MLKEM768)', value: r.pq ? 'X25519MLKEM768' : 'Не объявлен' })
+          + mark(!!r.http3, { label: 'HTTP/3 (объявлен)', value: r.http3 ? 'h3' : 'Не объявлен' })
+          + mark(!!r.cert_valid, { label: 'Действительный сертификат', value: r.cert_issuer || '—' });
+        var cert = document.getElementById('rs_cert');
+        cert.style.display = '';
+        var names = (r.server_names || []).map(function (n) {
+          return '<span class="badge">' + n + '</span>';
+        }).join(' ');
+        cert.innerHTML = '<div>Субъект: <b class="mono">' + (r.cert_subject || '—') + '</b></div>'
+          + '<div>Истекает: ' + (r.not_after_human || r.not_after || '—') + '</div>'
+          + '<div class="mt">Имена серверов сертификата (действительные SNI): ' + (names || '—') + '</div>';
+        // Apply discovered names back if empty SNI
+        if (ok && r.server_names && r.server_names.length) {
+          var namesEl = document.getElementById('r_names');
+          var destEl = document.getElementById('r_dest');
+          if (namesEl && !firstName(namesEl.value)) namesEl.value = r.server_names[0];
+          if (destEl && r.host && !(destEl.value || '').trim()) destEl.value = r.host + ':' + (r.port || 443);
+        }
+      }).catch(function (e) {
+        runBtn.disabled = false;
+        runBtn.textContent = 'Сканировать';
+        alert(String(e));
+      });
+    });
   })();
 </script>
 {% endblock %}

@@ -183,6 +183,7 @@ MANAGE_READ = frozenset({
     "", "snapshot", "status", "check_xray", "get_logs", "xray_config", "xray_debug",
     "nodes",
     "doh_status", "doh_stats",
+    "reality_scan",
 })
 # Mutating ops OK on agents; blocked on master unless allow_master_manage
 MANAGE_WRITE = frozenset({

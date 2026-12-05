@@ -676,12 +676,28 @@ def _cores_scope_ctx(request: Request) -> dict:
     cid = str(request.session.get(cores_mod.EDIT_CORE_SESSION) or "").strip()
     active = cores_mod.core_by_id(store, cid) if cid else None
     node_dom = cores_mod.core_node_domain(store, cid) if cid else ""
+    # Reality SNI probe: nodes of the active core, or all enabled nodes on master scope
+    src_nodes = cores_mod.nodes_for_core(store, cid) if cid else [
+        n for n in nodes_mod.ensure_list(store) if isinstance(n, dict)
+    ]
+    scan_nodes = []
+    for n in src_nodes:
+        if not n.get("enabled", True):
+            continue
+        scan_nodes.append({
+            "id": n.get("id") or "",
+            "name": n.get("name") or n.get("domain") or n.get("id") or "node",
+            "domain": nodes_mod.node_public_domain(n),
+            "online": bool(n.get("online")),
+            "nat": bool(n.get("nat")),
+        })
     return {
         "cores_list": cores,
         "active_core_id": (active or {}).get("id") or "",
         "active_core_name": (active or {}).get("name") or "",
         "core_scope_master": not bool(active),
         "core_node_domain": node_dom,
+        "reality_scan_nodes": scan_nodes,
     }
 
 
@@ -6367,6 +6383,86 @@ def api_vlessenc(request: Request):
     if not _user(request):
         return JSONResponse({"ok": False, "error": "auth"}, status_code=401)
     return xray.generate_vless_encryption()
+
+
+@app.post("/api/reality/scan")
+async def api_reality_scan(request: Request):
+    """Probe Reality dest/SNI — locally or on a selected node via /agent/manage."""
+    if not _user(request):
+        return JSONResponse({"ok": False, "error": "auth"}, status_code=401)
+    ctype = (request.headers.get("content-type") or "").lower()
+    body: dict = {}
+    form = None
+    if "json" in ctype:
+        try:
+            raw = await request.json()
+            body = raw if isinstance(raw, dict) else {}
+        except Exception:
+            body = {}
+    else:
+        form = await request.form()
+
+    def _g(key: str, default: str = "") -> str:
+        if body:
+            v = body.get(key)
+            return str(v if v is not None else default)
+        return str((form or {}).get(key) or default)
+
+    target = _g("target") or _g("dest") or _g("r_dest")
+    sni = _g("sni") or _g("server_name") or _g("r_names")
+    # First name if comma/newline list
+    if sni:
+        sni = re.split(r"[\s,;]+", sni.strip())[0]
+    timeout = max(2.0, min(30.0, _float(_g("timeout"), 10)))
+    xver = max(0, min(2, _int(_g("xver"), 0)))
+    allow_private = _g("allow_private") in ("1", "true", "yes", "on")
+    node_id = _g("node_id").strip()
+
+    import reality_scan as rscan
+
+    if not target.strip():
+        return JSONResponse({"ok": False, "error": "укажите dest / цель", "results": []})
+
+    # Prefer probing from the node — Reality inbound dials dest from there.
+    if node_id:
+        store = _load_store()
+        node = next((n for n in nodes_mod.ensure_list(store) if n.get("id") == node_id), None)
+        if not node:
+            return JSONResponse({"ok": False, "error": "нода не найдена", "results": []})
+        rem = nodes_mod.manage_request(
+            node,
+            action="reality_scan",
+            params={
+                "target": target,
+                "sni": sni,
+                "timeout": timeout,
+                "xver": xver,
+                "allow_private": "1" if allow_private else "0",
+            },
+            timeout=max(15, int(timeout) + 10),
+        )
+        if rem.get("ok") and (rem.get("results") is not None or rem.get("feasible") is not None):
+            for r in rem.get("results") or []:
+                if isinstance(r, dict):
+                    r["via"] = f"node:{node.get('name') or node_id}"
+            rem.setdefault("node_id", node_id)
+            rem.setdefault("node_name", node.get("name") or node_id)
+            return JSONResponse(rem)
+        # Older agent without reality_scan — fall back to local with note
+        local = rscan.scan_targets(
+            target, sni=sni, timeout=timeout, xver=xver, allow_private=allow_private,
+        )
+        local["via"] = "local"
+        local["node_fallback"] = True
+        local["node_error"] = rem.get("error") or "нода не выполнила сканирование"
+        for r in local.get("results") or []:
+            if isinstance(r, dict):
+                r["via"] = "local"
+        return JSONResponse(local)
+
+    return JSONResponse(rscan.scan_targets(
+        target, sni=sni, timeout=timeout, xver=xver, allow_private=allow_private,
+    ))
 
 
 @app.post("/outbounds/{tag}/{action}")
@@ -12453,6 +12549,21 @@ def _manage_action(action: str, payload: dict) -> dict:
             "user": user,
             "ttl_sec": 60,
         }
+
+    if action == "reality_scan":
+        import reality_scan as rscan
+        target = str(payload.get("target") or payload.get("dest") or "")
+        sni = str(payload.get("sni") or payload.get("server_name") or "")
+        if sni:
+            sni = re.split(r"[\s,;]+", sni.strip())[0]
+        timeout = max(2.0, min(30.0, _float(payload.get("timeout"), 10)))
+        xver = max(0, min(2, _int(payload.get("xver"), 0)))
+        allow_private = str(payload.get("allow_private") or "") in ("1", "true", "yes", "on")
+        out = rscan.scan_targets(
+            target, sni=sni, timeout=timeout, xver=xver, allow_private=allow_private,
+        )
+        out["via"] = "agent"
+        return out
 
     if action == "doh_status":
         cfg = {**doh_mod.default_settings(), **((_load_store().get("settings") or {}).get("doh") or {})}
