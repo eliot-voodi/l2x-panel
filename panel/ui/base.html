@@ -299,7 +299,7 @@
   {% block bare %}{% endblock %}
 {% endif %}
 {% if flash %}
-<div class="toast {{ flash.level }}" id="toast">
+<div class="toast {{ flash.level }}" id="toast"{% if flash.focus %} data-focus="{{ flash.focus }}"{% endif %}>
   <span>{{ flash.message }}</span>
   <button class="btn ghost sm" onclick="this.parentElement.remove()">✕</button>
 </div>
@@ -307,6 +307,77 @@
 {% endif %}
 <script>
   window.BP = {{ bp|tojson }};
+  window.L2X_FLASH_FOCUS = {{ (flash.focus if flash and flash.focus else '')|tojson }};
+  window.L2X_FLASH_LEVEL = {{ (flash.level if flash else '')|tojson }};
+  window.L2X_FLASH_MSG = {{ (flash.message if flash else '')|tojson }};
+  /** Scroll/highlight a form control by name or id (unhide parents if needed). */
+  window.l2xFocusField = function (name) {
+    if (!name) return false;
+    var sel = '[name="' + String(name).replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"], #' + String(name).replace(/[^A-Za-z0-9_-]/g, '');
+    var el = document.querySelector(sel);
+    if (!el) return false;
+    var node = el;
+    while (node && node !== document.body) {
+      if (node.hidden) node.hidden = false;
+      if (node.getAttribute && node.getAttribute('hidden') !== null) node.removeAttribute('hidden');
+      if (node.style && node.style.display === 'none') node.style.display = '';
+      node = node.parentElement;
+    }
+    el.classList.add('invalid');
+    try { el.scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch (e1) {
+      try { el.scrollIntoView(true); } catch (e2) {}
+    }
+    setTimeout(function () {
+      try { el.focus({ preventScroll: true }); } catch (e3) {
+        try { el.focus(); } catch (e4) {}
+      }
+    }, 120);
+    return true;
+  };
+  (function () {
+    function guessFocusFromMessage(msg) {
+      var low = String(msg || '').toLowerCase();
+      var rules = [
+        [/tag|тег/, 'tag'],
+        [/порт|port/, 'port'],
+        [/domain|домен|share_host|public_host/, 'share_host'],
+        [/path|путь/, 'path'],
+        [/reality|private key/, 'r_priv'],
+        [/short.?id/, 'r_sids'],
+        [/cert|tls|certificate/, 'tls_cert'],
+        [/password|пароль/, 'password'],
+        [/username|логин|login/, 'username'],
+        [/email/, 'email'],
+        [/uuid/, 'uuid'],
+        [/flow|vision/, 'flow'],
+        [/fallback/, 'fallbacks_enabled'],
+        [/decrypt|encryption/, 'vless_decryption'],
+        [/outbound|исходящ/, 'outbound']
+      ];
+      for (var i = 0; i < rules.length; i++) {
+        if (rules[i][0].test(low)) return rules[i][1];
+      }
+      return '';
+    }
+    function runFocus() {
+      var name = window.L2X_FLASH_FOCUS || '';
+      if (!name && window.L2X_FLASH_LEVEL === 'error') {
+        name = guessFocusFromMessage(window.L2X_FLASH_MSG);
+      }
+      if (!name) return;
+      if (!window.l2xFocusField(name)) {
+        var errEl = document.querySelector('.field-err, input.invalid, .badge.err');
+        if (errEl) {
+          try { errEl.scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch (e) {}
+        }
+      }
+    }
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', function () { setTimeout(runFocus, 80); });
+    } else {
+      setTimeout(runFocus, 80);
+    }
+  })();
   (function () {
     var meta = document.querySelector('meta[name="csrf-token"]');
     var tok = meta ? meta.getAttribute('content') : '';
@@ -441,7 +512,14 @@
       e.stopPropagation();
       alert('Заполните обязательные поля (*):\n• ' + bad.join('\n• '));
       var first = form.querySelector('.invalid');
-      if (first && first.focus) try { first.focus(); } catch (err) {}
+      if (first) {
+        if (window.l2xFocusField && first.getAttribute('name')) {
+          window.l2xFocusField(first.getAttribute('name'));
+        } else {
+          try { first.scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch (err) {}
+          try { first.focus({ preventScroll: true }); } catch (err2) { try { first.focus(); } catch (err3) {} }
+        }
+      }
     }
   }, true);
 </script>

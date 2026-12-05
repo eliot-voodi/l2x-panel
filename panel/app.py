@@ -1342,12 +1342,57 @@ for _name, _fn in {
 templates.env.globals["P"] = P
 
 
-def flash(request: Request, message: str, level: str = "info") -> None:
-    request.session["flash"] = {"message": message, "level": level}
+def flash(request: Request, message: str, level: str = "info", *, focus: str | None = None) -> None:
+    """Show toast. Optional ``focus`` = form input name/id to scroll+highlight after redirect."""
+    payload: dict[str, Any] = {"message": message, "level": level}
+    if focus:
+        payload["focus"] = str(focus).strip()
+    request.session["flash"] = payload
 
 
 def pop_flash(request: Request):
     return request.session.pop("flash", None)
+
+
+def _focus_from_issues(issues: list[dict] | None) -> str:
+    """First ERROR field name from lint-style issues, else empty."""
+    for i in issues or []:
+        if not isinstance(i, dict):
+            continue
+        if str(i.get("level") or "") != "error":
+            continue
+        f = str(i.get("field") or "").strip()
+        if f:
+            return f
+    return ""
+
+
+def _guess_form_focus(err: str) -> str:
+    """Best-effort map of common save-error text → form field name."""
+    low = (err or "").lower()
+    if not low:
+        return ""
+    rules = (
+        (("tag уже", "такой tag", "invalid tag", "имя правила"), "tag"),
+        (("порт", "port "), "port"),
+        (("domain", "домен", "public_host", "share_host", "hostname"), "share_host"),
+        (("path", "путь"), "path"),
+        (("reality", "private key", "public key"), "r_priv"),
+        (("shortid", "short id"), "r_sids"),
+        (("certificate", "cert", "tls"), "tls_cert"),
+        (("password", "пароль"), "password"),
+        (("username", "логин", "login"), "username"),
+        (("email", "клиент"), "email"),
+        (("outbound", "исходящ"), "outbound"),
+        (("uuid",), "uuid"),
+        (("flow", "vision"), "flow"),
+        (("fallback",), "fallbacks_enabled"),
+        (("decrypt", "encryption"), "vless_decryption"),
+    )
+    for keys, field in rules:
+        if any(k in low for k in keys):
+            return field
+    return ""
 
 
 def go(path: str) -> RedirectResponse:
@@ -4440,15 +4485,19 @@ async def inbound_save(request: Request):
             mine = [p for p in problems if p.startswith(f"{ib['tag']}:") or ib["share_host"] and p.startswith(ib["share_host"])]
             if mine:
                 err = mine[0]
+        focus = ""
         if not err:
             bad = [i for i in inbound_lint.inbound_issues(plan_store, ib) if i["level"] == inbound_lint.ERROR]
             if bad:
                 err = "Исправьте: " + "; ".join(i["msg"] for i in bad[:3])
+                focus = _focus_from_issues(bad)
+        if err and not focus:
+            focus = _guess_form_focus(err) or "tag"
         ib_back = _safe_next(form.get("next"), "") or (
             _core_editor_back(request, "inbounds") or "/inbounds"
         )
         if err:
-            flash(request, err, "error")
+            flash(request, err, "error", focus=focus)
             edit_url = f"/inbounds/{ib_id}/edit" if ib_id else "/inbounds/new"
             if form.get("next"):
                 edit_url += f"?next={str(form.get('next'))}"
@@ -5177,7 +5226,7 @@ async def client_save(request: Request):
             c = xray.ensure_client({"email": "", "sub_token": secrets.token_urlsafe(18)})
         err = _client_form(form, store, c)
         if err:
-            flash(request, err, "error")
+            flash(request, err, "error", focus=_guess_form_focus(err) or "email")
             return go(f"/clients/{original}/edit" if original else "/clients/new")
         if not original:
             store["clients"].append(c)
@@ -6154,20 +6203,21 @@ async def outbound_add(request: Request):
         else:
             raise ValueError("неизвестный режим")
     except Exception as exc:  # noqa: BLE001
-        flash(request, f"Outbound: {exc}", "error")
+        msg = f"Outbound: {exc}"
+        flash(request, msg, "error", focus=_guess_form_focus(msg) or "tag")
         return go(_safe_next(form.get("next"), _core_editor_back(request, "outbounds") or "/outbounds"))
     wrap_on = form.get("wrap_on") == "1"
     wrap_via = str(form.get("wrap_via") or "").strip()
     if wrap_on and wrap_via:
         known = set(xray.all_outbound_tags(_load_store()))
         if wrap_via not in known:
-            flash(request, f"Outbound: неизвестный via «{wrap_via}»", "error")
+            flash(request, f"Outbound: неизвестный via «{wrap_via}»", "error", focus="wrap_via")
             return go(_safe_next(form.get("next"), _core_editor_back(request, "outbounds") or "/outbounds"))
     wrap_err = _apply_outbound_wrap(
         config, wrap_on=wrap_on, wrap_via=wrap_via, self_tag=edit_tag or tag,
     )
     if wrap_err:
-        flash(request, f"Outbound: {wrap_err}", "error")
+        flash(request, f"Outbound: {wrap_err}", "error", focus=_guess_form_focus(wrap_err) or "wrap_via")
         return go(_safe_next(form.get("next"), _core_editor_back(request, "outbounds") or "/outbounds"))
     prop_note = ""
     with mutate() as store:
@@ -6207,7 +6257,7 @@ async def outbound_add(request: Request):
         _core_editor_back(request, "outbounds") or "/outbounds"
     )
     if err:
-        flash(request, err, "error")
+        flash(request, err, "error", focus=_guess_form_focus(err) or "tag")
         return go(ob_back)
     xr = _apply_xray_after_config(xray_only=True)
     if not xr.get("ok"):
@@ -6215,7 +6265,13 @@ async def outbound_add(request: Request):
         if not xr.get("skipped_core_edit"):
             with mutate(edit_core_id="") as store:
                 store["outbounds_custom"] = previous
-        flash(request, f"Outbound {tag} не сохранён — Xray отклонил конфиг: {xr.get('error')}", "error")
+        xerr = str(xr.get("error") or "")
+        flash(
+            request,
+            f"Outbound {tag} не сохранён — Xray отклонил конфиг: {xerr}",
+            "error",
+            focus=_guess_form_focus(xerr) or "tag",
+        )
         return go(ob_back)
     act = "обновлён" if edit_tag else "добавлен"
     _tg_change(f"📤 Outbound <b>{tgbot.escape(tag)}</b> {act}")
@@ -6652,19 +6708,19 @@ async def routing_add(request: Request):
     form = await request.form()
     rule, err = _route_rule_from_form(form)
     if err or not rule:
-        flash(request, err or "Ошибка формы", "error")
+        flash(request, err or "Ошибка формы", "error", focus=_guess_form_focus(err or "") or "name")
         return go("/routing")
     name = rule["name"]
     with mutate() as store:
         if not name or any(r.get("name") == name for r in store["routes"]):
-            flash(request, "Нужно уникальное имя правила", "error")
+            flash(request, "Нужно уникальное имя правила", "error", focus="name")
             return go("/routing")
         rule["enabled"] = True
         store["routes"].append(rule)
         lint_err = _routing_lint_or_flash(request, store)
         if lint_err:
             store["routes"].pop()
-            flash(request, lint_err, "error")
+            flash(request, lint_err, "error", focus=_guess_form_focus(lint_err) or "name")
             return go("/routing")
     xr = _apply_xray_after_config(xray_only=True)
     _tg_change(
@@ -6695,7 +6751,7 @@ async def routing_save(name: str, request: Request):
             flash(request, "Правило не найдено", "error")
             return go("/routing")
         if new_name != name and any(r.get("name") == new_name for r in routes):
-            flash(request, f"Имя «{new_name}» уже занято", "error")
+            flash(request, f"Имя «{new_name}» уже занято", "error", focus="name")
             return go("/routing")
         prev = routes[idx]
         rule["enabled"] = form.get("enabled") == "1"
@@ -6703,7 +6759,7 @@ async def routing_save(name: str, request: Request):
         lint_err = _routing_lint_or_flash(request, store)
         if lint_err:
             routes[idx] = prev
-            flash(request, lint_err, "error")
+            flash(request, lint_err, "error", focus=_guess_form_focus(lint_err) or "name")
             return go("/routing")
     xr = _apply_xray_after_config(xray_only=True)
     _tg_change(
@@ -6731,7 +6787,7 @@ def routing_preset(key: str, request: Request):
         lint_err = _routing_lint_or_flash(request, store)
         if lint_err:
             store["routes"].pop(0)
-            flash(request, lint_err, "error")
+            flash(request, lint_err, "error", focus=_guess_form_focus(lint_err) or "name")
             return go("/routing")
     xr = _apply_xray_after_config(xray_only=True)
     _tg_change(f"🗺 Routing: preset <b>{tgbot.escape(preset['name'])}</b> добавлен")

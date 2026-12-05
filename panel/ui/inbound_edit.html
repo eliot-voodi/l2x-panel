@@ -733,14 +733,24 @@
       runCheck();
     });
     form.addEventListener('submit', function (e) {
-      if (lastHasError && form.querySelectorAll('.field-err').length) {
+      var firstErr = form.querySelector('.field-err');
+      if (lastHasError && firstErr) {
         e.preventDefault();
-        panel.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        try { firstErr.scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch (err) {}
+        try { firstErr.focus({ preventScroll: true }); } catch (err2) { try { firstErr.focus(); } catch (err3) {} }
+        if (panel) try { panel.scrollIntoView({ behavior: 'smooth', block: 'nearest' }); } catch (err4) {}
         alert('Исправьте подсвеченные ошибки перед сохранением');
       }
     });
     if (INITIAL_ISSUES && INITIAL_ISSUES.length) {
       render({ issues: INITIAL_ISSUES, xray: {} });
+      var fe = form.querySelector('.field-err');
+      if (fe && window.L2X_FLASH_LEVEL === 'error') {
+        setTimeout(function () {
+          try { fe.scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch (e) {}
+          try { fe.focus({ preventScroll: true }); } catch (e2) {}
+        }, 100);
+      }
     }
     setTimeout(runCheck, 200);
   })();
