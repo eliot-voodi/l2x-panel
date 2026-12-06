@@ -182,83 +182,117 @@
     <h3 style="margin:0">Протоколы (пресеты)</h3>
   </div>
 
-  <form class="card" method="post" action="{{ bp }}/cores/{{ core.id }}/panel/inbounds/presets" style="max-width:920px">
+  <style>
+    details.preset-fold {
+      margin-bottom: .55rem; padding: .55rem .85rem; background: var(--surface-2);
+      border: 1px solid var(--border); border-radius: 10px;
+    }
+    details.preset-fold > summary {
+      cursor: pointer; list-style: none; display: flex; align-items: center;
+      justify-content: space-between; gap: .75rem; flex-wrap: wrap;
+    }
+    details.preset-fold > summary::-webkit-details-marker { display: none }
+    details.preset-fold > summary::before {
+      content: '▸'; color: var(--dim); font-size: .85rem; margin-right: .2rem;
+    }
+    details.preset-fold[open] > summary::before { content: '▾' }
+    details.preset-fold .preset-st { font-size: .82rem; margin-left: .35rem }
+    details.preset-fold .preset-st.ok { color: var(--ok) }
+    details.preset-fold .preset-st.bad { color: var(--danger) }
+    #preset-check-sum { margin-top: .75rem; font-size: .9rem; color: var(--muted) }
+  </style>
+
+  <form class="card" method="post" action="{{ bp }}/cores/{{ core.id }}/panel/inbounds/presets" style="max-width:920px" id="form-core-presets">
     <div class="hint" style="margin-bottom:1rem">
       Включайте протоколы чекбоксами — inbounds и nginx front (:443 SNI / path) генерируются автоматически.
-      После сохранения нажмите <b>Применить</b>.
+      После сохранения нажмите <b>Применить</b>. Карточки сворачиваются — клик по заголовку.
     </div>
 
     {% for key in preset_keys %}
     {% set meta = preset_meta[key] %}
     {% set f = pp[key] if pp[key] is mapping else {} %}
     {% set on = key in pp_en %}
-    <div class="card" style="margin-bottom:.75rem;padding:.85rem 1rem;background:var(--surface-2)">
-      <label class="check" style="font-weight:600">
-        <input type="checkbox" name="preset_enabled" value="{{ key }}" {% if on %}checked{% endif %}>
-        {{ meta.title }}
-        <span class="badge" style="margin-left:.35rem">{{ meta.front }}{% if f.direct %}→direct{% endif %}</span>
-      </label>
-      <div class="row mt" style="opacity:{% if on %}1{% else %}.55{% endif %}">
-        <div style="max-width:110px">
-          <label class="f">Port</label>
-          <input name="preset_{{ key }}_port" type="number" min="1" max="65535" value="{{ f.port or meta.default_port }}">
+    <details class="preset-fold"{% if on %} open{% endif %}>
+      <summary>
+        <span style="display:flex;align-items:center;flex-wrap:wrap;gap:.35rem;min-width:0">
+          <label class="check" style="font-weight:600" onclick="event.stopPropagation()">
+            <input type="checkbox" name="preset_enabled" value="{{ key }}" {% if on %}checked{% endif %}
+                   onchange="var d=this.closest('details'); if(d) d.open=this.checked">
+            {{ meta.title }}
+          </label>
+          <span class="badge">{{ meta.front }}{% if f.direct %}→direct{% endif %}</span>
+          <span class="preset-st" id="preset-st-{{ key }}"></span>
+        </span>
+        <span class="dim small mono">:{{ f.port or meta.default_port }}</span>
+      </summary>
+      <div class="preset-body" style="margin-top:.65rem;opacity:{% if on %}1{% else %}.55{% endif %}">
+        <div class="row">
+          <div style="max-width:110px">
+            <label class="f">Port</label>
+            <input name="preset_{{ key }}_port" type="number" min="1" max="65535" value="{{ f.port or meta.default_port }}">
+          </div>
+          <div style="max-width:10rem">
+            <label class="f">Fingerprint</label>
+            <select name="preset_{{ key }}_fp">
+              {% for fp in preset_fps %}
+              <option value="{{ fp }}" {% if (f.fp or 'firefox') == fp %}selected{% endif %}>{{ fp }}</option>
+              {% endfor %}
+            </select>
+          </div>
+          <div style="flex:1">
+            <label class="f">Remark</label>
+            <input name="preset_{{ key }}_remark" value="{{ f.remark or meta.title }}">
+          </div>
+          <div>{{ m.check('preset_' ~ key ~ '_direct', f.direct, 'Direct (свой порт, без nginx :443)') }}</div>
         </div>
-        <div style="max-width:10rem">
-          <label class="f">Fingerprint</label>
-          <select name="preset_{{ key }}_fp">
-            {% for fp in preset_fps %}
-            <option value="{{ fp }}" {% if (f.fp or 'firefox') == fp %}selected{% endif %}>{{ fp }}</option>
-            {% endfor %}
-          </select>
+
+        {% if key.startswith('reality') %}
+        <div class="row mt">
+          <div><label class="f">Reality SNI</label>
+            <input name="preset_{{ key }}_sni" value="{{ f.sni or 'www.cloudflare.com' }}" placeholder="www.cloudflare.com"></div>
+          <div><label class="f">Dest</label>
+            <input name="preset_{{ key }}_dest" value="{{ f.dest or 'www.cloudflare.com:443' }}" placeholder="host:443"></div>
+          <div style="max-width:10rem"><label class="f">Short ID</label>
+            <input name="preset_{{ key }}_short_id" class="mono" value="{{ f.short_id or '' }}"></div>
         </div>
-        <div style="flex:1">
-          <label class="f">Remark</label>
-          <input name="preset_{{ key }}_remark" value="{{ f.remark or meta.title }}">
+        <div class="row mt">
+          <div><label class="f">Private key</label>
+            <input name="preset_{{ key }}_private_key" class="mono" value="{{ f.private_key or '' }}" placeholder="авто при сохранении"></div>
+          <div><label class="f">Public key</label>
+            <input name="preset_{{ key }}_public_key" class="mono" value="{{ f.public_key or '' }}" placeholder="авто"></div>
         </div>
-        <div>{{ m.check('preset_' ~ key ~ '_direct', f.direct, 'Direct (свой порт, без nginx :443)') }}</div>
-      </div>
+        {% endif %}
 
-      {% if key.startswith('reality') %}
-      <div class="row mt">
-        <div><label class="f">Reality SNI</label>
-          <input name="preset_{{ key }}_sni" value="{{ f.sni or 'www.cloudflare.com' }}" placeholder="www.cloudflare.com"></div>
-        <div><label class="f">Dest</label>
-          <input name="preset_{{ key }}_dest" value="{{ f.dest or 'www.cloudflare.com:443' }}" placeholder="host:443"></div>
-        <div style="max-width:10rem"><label class="f">Short ID</label>
-          <input name="preset_{{ key }}_short_id" class="mono" value="{{ f.short_id or '' }}"></div>
-      </div>
-      <div class="row mt">
-        <div><label class="f">Private key</label>
-          <input name="preset_{{ key }}_private_key" class="mono" value="{{ f.private_key or '' }}" placeholder="авто при сохранении"></div>
-        <div><label class="f">Public key</label>
-          <input name="preset_{{ key }}_public_key" class="mono" value="{{ f.public_key or '' }}" placeholder="авто"></div>
-      </div>
-      {% endif %}
+        {% if key in ('reality-grpc', 'grpc') %}
+        <div class="row mt">
+          <div><label class="f">gRPC serviceName</label>
+            <input name="preset_{{ key }}_grpc_service" class="mono" value="{{ f.grpc_service or 'grpc' }}"></div>
+        </div>
+        {% endif %}
 
-      {% if key in ('reality-grpc', 'grpc') %}
-      <div class="row mt">
-        <div><label class="f">gRPC serviceName</label>
-          <input name="preset_{{ key }}_grpc_service" class="mono" value="{{ f.grpc_service or 'grpc' }}"></div>
-      </div>
-      {% endif %}
+        {% if key == 'ws' %}
+        <div class="row mt">
+          <div><label class="f">WS path</label>
+            <input name="preset_{{ key }}_ws_path" class="mono" value="{{ f.ws_path or '/ws' }}"></div>
+        </div>
+        {% endif %}
 
-      {% if key == 'ws' %}
-      <div class="row mt">
-        <div><label class="f">WS path</label>
-          <input name="preset_{{ key }}_ws_path" class="mono" value="{{ f.ws_path or '/ws' }}"></div>
+        {% if key in ('grpc', 'ws') %}
+        <div class="row mt">
+          <div><label class="f">TLS SNI (для direct)</label>
+            <input name="preset_{{ key }}_sni_tls" value="{{ f.sni_tls or '' }}" placeholder="домен сертификата"></div>
+        </div>
+        {% endif %}
       </div>
-      {% endif %}
-
-      {% if key in ('grpc', 'ws') %}
-      <div class="row mt">
-        <div><label class="f">TLS SNI (для direct)</label>
-          <input name="preset_{{ key }}_sni_tls" value="{{ f.sni_tls or '' }}" placeholder="домен сертификата"></div>
-      </div>
-      {% endif %}
-    </div>
+    </details>
     {% endfor %}
 
-    <div class="actions mt"><button class="btn">Сохранить пресеты</button></div>
+    <div class="actions mt" style="flex-wrap:wrap;gap:.5rem">
+      <button class="btn" type="submit">Сохранить пресеты</button>
+      <button class="btn ghost" type="button" id="btn-preset-check">Проверка работоспособности</button>
+    </div>
+    <div id="preset-check-sum"></div>
+    <div class="hint mt">Проверка с панели: служба Xray (локально), TCP и TLS к хосту ноды (:443 или direct-порт). Полный прогон через прокси не делается.</div>
   </form>
 
   <div class="card" style="padding:0;margin-top:1rem">
@@ -1315,6 +1349,64 @@ function openCoreRouteEdit(r) {
         runBtn.disabled = false; runBtn.textContent = 'Сканировать';
         alert(String(e));
       });
+    });
+  })();
+
+  (function () {
+    var btn = document.getElementById('btn-preset-check');
+    if (!btn) return;
+    var sum = document.getElementById('preset-check-sum');
+    var url = {{ (bp ~ '/cores/' ~ core.id ~ '/presets/check')|tojson }};
+    btn.addEventListener('click', function () {
+      btn.disabled = true;
+      btn.textContent = 'Проверяю…';
+      if (sum) sum.textContent = '';
+      document.querySelectorAll('.preset-st').forEach(function (el) {
+        el.textContent = '';
+        el.className = 'preset-st';
+      });
+      fetch(url, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+        body: '{}'
+      }).then(function (r) { return r.json().then(function (j) { return { okHttp: r.ok, j: j }; }); })
+        .then(function (pack) {
+          btn.disabled = false;
+          btn.textContent = 'Проверка работоспособности';
+          var d = pack.j || {};
+          if (!pack.okHttp || d.error) {
+            if (sum) sum.textContent = d.error || 'ошибка проверки';
+            return;
+          }
+          (d.results || []).forEach(function (x) {
+            var el = document.getElementById('preset-st-' + x.key);
+            if (!el) return;
+            var fold = el.closest('details');
+            if (fold) fold.open = true;
+            if (x.ok) {
+              el.className = 'preset-st ok';
+              el.textContent = '✓ TCP ' + x.tcp_ms + ' мс · TLS ' + x.tls_ms + ' мс'
+                + (x.host ? (' · ' + x.host + ':' + x.port) : '');
+            } else {
+              el.className = 'preset-st bad';
+              el.textContent = '✗ ' + (x.error || 'не отвечает')
+                + (x.host ? (' · ' + x.host + ':' + x.port) : '');
+            }
+          });
+          var xr = d.xray;
+          var line = d.hint || '';
+          if (xr) {
+            line = 'Xray на панели: ' + (xr.active ? 'active' : 'stopped')
+              + (xr.version ? (' · ' + xr.version) : '')
+              + (line ? ('. ' + line) : '');
+          }
+          if (sum) sum.textContent = line;
+        }).catch(function (e) {
+          btn.disabled = false;
+          btn.textContent = 'Проверка работоспособности';
+          if (sum) sum.textContent = String(e);
+        });
     });
   })();
 })();

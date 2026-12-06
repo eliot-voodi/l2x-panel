@@ -310,3 +310,136 @@ def verify_preset_front(ib: dict) -> str | None:
     if want != got:
         return f"{ib.get('tag')}: front_mode={got!r} expected {want!r} for preset {key}"
     return None
+
+
+def _probe_host_port(host: str, port: int, sni: str, *, timeout: float = 5.0) -> dict[str, Any]:
+    """TCP connect + TLS handshake (vpn-panel style). Does not run full proxy traffic."""
+    import socket
+    import ssl
+    import time
+
+    host = str(host or "").strip()
+    port = int(port or 0)
+    sni = str(sni or host or "").strip() or host
+    out: dict[str, Any] = {
+        "host": host, "port": port, "sni": sni,
+        "tcp_ms": None, "tls_ms": None, "ok": False, "error": None,
+    }
+    if not host or port < 1 or port > 65535:
+        out["error"] = "нет host/port"
+        return out
+    try:
+        t0 = time.perf_counter()
+        with socket.create_connection((host, port), timeout=timeout) as sock:
+            out["tcp_ms"] = round((time.perf_counter() - t0) * 1000)
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            t1 = time.perf_counter()
+            with ctx.wrap_socket(sock, server_hostname=sni) as _:
+                out["tls_ms"] = round((time.perf_counter() - t1) * 1000)
+        out["ok"] = out["tcp_ms"] is not None and out["tls_ms"] is not None
+    except OSError as exc:
+        if out["tcp_ms"] is None:
+            out["error"] = "TCP: " + (str(exc) or type(exc).__name__)
+        else:
+            out["error"] = "TLS: " + (str(exc) or type(exc).__name__)
+    except Exception as exc:
+        out["error"] = str(exc) or type(exc).__name__
+    return out
+
+
+def check_preset_health(store: dict, core: dict) -> dict[str, Any]:
+    """Probe enabled presets from the panel (TCP + TLS), like vpn-panel ``/check``.
+
+    Non-direct presets are published on :443 (nginx); direct presets use their own port.
+    """
+    pp = ensure_protocol_presets(core)
+    enabled = [k for k in (pp.get("enabled") or []) if k in PRESET_KEYS]
+    try:
+        import front as front_mod
+        pub = front_mod.public_domain(store) or ""
+    except Exception:
+        pub = ""
+    try:
+        import cores as cores_mod
+        nodes = cores_mod.nodes_for_core(store, str(core.get("id") or ""))
+    except Exception:
+        nodes = []
+    hosts: list[str] = []
+    for n in nodes:
+        if not isinstance(n, dict) or not n.get("enabled", True):
+            continue
+        try:
+            import nodes as nodes_mod
+            h = nodes_mod.node_public_domain(n) or str(n.get("domain") or "").strip()
+        except Exception:
+            h = str(n.get("domain") or "").strip()
+        if not h:
+            from urllib.parse import urlparse
+            h = urlparse(str(n.get("url") or "")).hostname or ""
+        if h and h not in hosts:
+            hosts.append(h)
+    if not hosts and pub:
+        hosts = [pub]
+    if not hosts:
+        return {
+            "ok": False,
+            "error": "нет хоста для проверки (назначьте ноду ядру или задайте публичный домен)",
+            "results": [],
+            "xray": None,
+        }
+
+    results: list[dict[str, Any]] = []
+    for key in enabled:
+        fields = pp.get(key) if isinstance(pp.get(key), dict) else default_preset_fields(key)
+        direct = bool(fields.get("direct"))
+        listen_port = int(fields.get("port") or PRESET_META[key]["default_port"])
+        if direct:
+            port = listen_port
+            if key.startswith("reality"):
+                sni = str(fields.get("sni") or pub or "").strip()
+            else:
+                sni = str(fields.get("sni_tls") or pub or "").strip()
+        else:
+            port = int(getattr(P, "FRONT_PORT", 443) or 443)
+            if key.startswith("reality"):
+                sni = str(fields.get("sni") or "").strip()
+            else:
+                sni = str(fields.get("sni_tls") or pub or "").strip()
+        for host in hosts:
+            use_sni = sni or host
+            pr = _probe_host_port(host, port, use_sni)
+            results.append({
+                "key": key,
+                "title": (PRESET_META.get(key) or {}).get("title") or key,
+                "direct": direct,
+                "listen_port": listen_port,
+                "port": port,
+                "host": host,
+                "sni": use_sni,
+                "ok": bool(pr.get("ok")),
+                "tcp_ms": pr.get("tcp_ms"),
+                "tls_ms": pr.get("tls_ms"),
+                "error": pr.get("error"),
+            })
+
+    xray_info = None
+    try:
+        import xray_runtime as xray
+        xs = xray.xray_status()
+        xray_info = {
+            "active": bool(xs.get("active")),
+            "version": xs.get("version") or "",
+        }
+    except Exception:
+        xray_info = None
+
+    any_ok = any(r.get("ok") for r in results) if results else False
+    return {
+        "ok": any_ok if results else False,
+        "results": results,
+        "xray": xray_info,
+        "hosts": hosts,
+        "hint": "Проверка с панели: TCP и TLS-рукопожатие. Полный прогон через прокси не делается.",
+    }

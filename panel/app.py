@@ -10261,6 +10261,22 @@ async def cores_panel_action(core_id: str, tab: str, action: str, request: Reque
     return go(back)
 
 
+@app.post("/cores/{core_id}/presets/check")
+async def cores_presets_check(core_id: str, request: Request):
+    """TCP+TLS probe for enabled protocol presets (vpn-panel «Проверить работоспособность»)."""
+    if not _user(request):
+        return JSONResponse({"ok": False, "error": "unauthorized"}, status_code=401)
+    if not nodes_mod.is_master(_load_store()):
+        return JSONResponse({"ok": False, "error": "только мастер"}, status_code=403)
+    store = _load_store()
+    cores_mod.ensure_cores(store)
+    core = cores_mod.core_by_id(store, core_id)
+    if not core:
+        return JSONResponse({"ok": False, "error": "ядро не найдено"}, status_code=404)
+    result = await run_in_threadpool(core_presets_mod.check_preset_health, store, core)
+    return JSONResponse(result)
+
+
 @app.post("/cores/{core_id}/apply")
 async def cores_apply(core_id: str, request: Request):
     """Validate core config (xray -test); on failure roll back to last applied snapshot."""
