@@ -10301,6 +10301,7 @@ async def cores_apply(core_id: str, request: Request):
     tab = str(request.query_params.get("tab") or "general").strip().lower()
     back = _core_back(core_id, tab)
     sni_notes: list[str] = []
+    custom_json_refreshed = False
 
     with mutate(edit_core_id="", history_section="cores", history_note="core apply") as store:
         cores_mod.ensure_cores(store)
@@ -10328,14 +10329,16 @@ async def cores_apply(core_id: str, request: Request):
         snap = cores_mod.snapshot_slices(store, core)
         cores_mod.remember_applied(core, snap)
         sni_notes = list(check.get("sni_notes") or [])
-        # Auto-rebuild Custom JSON from all core inbounds (Ascella cascade + routes)
-        try:
-            tmpl = xray.build_core_custom_json_template(store, core)
-            core["sub_custom_json_template"] = tmpl
-            if core.get("inbounds"):
-                core["sub_custom_json"] = True
-        except Exception:
-            pass
+        # Refresh Custom JSON template only when the feature is already enabled —
+        # never force-enable the checkbox on Apply (admin may have turned it off).
+        custom_json_refreshed = False
+        if core.get("sub_custom_json"):
+            try:
+                tmpl = xray.build_core_custom_json_template(store, core)
+                core["sub_custom_json_template"] = tmpl
+                custom_json_refreshed = True
+            except Exception:
+                pass
 
     # Sync nodes + master Xray in background (config already validated under mutate)
     def _core_apply_job(cid: str = core_id, inherit: bool = False) -> dict:
@@ -10380,7 +10383,7 @@ async def cores_apply(core_id: str, request: Request):
     flash(
         request,
         f"Ядро «{core.get('name')}» OK (xray -test) · sync {ok_n} нод в фоне"
-        + (", Custom JSON обновлён" if core.get("sub_custom_json") else "")
+        + (", Custom JSON обновлён" if custom_json_refreshed else "")
         + extra,
         "info",
     )
