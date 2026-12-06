@@ -1109,33 +1109,13 @@ class BasePathMiddleware:
 
 
 class AgentNoUiMiddleware:
-    """Thin node (role=agent): no local admin HTML UI — managed from master only.
+    """Thin node (role=agent): no full panel UI — only agent API, DoH, Pi-hole, NY home.
 
-    Allows /agent/*, /health, static assets and DoH. Everything else gets a minimal
-    «managed by master» page (403). Sub/clients/groups stay on the master.
+    Unknown paths redirect to ``/`` (New Year landing + Pi-hole login).
     """
 
-    ALLOW_EXACT = ("/health",)
-    # /pihole* — admin UI proxied from master (session or one-time gate); not open anonymously
+    ALLOW_EXACT = ("/health", "/", "/pihole-login")
     ALLOW_PREFIXES = ("/agent/", "/static/", "/doh/", "/pihole/", "/pihole-gate/")
-
-    _PAGE = (
-        "<!DOCTYPE html><html lang=ru><head><meta charset=utf-8>"
-        "<meta name=viewport content=\"width=device-width,initial-scale=1\">"
-        "<title>L2X Node</title>"
-        "<style>"
-        "body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;"
-        "font-family:ui-sans-serif,system-ui,sans-serif;background:#0f1218;color:#e8eaef}"
-        "main{max-width:26rem;padding:2rem;text-align:center}"
-        "h1{font-size:1.2rem;font-weight:600;margin:0 0 .75rem}"
-        "p{margin:.4rem 0;opacity:.72;line-height:1.5;font-size:.95rem}"
-        ".mono{font-family:ui-monospace,monospace;font-size:.8rem;opacity:.45}"
-        "</style></head><body><main>"
-        "<h1>L2X Node</h1>"
-        "<p>Управляется мастером. Локальный веб-UI отключён.</p>"
-        "<p class=mono>/agent/* · /health</p>"
-        "</main></body></html>"
-    )
 
     def __init__(self, inner):
         self.inner = inner
@@ -1153,7 +1133,11 @@ class AgentNoUiMiddleware:
         if scope["type"] == "http" and self._is_agent():
             path = scope.get("path") or "/"
             if not self._allowed(path):
-                resp = HTMLResponse(self._PAGE, status_code=403)
+                method = (scope.get("method") or "GET").upper()
+                if method in ("GET", "HEAD"):
+                    resp = RedirectResponse(base_path() + "/", status_code=303)
+                else:
+                    resp = PlainTextResponse("L2X Node — только Pi-hole / agent API", status_code=403)
                 await resp(scope, receive, send)
                 return
         elif scope["type"] == "websocket" and self._is_agent():
@@ -1172,7 +1156,8 @@ class CsrfMiddleware:
     """
 
     EXEMPT_PREFIXES = (
-        "/agent/", "/panel/api/", "/sub/", "/api/sub/", "/doh/", "/pihole/", "/health", "/static/",
+        "/agent/", "/panel/api/", "/sub/", "/api/sub/", "/doh/", "/pihole/", "/pihole-login",
+        "/health", "/static/",
     )
 
     def __init__(self, inner):
@@ -3905,10 +3890,81 @@ def logout(request: Request):
     return go("/login")
 
 
+@app.post("/pihole-login")
+async def pihole_login(request: Request):
+    """Agent-node local auth → session for /pihole/* (Pi-hole or panel admin password)."""
+    if not _agent_role():
+        return go("/")
+    ip = _client_ip(request)
+    if not sec.LOGIN_LIMITER.allow(f"pihole-login:{ip}", limit=10, window_sec=900):
+        return _node_nye_page(request, error="Слишком много попыток, подождите", status_code=429)
+    form = await request.form()
+    password = str(form.get("password") or "")
+    if not _pihole_local_password_ok(password):
+        return _node_nye_page(request, error="Неверный пароль", status_code=401)
+    sec.ensure_csrf(request.session)
+    request.session["pihole_until"] = time.time() + float(doh_mod.PIHOLE_SESSION_TTL_SEC)
+    # Soft panel identity so _pihole_session_ok / _user paths stay consistent
+    if not request.session.get("user"):
+        request.session["user"] = str((_admin() or {}).get("username") or "pihole")
+        hours = _float((SETTINGS_CACHE.get("panel") or {}).get("session_hours"), 12) or 12
+        request.session["exp"] = time.time() + max(1.0, min(hours, 12.0)) * 3600
+    request.session["pihole_local"] = True
+    return RedirectResponse(base_path() + "/pihole/admin/", status_code=303)
+
+
 # ================================================================ dashboard
+
+def _agent_role() -> bool:
+    ns = (SETTINGS_CACHE or {}).get("nodes") or {}
+    return (ns.get("role") or "") == "agent"
+
+
+def _pihole_local_password_ok(password: str) -> bool:
+    """Accept DoH Pi-hole password or any panel admin password."""
+    pwd = str(password or "")
+    if not pwd:
+        return False
+    store = _load_store()
+    expected = str((store.get("settings") or {}).get("doh", {}).get("pihole_password") or "")
+    if expected:
+        try:
+            if secrets.compare_digest(pwd, expected):
+                return True
+        except (TypeError, ValueError):
+            if pwd == expected:
+                return True
+    _ensure_admins()
+    try:
+        for rec in admins.list_admins():
+            user = str((rec or {}).get("username") or "")
+            if user and _check_credentials(user, pwd):
+                return True
+    except Exception:
+        primary = _admin()
+        user = str((primary or {}).get("username") or "admin")
+        if _check_credentials(user, pwd):
+            return True
+    return False
+
+
+def _node_nye_page(request: Request, *, error: str | None = None, status_code: int = 200) -> HTMLResponse:
+    host = public_host() or ((SETTINGS_CACHE or {}).get("panel") or {}).get("public_host") or ""
+    return page(
+        request,
+        "node_nye.html",
+        error=error,
+        unlocked=_pihole_session_ok(request),
+        node_host=host,
+        nye_year=datetime.now().year + (1 if datetime.now().month == 12 else 0),
+        status_code=status_code,
+    )
+
 
 @app.get("/", response_class=HTMLResponse)
 def dashboard(request: Request):
+    if _agent_role():
+        return _node_nye_page(request)
     if redir := _require(request):
         return redir
     store = _load_store()
@@ -7948,12 +8004,9 @@ def _rewrite_pihole_body(body: bytes, content_type: str, mount: str) -> bytes:
 
 def _proxy_pihole(request: Request, path: str) -> Response:
     if not _pihole_session_ok(request):
-        # Agent has no local login UI — ask to open via master proxy / one-time gate
-        if ((SETTINGS_CACHE or {}).get("nodes") or {}).get("role") == "agent":
-            return PlainTextResponse(
-                "Pi-hole: нет сессии. Откройте через мастер: Settings Node → «Открыть Pi-hole admin».",
-                status_code=401,
-            )
+        # Agent: New Year home with Pi-hole password form; master: panel login
+        if _agent_role():
+            return RedirectResponse(base_path() + "/", status_code=303)
         return RedirectResponse(base_path() + "/login?next=/pihole/admin/", status_code=303)
     store = _load_store()
     cfg = {**doh_mod.default_settings(), **(store["settings"].get("doh") or {})}

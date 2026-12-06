@@ -1,0 +1,274 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ app_name or 'L2X' }} · Pi-hole</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,700&family=Manrope:wght@400;500;600&display=swap" rel="stylesheet">
+  <style>
+    :root {
+      --ink: #071018;
+      --night: #0c1a28;
+      --frost: #d7e7f2;
+      --mist: #8aa4b8;
+      --gold: #e6c57a;
+      --gold-deep: #c9a14a;
+      --pine: #1f4d3a;
+      --glow: rgba(230, 197, 122, 0.35);
+      --card: rgba(12, 28, 42, 0.72);
+      --line: rgba(215, 231, 242, 0.14);
+    }
+    * { box-sizing: border-box; }
+    html, body { height: 100%; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      font-family: Manrope, system-ui, sans-serif;
+      color: var(--frost);
+      background:
+        radial-gradient(1200px 700px at 50% -10%, rgba(80, 130, 170, 0.28), transparent 60%),
+        radial-gradient(800px 500px at 85% 15%, rgba(230, 197, 122, 0.12), transparent 50%),
+        radial-gradient(700px 500px at 10% 80%, rgba(31, 77, 58, 0.35), transparent 55%),
+        linear-gradient(180deg, var(--night) 0%, var(--ink) 100%);
+      overflow-x: hidden;
+    }
+    .sky {
+      position: fixed; inset: 0;
+      pointer-events: none;
+      overflow: hidden;
+    }
+    .flake {
+      position: absolute;
+      top: -8%;
+      width: var(--s, 4px);
+      height: var(--s, 4px);
+      border-radius: 50%;
+      background: rgba(255, 255, 255, 0.75);
+      box-shadow: 0 0 6px rgba(255, 255, 255, 0.35);
+      animation: fall linear infinite;
+      opacity: 0.55;
+    }
+    @keyframes fall {
+      0% { transform: translate3d(0, -10vh, 0); opacity: 0; }
+      12% { opacity: 0.55; }
+      100% { transform: translate3d(var(--x, 20px), 110vh, 0); opacity: 0.15; }
+    }
+    .wrap {
+      position: relative;
+      z-index: 1;
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      padding: 2rem 1.25rem 3rem;
+    }
+    .stage {
+      width: min(28rem, 100%);
+      text-align: center;
+    }
+    .brand {
+      font-family: Fraunces, Georgia, serif;
+      font-weight: 700;
+      font-size: clamp(2.6rem, 8vw, 3.6rem);
+      letter-spacing: 0.02em;
+      line-height: 1;
+      margin: 0;
+      background: linear-gradient(180deg, #fff6df 0%, var(--gold) 45%, var(--gold-deep) 100%);
+      -webkit-background-clip: text;
+      background-clip: text;
+      color: transparent;
+      filter: drop-shadow(0 0 24px var(--glow));
+      animation: brand-glow 4.5s ease-in-out infinite;
+    }
+    @keyframes brand-glow {
+      0%, 100% { filter: drop-shadow(0 0 16px var(--glow)); }
+      50% { filter: drop-shadow(0 0 34px rgba(230, 197, 122, 0.55)); }
+    }
+    .year {
+      display: inline-block;
+      margin-top: 0.85rem;
+      font-family: Fraunces, Georgia, serif;
+      font-size: 1.05rem;
+      letter-spacing: 0.28em;
+      text-transform: uppercase;
+      color: var(--gold);
+      opacity: 0.9;
+      animation: rise 0.9s ease-out both;
+    }
+    .lead {
+      margin: 1.1rem auto 0;
+      max-width: 22rem;
+      color: var(--mist);
+      font-size: 0.98rem;
+      line-height: 1.55;
+      animation: rise 1.05s ease-out both;
+    }
+    @keyframes rise {
+      from { opacity: 0; transform: translateY(12px); }
+      to { opacity: 1; transform: none; }
+    }
+    .panel {
+      margin-top: 1.75rem;
+      padding: 1.35rem 1.25rem 1.25rem;
+      border: 1px solid var(--line);
+      border-radius: 1.15rem;
+      background: var(--card);
+      backdrop-filter: blur(14px);
+      box-shadow: 0 18px 50px rgba(0, 0, 0, 0.35);
+      text-align: left;
+      animation: rise 1.2s ease-out both;
+    }
+    .panel h2 {
+      margin: 0 0 0.35rem;
+      font-family: Fraunces, Georgia, serif;
+      font-size: 1.25rem;
+      font-weight: 500;
+      color: #f3f7fb;
+    }
+    .panel .hint {
+      margin: 0 0 1rem;
+      color: var(--mist);
+      font-size: 0.86rem;
+      line-height: 1.45;
+    }
+    label {
+      display: block;
+      font-size: 0.78rem;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      color: var(--mist);
+      margin-bottom: 0.4rem;
+    }
+    input[type="password"] {
+      width: 100%;
+      border: 1px solid var(--line);
+      border-radius: 0.7rem;
+      background: rgba(7, 16, 24, 0.75);
+      color: var(--frost);
+      padding: 0.8rem 0.9rem;
+      font: inherit;
+      outline: none;
+    }
+    input[type="password"]:focus {
+      border-color: rgba(230, 197, 122, 0.55);
+      box-shadow: 0 0 0 3px rgba(230, 197, 122, 0.15);
+    }
+    .actions { margin-top: 0.95rem; display: grid; gap: 0.55rem; }
+    button, .btn {
+      appearance: none;
+      border: 0;
+      border-radius: 999px;
+      padding: 0.85rem 1.1rem;
+      font: inherit;
+      font-weight: 600;
+      cursor: pointer;
+      text-decoration: none;
+      text-align: center;
+      display: inline-block;
+    }
+    button.primary, a.btn.primary {
+      color: #1a1408;
+      background: linear-gradient(180deg, #f0d799, var(--gold-deep));
+      box-shadow: 0 8px 24px rgba(201, 161, 74, 0.28);
+    }
+    button.primary:hover, a.btn.primary:hover { filter: brightness(1.05); }
+    .err {
+      margin: 0 0 0.85rem;
+      padding: 0.65rem 0.75rem;
+      border-radius: 0.6rem;
+      background: rgba(140, 40, 40, 0.28);
+      border: 1px solid rgba(255, 140, 140, 0.25);
+      color: #ffd0d0;
+      font-size: 0.88rem;
+    }
+    .ok {
+      margin: 0 0 0.85rem;
+      padding: 0.65rem 0.75rem;
+      border-radius: 0.6rem;
+      background: rgba(31, 77, 58, 0.35);
+      border: 1px solid rgba(140, 210, 170, 0.25);
+      color: #d4f0e2;
+      font-size: 0.88rem;
+    }
+    .foot {
+      margin-top: 1.4rem;
+      color: rgba(138, 164, 184, 0.7);
+      font-size: 0.78rem;
+    }
+    .garland {
+      display: flex;
+      justify-content: center;
+      gap: 0.55rem;
+      margin: 1.15rem 0 0;
+    }
+    .garland span {
+      width: 0.55rem; height: 0.55rem; border-radius: 50%;
+      animation: twinkle 2.4s ease-in-out infinite;
+    }
+    .garland span:nth-child(1) { background: #7ec8ff; animation-delay: 0s; }
+    .garland span:nth-child(2) { background: var(--gold); animation-delay: 0.35s; }
+    .garland span:nth-child(3) { background: #7dffb3; animation-delay: 0.7s; }
+    .garland span:nth-child(4) { background: #ff8e8e; animation-delay: 1.05s; }
+    .garland span:nth-child(5) { background: #f2f2ff; animation-delay: 1.4s; }
+    @keyframes twinkle {
+      0%, 100% { opacity: 0.35; transform: scale(0.85); }
+      50% { opacity: 1; transform: scale(1.15); }
+    }
+  </style>
+</head>
+<body>
+  <div class="sky" id="sky" aria-hidden="true"></div>
+  <div class="wrap">
+    <div class="stage">
+      <h1 class="brand">{{ app_name or 'L2X' }}</h1>
+      <div class="year">Новый год {{ nye_year }}</div>
+      <div class="garland" aria-hidden="true">
+        <span></span><span></span><span></span><span></span><span></span>
+      </div>
+      <p class="lead">Нода {{ node_host or 'agent' }}. Панель управляется мастером — здесь вход в Pi-hole.</p>
+
+      <div class="panel">
+        <h2>Pi-hole</h2>
+        {% if unlocked %}
+          <p class="ok">Доступ открыт. Можно перейти в админку.</p>
+          <div class="actions">
+            <a class="btn primary" href="{{ bp }}/pihole/admin/">Открыть Pi-hole admin</a>
+          </div>
+        {% else %}
+          <p class="hint">Пароль Pi-hole с этой ноды (тот же, что в Settings Node → DoH). Либо пароль админа панели.</p>
+          {% if error %}<p class="err">{{ error }}</p>{% endif %}
+          <form method="post" action="{{ bp }}/pihole-login" autocomplete="current-password">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <label for="password">Пароль</label>
+            <input id="password" name="password" type="password" required autofocus placeholder="••••••••">
+            <div class="actions">
+              <button class="primary" type="submit">Войти в Pi-hole</button>
+            </div>
+          </form>
+        {% endif %}
+      </div>
+      <p class="foot">Счастливого нового года{% if node_host %} · {{ node_host }}{% endif %}</p>
+    </div>
+  </div>
+  <script>
+    (function () {
+      var sky = document.getElementById('sky');
+      if (!sky) return;
+      var n = Math.min(42, Math.floor(window.innerWidth / 28));
+      for (var i = 0; i < n; i++) {
+        var el = document.createElement('i');
+        el.className = 'flake';
+        var size = 2 + Math.random() * 4;
+        el.style.setProperty('--s', size + 'px');
+        el.style.setProperty('--x', (Math.random() * 80 - 40) + 'px');
+        el.style.left = (Math.random() * 100) + '%';
+        el.style.animationDuration = (9 + Math.random() * 14) + 's';
+        el.style.animationDelay = (-Math.random() * 12) + 's';
+        el.style.opacity = String(0.25 + Math.random() * 0.5);
+        sky.appendChild(el);
+      }
+    })();
+  </script>
+</body>
+</html>
