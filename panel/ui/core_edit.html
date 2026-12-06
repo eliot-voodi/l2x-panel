@@ -298,52 +298,98 @@
     <h3 style="margin:0">Маршрутизация</h3>
     <button type="button" class="btn sm" onclick="openCoreRouteAdd()">{{ ic.icon('plus') }}Правило</button>
   </div>
+  <style>
+    .core-rt-list { list-style: none; margin: 0; padding: 0 }
+    .core-rt-item { border-bottom: 1px solid var(--border) }
+    .core-rt-item:last-child { border-bottom: 0 }
+    .core-rt-item.disabled { opacity: .55 }
+    .core-rt-row {
+      display: flex; align-items: center; gap: .65rem; width: 100%;
+      padding: .75rem 1rem; background: none; border: 0; color: inherit;
+      font: inherit; text-align: left; cursor: pointer;
+    }
+    .core-rt-row:hover { background: var(--surface-2) }
+    .core-rt-row .idx { color: var(--dim); font-size: .8rem; width: 1.4rem; flex-shrink: 0 }
+    .core-rt-row .meta { flex: 1; min-width: 0 }
+    .core-rt-row .meta b { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+    .core-rt-row .sum { color: var(--dim); font-size: .78rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+    .core-rt-row .ob { font-family: ui-monospace, Consolas, monospace; font-size: .8rem; color: var(--muted); flex-shrink: 0; max-width: 9rem; overflow: hidden; text-overflow: ellipsis }
+    .core-rt-row .chev {
+      flex-shrink: 0; width: 18px; height: 18px; color: var(--dim);
+      transition: transform .18s ease;
+    }
+    .core-rt-item.open .core-rt-row .chev { transform: rotate(90deg); color: var(--accent) }
+    .core-rt-detail {
+      display: none; padding: .15rem 1rem 1rem 2.9rem;
+      border-top: 1px dashed var(--border); background: var(--surface-2);
+    }
+    .core-rt-item.open .core-rt-detail { display: block }
+    .core-rt-detail .cond { font-size: .8rem; display: grid; gap: .3rem; margin: .65rem 0 .85rem; max-height: 14rem; overflow: auto }
+    .core-rt-detail .cond .mono { word-break: break-word; white-space: pre-wrap }
+  </style>
   <div class="card" style="padding:0">
-    <div class="table-wrap">
-      <table>
-        <thead><tr><th>#</th><th>Правило</th><th>Условия</th><th>→</th><th class="right">Действия</th></tr></thead>
-        <tbody>
-        {% for r in preview_routes %}
-          <tr {% if r.enabled is defined and not r.enabled %}style="opacity:.5"{% endif %}>
-            <td class="dim">{{ loop.index }}</td>
-            <td><b>{{ r.name }}</b>{% if r.enabled is defined and not r.enabled %} <span class="badge">выкл</span>{% endif %}</td>
-            <td class="small">
-              {% for key in ['domain','ip','protocol','network','port'] %}
-                {% set v = r.get(key) %}
-                {% if v %}<div><span class="dim">{{ key }}:</span> <span class="mono">{{ v if v is string else v|join(', ') }}</span></div>{% endif %}
-              {% endfor %}
-            </td>
-            <td class="mono small">{{ r.outbound or r.outbound_tag or 'direct' }}</td>
-            <td>
-              <div class="actions" style="justify-content:flex-end">
-                <button type="button" class="btn ghost icon" title="Изменить"
-                        onclick='openCoreRouteEdit({{ r|tojson }})'>{{ ic.icon('edit') }}</button>
-                <form method="post" action="{{ bp }}/cores/{{ core.id }}/panel/routing/up">
-                  <input type="hidden" name="name" value="{{ r.name }}">
-                  <button class="btn ghost icon" {% if loop.first %}disabled{% endif %}>{{ ic.icon('up') }}</button>
-                </form>
-                <form method="post" action="{{ bp }}/cores/{{ core.id }}/panel/routing/down">
-                  <input type="hidden" name="name" value="{{ r.name }}">
-                  <button class="btn ghost icon" {% if loop.last %}disabled{% endif %}>{{ ic.icon('down') }}</button>
-                </form>
-                <form method="post" action="{{ bp }}/cores/{{ core.id }}/panel/routing/toggle">
-                  <input type="hidden" name="name" value="{{ r.name }}">
-                  <button class="btn ghost icon">{{ ic.icon('power') }}</button>
-                </form>
-                <form method="post" action="{{ bp }}/cores/{{ core.id }}/panel/routing/delete"
-                      onsubmit="return confirm('Удалить {{ r.name }}?')">
-                  <input type="hidden" name="name" value="{{ r.name }}">
-                  <button class="btn danger icon">{{ ic.icon('trash') }}</button>
-                </form>
-              </div>
-            </td>
-          </tr>
-        {% else %}
-          <tr><td colspan="5" class="empty">Своих правил нет</td></tr>
-        {% endfor %}
-        </tbody>
-      </table>
-    </div>
+    {% if preview_routes %}
+    <ul class="core-rt-list">
+      {% for r in preview_routes %}
+      {% set ns = namespace(parts=[], total=0) %}
+      {% for key in ['domain','ip','protocol','network','port'] %}
+        {% set v = r.get(key) %}
+        {% if v %}
+          {% if v is string %}
+            {% set ns.total = ns.total + 1 %}
+            {% set _ = ns.parts.append(key) %}
+          {% else %}
+            {% set ns.total = ns.total + (v|length) %}
+            {% set _ = ns.parts.append(key ~ ' ×' ~ (v|length)) %}
+          {% endif %}
+        {% endif %}
+      {% endfor %}
+      <li class="core-rt-item{% if r.enabled is defined and not r.enabled %} disabled{% endif %}">
+        <button type="button" class="core-rt-row" onclick="toggleCoreRoute(this)" aria-expanded="false">
+          <span class="idx">{{ loop.index }}</span>
+          <span class="meta">
+            <b>{{ r.name }}{% if r.enabled is defined and not r.enabled %} <span class="badge">выкл</span>{% endif %}</b>
+            <span class="sum">{% if ns.parts %}{{ ns.parts|join(' · ') }}{% else %}без условий{% endif %}</span>
+          </span>
+          <span class="ob" title="{{ r.outbound or r.outbound_tag or 'direct' }}">→ {{ r.outbound or r.outbound_tag or 'direct' }}</span>
+          <svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg>
+        </button>
+        <div class="core-rt-detail" hidden>
+          <div class="cond">
+            {% for key in ['domain','ip','protocol','network','port'] %}
+              {% set v = r.get(key) %}
+              {% if v %}<div><span class="dim">{{ key }}:</span> <span class="mono">{{ v if v is string else v|join(', ') }}</span></div>{% endif %}
+            {% endfor %}
+            {% if not ns.parts %}<div class="dim">Условий нет</div>{% endif %}
+          </div>
+          <div class="actions" style="flex-wrap:wrap">
+            <button type="button" class="btn ghost sm" title="Изменить"
+                    onclick='openCoreRouteEdit({{ r|tojson }})'>{{ ic.icon('edit') }} Изменить</button>
+            <form method="post" action="{{ bp }}/cores/{{ core.id }}/panel/routing/up">
+              <input type="hidden" name="name" value="{{ r.name }}">
+              <button class="btn ghost sm" {% if loop.first %}disabled{% endif %}>{{ ic.icon('up') }}</button>
+            </form>
+            <form method="post" action="{{ bp }}/cores/{{ core.id }}/panel/routing/down">
+              <input type="hidden" name="name" value="{{ r.name }}">
+              <button class="btn ghost sm" {% if loop.last %}disabled{% endif %}>{{ ic.icon('down') }}</button>
+            </form>
+            <form method="post" action="{{ bp }}/cores/{{ core.id }}/panel/routing/toggle">
+              <input type="hidden" name="name" value="{{ r.name }}">
+              <button class="btn ghost sm">{{ ic.icon('power') }}</button>
+            </form>
+            <form method="post" action="{{ bp }}/cores/{{ core.id }}/panel/routing/delete"
+                  onsubmit="return confirm('Удалить {{ r.name }}?')">
+              <input type="hidden" name="name" value="{{ r.name }}">
+              <button class="btn danger sm">{{ ic.icon('trash') }}</button>
+            </form>
+          </div>
+        </div>
+      </li>
+      {% endfor %}
+    </ul>
+    {% else %}
+    <div class="empty">Своих правил нет</div>
+    {% endif %}
   </div>
 
   <dialog id="dlg-core-route-add" style="max-width:760px">
@@ -759,6 +805,23 @@ function syncRouteInboundAll(form) {
     allCb.checked = true;
     toggleRouteInboundAll(allCb);
   }
+}
+function toggleCoreRoute(btn) {
+  var item = btn.closest('.core-rt-item');
+  if (!item) return;
+  var open = !item.classList.contains('open');
+  document.querySelectorAll('.core-rt-item.open').forEach(function (el) {
+    if (el === item) return;
+    el.classList.remove('open');
+    var d = el.querySelector('.core-rt-detail');
+    var b = el.querySelector('.core-rt-row');
+    if (d) d.hidden = true;
+    if (b) b.setAttribute('aria-expanded', 'false');
+  });
+  item.classList.toggle('open', open);
+  var detail = item.querySelector('.core-rt-detail');
+  if (detail) detail.hidden = !open;
+  btn.setAttribute('aria-expanded', open ? 'true' : 'false');
 }
 function openCoreRouteAdd() {
   var form = document.getElementById('form-core-route-add');
