@@ -11,7 +11,7 @@ from typing import Any
 
 import protocols as P
 
-PRESET_KEYS = ("reality-tcp", "reality-grpc", "grpc", "ws")
+PRESET_KEYS = ("reality-tcp", "reality-grpc", "reality-xhttp", "grpc", "ws", "xhttp")
 
 PRESET_META: dict[str, dict[str, Any]] = {
     "reality-tcp": {
@@ -24,6 +24,11 @@ PRESET_META: dict[str, dict[str, Any]] = {
         "default_port": 4443,
         "front": "sni",
     },
+    "reality-xhttp": {
+        "title": "VLESS + Reality + XHTTP",
+        "default_port": 8445,
+        "front": "sni",
+    },
     "grpc": {
         "title": "VLESS + gRPC + TLS (nginx path или direct)",
         "default_port": 8443,
@@ -32,6 +37,11 @@ PRESET_META: dict[str, dict[str, Any]] = {
     "ws": {
         "title": "VLESS + WebSocket + TLS (nginx path или direct)",
         "default_port": 2053,
+        "front": "http",
+    },
+    "xhttp": {
+        "title": "VLESS + XHTTP + TLS (nginx path или direct)",
+        "default_port": 2083,
         "front": "http",
     },
 }
@@ -62,7 +72,10 @@ def default_preset_fields(key: str) -> dict[str, Any]:
         base["grpc_service"] = "grpc" + secrets.token_hex(3)
     if key == "ws":
         base["ws_path"] = "/ws" + secrets.token_hex(3)
-    if key in ("grpc", "ws"):
+    if key in ("xhttp", "reality-xhttp"):
+        base["xhttp_path"] = "/xh" + secrets.token_hex(3)
+        base["xhttp_mode"] = "auto"
+    if key in ("grpc", "ws", "xhttp"):
         # Empty = use node public domain as TLS SNI (must match the cert).
         # Do NOT default to www.cloudflare.com — that is Reality dest mimicry only.
         base["sni_tls"] = ""
@@ -74,8 +87,10 @@ def default_protocol_presets() -> dict[str, Any]:
         "enabled": ["reality-tcp"],
         "reality-tcp": default_preset_fields("reality-tcp"),
         "reality-grpc": default_preset_fields("reality-grpc"),
+        "reality-xhttp": default_preset_fields("reality-xhttp"),
         "grpc": default_preset_fields("grpc"),
         "ws": default_preset_fields("ws"),
+        "xhttp": default_preset_fields("xhttp"),
     }
 
 
@@ -90,7 +105,7 @@ def ensure_protocol_presets(core: dict) -> dict:
             merged = default_preset_fields(key)
             merged.update({k: v for k, v in cur.items() if v is not None and v != ""})
             # Migrate bad TLS SNI left from early presets (Reality mimic host).
-            if key in ("grpc", "ws"):
+            if key in ("grpc", "ws", "xhttp"):
                 sni_tls = str(merged.get("sni_tls") or "").strip().lower().rstrip(".")
                 if sni_tls in ("www.cloudflare.com", "cloudflare.com") or sni_tls.endswith(".cloudflare.com"):
                     merged["sni_tls"] = ""
@@ -146,7 +161,16 @@ def parse_presets_from_form(form) -> dict[str, Any]:
             if not path.startswith("/"):
                 path = "/" + path
             fields["ws_path"] = path
-        if key in ("grpc", "ws"):
+        if key in ("xhttp", "reality-xhttp"):
+            path = str(form.get(prefix + "xhttp_path") or fields.get("xhttp_path") or "/xh").strip()
+            if not path.startswith("/"):
+                path = "/" + path
+            fields["xhttp_path"] = path
+            mode = str(form.get(prefix + "xhttp_mode") or fields.get("xhttp_mode") or "auto").strip().lower()
+            if mode not in ("auto", "packet-up", "stream-up", "stream-one"):
+                mode = "auto"
+            fields["xhttp_mode"] = mode
+        if key in ("grpc", "ws", "xhttp"):
             fields["sni_tls"] = str(form.get(prefix + "sni_tls") or fields.get("sni_tls") or "").strip().lower().rstrip(".")
         out[key] = fields
     return out
@@ -242,6 +266,37 @@ def build_inbound_from_preset(key: str, fields: dict, *, ib_id: int = 0) -> dict
             st["tls"]["alpn"] = ["http/1.1"]
             st["tls"]["fingerprint"] = fp
         else:
+            st["security"] = "none"
+        ib["settings"]["flow"] = ""
+    elif key == "reality-xhttp":
+        _ensure_reality_keys(fields)
+        st["network"] = "xhttp"
+        st["security"] = "reality"
+        r = st["reality"]
+        r["dest"] = str(fields.get("dest") or "www.cloudflare.com:443")
+        sni = str(fields.get("sni") or "www.cloudflare.com")
+        r["server_names"] = [sni]
+        r["private_key"] = fields.get("private_key") or ""
+        r["public_key"] = fields.get("public_key") or ""
+        r["short_ids"] = [str(fields.get("short_id") or secrets.token_hex(8))]
+        r["fingerprint"] = fp
+        st["xhttp"]["path"] = str(fields.get("xhttp_path") or "/xh")
+        st["xhttp"]["mode"] = str(fields.get("xhttp_mode") or "auto")
+        ib["settings"]["flow"] = ""
+    elif key == "xhttp":
+        st["network"] = "xhttp"
+        st["xhttp"]["path"] = str(fields.get("xhttp_path") or "/xh")
+        st["xhttp"]["mode"] = str(fields.get("xhttp_mode") or "auto")
+        if direct:
+            st["security"] = "tls"
+            sni_tls = str(fields.get("sni_tls") or "").strip()
+            if sni_tls.lower().rstrip(".") in ("www.cloudflare.com", "cloudflare.com") or sni_tls.lower().endswith(".cloudflare.com"):
+                sni_tls = ""
+            st["tls"]["server_name"] = sni_tls
+            st["tls"]["alpn"] = ["h2", "http/1.1"]
+            st["tls"]["fingerprint"] = fp
+        else:
+            # nginx :443 terminates TLS → path to plain xhttp
             st["security"] = "none"
         ib["settings"]["flow"] = ""
     return ib

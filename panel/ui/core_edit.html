@@ -315,7 +315,21 @@
         </div>
         {% endif %}
 
-        {% if key in ('grpc', 'ws') %}
+        {% if key in ('xhttp', 'reality-xhttp') %}
+        <div class="row mt">
+          <div><label class="f">XHTTP path</label>
+            <input name="preset_{{ key }}_xhttp_path" class="mono" value="{{ f.xhttp_path or '/xh' }}"></div>
+          <div style="max-width:11rem"><label class="f">Mode</label>
+            <select name="preset_{{ key }}_xhttp_mode">
+              {% for m in ('auto', 'packet-up', 'stream-up', 'stream-one') %}
+              <option value="{{ m }}" {% if (f.xhttp_mode or 'auto') == m %}selected{% endif %}>{{ m }}</option>
+              {% endfor %}
+            </select>
+          </div>
+        </div>
+        {% endif %}
+
+        {% if key in ('grpc', 'ws', 'xhttp') %}
         <div class="row mt">
           <div><label class="f">TLS SNI (для direct)</label>
             <input name="preset_{{ key }}_sni_tls" value="{{ f.sni_tls or '' }}" placeholder="домен сертификата"></div>
