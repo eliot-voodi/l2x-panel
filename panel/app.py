@@ -1116,7 +1116,8 @@ class AgentNoUiMiddleware:
     """
 
     ALLOW_EXACT = ("/health",)
-    ALLOW_PREFIXES = ("/agent/", "/static/", "/doh/")
+    # /pihole* — admin UI proxied from master (session or one-time gate); not open anonymously
+    ALLOW_PREFIXES = ("/agent/", "/static/", "/doh/", "/pihole/", "/pihole-gate/")
 
     _PAGE = (
         "<!DOCTYPE html><html lang=ru><head><meta charset=utf-8>"
@@ -7947,7 +7948,12 @@ def _rewrite_pihole_body(body: bytes, content_type: str, mount: str) -> bytes:
 
 def _proxy_pihole(request: Request, path: str) -> Response:
     if not _pihole_session_ok(request):
-        # No scary plaintext banner — send anonymous visitors to login; admins already pass above
+        # Agent has no local login UI — ask to open via master proxy / one-time gate
+        if ((SETTINGS_CACHE or {}).get("nodes") or {}).get("role") == "agent":
+            return PlainTextResponse(
+                "Pi-hole: нет сессии. Откройте через мастер: Settings Node → «Открыть Pi-hole admin».",
+                status_code=401,
+            )
         return RedirectResponse(base_path() + "/login?next=/pihole/admin/", status_code=303)
     store = _load_store()
     cfg = {**doh_mod.default_settings(), **(store["settings"].get("doh") or {})}
@@ -11337,7 +11343,25 @@ async def settings_node_action(node_id: str, request: Request):
         elif action == "doh_update":
             msg = "Обновление Pi-hole на ноде запущено"
         elif action == "doh_pihole_link":
-            msg = f"Ссылка Pi-hole: {res.get('url') or res.get('url_path') or 'ok'}"
+            # Redeem via master reverse-proxy (node AgentNoUi + secret path stay transparent)
+            gate = str(res.get("url_path") or "").strip()
+            if gate:
+                if not gate.startswith("/"):
+                    gate = "/" + gate
+                proxy = f"{base_path()}/settings-node/{node_id}/app{gate}"
+                flash(
+                    request,
+                    "Pi-hole: одноразовая ссылка через мастер. "
+                    "Пароль — из поля «Пароль Pi-hole» на ноде.",
+                    "info",
+                )
+                _tg_admin(
+                    f"🖥 Нода <b>{tgbot.escape(node.get('name') or node_id)}</b>: "
+                    f"Pi-hole admin link",
+                    flag="notify_nodes",
+                )
+                return RedirectResponse(proxy, status_code=303)
+            msg = f"Ссылка Pi-hole: {res.get('url') or 'ok'}"
         flash(request, msg if msg != f"{action}: ok" else f"Нода {node.get('name')}: {action} — ok", "info")
         detail = msg if msg != f"{action}: ok" else action
         _tg_admin(
