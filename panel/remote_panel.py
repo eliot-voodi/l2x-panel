@@ -21,6 +21,16 @@ _HOP = {
 _SSL = ssl.create_default_context()
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Keep 3xx in the proxy so the browser URL stays in sync with Location rewrite."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect, urllib.request.HTTPSHandler(context=_SSL))
+
+
 def panel_origin(node: dict) -> str:
     """https://host origin without base_path."""
     base = (node.get("url") or "").rstrip("/")
@@ -267,7 +277,9 @@ def proxy_request(
     req = urllib.request.Request(target, data=body if method not in ("GET", "HEAD") else None,
                                  method=method, headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=timeout, context=_SSL) as resp:
+        # Do not follow redirects: browser must see rewritten Location (else URL stays on
+        # /pihole-gate/... and relative Pi-hole assets resolve to a 404 path).
+        with _OPENER.open(req, timeout=timeout) as resp:
             raw = resp.read()
             status = resp.status
             resp_headers = list(resp.headers.items())

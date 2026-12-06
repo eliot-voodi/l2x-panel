@@ -179,10 +179,10 @@
     <div><span class="dim small">Upstream</span><div class="mono small">{{ dst.upstream or (doh.upstream ~ ':' ~ doh.upstream_port) }}</div></div>
   </div>
   {% if dst.error %}<div class="hint mt" style="color:var(--danger)">{{ dst.error }}</div>{% endif %}
-  <div class="hint mt">Pi-hole слушает только localhost на ноде — открывайте через кнопки ниже (прокси мастера). Пароль — тот, что задан в «Пароль Pi-hole» (если пусто — задайте и сохраните).</div>
+  <div class="hint mt">Pi-hole слушает только localhost на ноде — жмите «Открыть Pi-hole admin» (прокси мастера). Пароль — из поля «Пароль Pi-hole» ниже.</div>
   <div class="actions mt" style="flex-wrap:wrap">
     <a class="btn" href="{{ bp }}/settings-node/{{ node.id }}/app/pihole/admin/" target="_blank" rel="noopener">Открыть Pi-hole admin ↗</a>
-    <form method="post" action="{{ bp }}/settings-node/{{ node.id }}/action"><input type="hidden" name="action" value="doh_pihole_link"><button class="btn ghost">Одноразовая ссылка</button></form>
+    <form method="post" action="{{ bp }}/settings-node/{{ node.id }}/action"><input type="hidden" name="action" value="doh_pihole_link"><button class="btn ghost">Открыть в этой вкладке</button></form>
     <form method="post" action="{{ bp }}/settings-node/{{ node.id }}/action"
           onsubmit="return confirm('Установить Pi-hole (docker) на ноде {{ node.name }}?')"><input type="hidden" name="action" value="doh_install"><button class="btn ghost">Установить Pi-hole</button></form>
     <form method="post" action="{{ bp }}/settings-node/{{ node.id }}/action"

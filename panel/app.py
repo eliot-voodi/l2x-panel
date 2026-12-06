@@ -8023,6 +8023,20 @@ def _proxy_pihole(request: Request, path: str) -> Response:
     return response
 
 
+@app.get("/pihole-gate")
+@app.get("/pihole-gate/")
+def pihole_gate_bare(request: Request):
+    """No token → send admins to admin UI; anonymous get a short hint (not FastAPI JSON 404)."""
+    if _pihole_session_ok(request):
+        return RedirectResponse(base_path() + "/pihole/admin/", status_code=303)
+    return HTMLResponse(
+        "<!doctype html><meta charset=utf-8><title>Pi-hole</title>"
+        "<body style='font-family:system-ui;padding:2rem'><h1>Нужна ссылка с токеном</h1>"
+        "<p>Откройте Pi-hole из мастера: Settings Node → «Открыть Pi-hole admin».</p></body>",
+        status_code=404,
+    )
+
+
 @app.get("/pihole-gate/{token}")
 def pihole_gate(token: str, request: Request):
     """Redeem one-time link → session cookie → redirect into proxied admin."""
@@ -11343,25 +11357,22 @@ async def settings_node_action(node_id: str, request: Request):
         elif action == "doh_update":
             msg = "Обновление Pi-hole на ноде запущено"
         elif action == "doh_pihole_link":
-            # Redeem via master reverse-proxy (node AgentNoUi + secret path stay transparent)
-            gate = str(res.get("url_path") or "").strip()
-            if gate:
-                if not gate.startswith("/"):
-                    gate = "/" + gate
-                proxy = f"{base_path()}/settings-node/{node_id}/app{gate}"
-                flash(
-                    request,
-                    "Pi-hole: одноразовая ссылка через мастер. "
-                    "Пароль — из поля «Пароль Pi-hole» на ноде.",
-                    "info",
-                )
-                _tg_admin(
-                    f"🖥 Нода <b>{tgbot.escape(node.get('name') or node_id)}</b>: "
-                    f"Pi-hole admin link",
-                    flag="notify_nodes",
-                )
-                return RedirectResponse(proxy, status_code=303)
-            msg = f"Ссылка Pi-hole: {res.get('url') or 'ok'}"
+            # Mint/ensure node session, then open admin under master proxy (no gate URL in browser)
+            ens = rpanel.ensure_session(node, manage_request=nodes_mod.manage_request)
+            if not ens.get("ok"):
+                flash(request, f"Pi-hole: сессия ноды — {ens.get('error') or 'ошибка'}", "error")
+                return go(f"/settings-node?id={node_id}&tab=doh")
+            admin = f"{base_path()}/settings-node/{node_id}/app/pihole/admin/"
+            flash(
+                request,
+                "Pi-hole admin через мастер. Пароль — из поля «Пароль Pi-hole» на ноде.",
+                "info",
+            )
+            _tg_admin(
+                f"🖥 Нода <b>{tgbot.escape(node.get('name') or node_id)}</b>: Pi-hole admin",
+                flag="notify_nodes",
+            )
+            return RedirectResponse(admin, status_code=303)
         flash(request, msg if msg != f"{action}: ok" else f"Нода {node.get('name')}: {action} — ok", "info")
         detail = msg if msg != f"{action}: ok" else action
         _tg_admin(
@@ -11408,6 +11419,13 @@ async def _settings_node_app_proxy(node_id: str, request: Request, path: str = "
         return PlainTextResponse("Нода не найдена", status_code=404)
     if node.get("nat"):
         return PlainTextResponse("NAT: встроенная панель недоступна", status_code=400)
+    # Bare /pihole-gate without token → admin (minted session is enough on agent)
+    rel = (path or "").strip("/")
+    if rel in ("pihole-gate", "pihole-gate/"):
+        return RedirectResponse(
+            f"{base_path()}/settings-node/{node_id}/app/pihole/admin/",
+            status_code=303,
+        )
     ens = rpanel.ensure_session(node, manage_request=nodes_mod.manage_request)
     if not ens.get("ok"):
         return PlainTextResponse(f"Сессия ноды: {ens.get('error') or 'ошибка'}", status_code=502)
