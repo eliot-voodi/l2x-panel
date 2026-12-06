@@ -335,11 +335,15 @@ def _materialize_referenced_node_outbounds(store: dict, core: dict) -> None:
                 nodes_by_tag[nodes_mod.node_outbound_tag(n)] = n
     except Exception:
         return
+    self_ids = self_node_ids_for_core(store, str(core.get("id") or ""))
     for tag in needed:
         n = nodes_by_tag.get(tag)
         if not n:
             continue
+        if str(n.get("id") or "") in self_ids:
+            continue
         embed_node_outbound(store, core, n, enabled=True)
+    normalize_self_outbounds(store, core)
 
 
 def key_needs_list(core: dict, key: str) -> bool:
@@ -563,6 +567,114 @@ def store_view_for_node(store: dict, node: dict) -> dict:
     return out
 
 
+def self_node_ids_for_core(store: dict, core_id: str | None) -> set[str]:
+    """Node ids that run this core (local egress = Direct, not ``node_*`` tunnel)."""
+    cid = str(core_id or "").strip()
+    if not cid:
+        return set()
+    return {
+        str(n.get("id"))
+        for n in (store.get("nodes") or [])
+        if isinstance(n, dict) and n.get("id") and str(n.get("core_id") or "").strip() == cid
+    }
+
+
+def self_outbound_tags_for_core(store: dict, core_id: str | None) -> set[str]:
+    """Outbound tags that mean «this core's own node» → should be named Direct."""
+    try:
+        import nodes as nodes_mod
+    except Exception:
+        return set()
+    tags: set[str] = set()
+    self_ids = self_node_ids_for_core(store, core_id)
+    for n in store.get("nodes") or []:
+        if not isinstance(n, dict) or str(n.get("id") or "") not in self_ids:
+            continue
+        tags.add(nodes_mod.node_outbound_tag(n))
+    return tags
+
+
+def normalize_self_outbounds(store: dict, core: dict) -> list[str]:
+    """Drop self ``node_*`` outbounds on a core; remap routes/balancers → ``direct``.
+
+    Outbound to the same node that runs this core is local egress — show/use Direct,
+    never a tunnel stub to itself.
+    """
+    if not isinstance(core, dict) or core.get("inherit_master"):
+        return []
+    cid = str(core.get("id") or "").strip()
+    self_ids = self_node_ids_for_core(store, cid)
+    self_tags = self_outbound_tags_for_core(store, cid)
+    if not self_ids and not self_tags:
+        return []
+
+    removed: list[str] = []
+    outs = core.get("outbounds_custom")
+    if isinstance(outs, list):
+        keep: list[dict] = []
+        for o in outs:
+            if not isinstance(o, dict):
+                continue
+            tag = str(o.get("tag") or "")
+            nid = str(o.get("node_id") or "")
+            kind = str(o.get("kind") or "")
+            is_self = (nid and nid in self_ids) or (tag and tag in self_tags)
+            if is_self and (kind in ("node", "local_direct") or tag.startswith("node_")):
+                removed.append(tag or nid)
+                continue
+            keep.append(o)
+        if removed:
+            core["outbounds_custom"] = keep
+            core["updated_at"] = now_iso()
+
+    if not removed and not self_tags:
+        return removed
+
+    remap = self_tags | set(removed)
+    if not remap:
+        return removed
+
+    routes = core.get("routes")
+    if isinstance(routes, list):
+        for r in routes:
+            if not isinstance(r, dict):
+                continue
+            for key in ("outbound", "outbound_tag"):
+                if str(r.get(key) or "") in remap:
+                    r[key] = "direct"
+
+    bals = core.get("balancers")
+    if isinstance(bals, dict):
+        for b in bals.values():
+            if not isinstance(b, dict):
+                continue
+            fb = str(b.get("fallback") or "")
+            if fb in remap:
+                b["fallback"] = "direct"
+            for key in ("members", "selector"):
+                mem = b.get(key)
+                if not isinstance(mem, list):
+                    continue
+                new_mem: list = []
+                seen: set[str] = set()
+                for m in mem:
+                    tag = str(m if not isinstance(m, dict) else (m.get("tag") or "")).strip()
+                    if tag in remap:
+                        tag = "direct"
+                    if not tag or tag in seen:
+                        continue
+                    seen.add(tag)
+                    if isinstance(m, dict):
+                        mm = dict(m)
+                        mm["tag"] = tag
+                        new_mem.append(mm)
+                    else:
+                        new_mem.append(tag)
+                b[key] = new_mem
+
+    return removed
+
+
 def embed_node_outbound(
     store: dict,
     core: dict,
@@ -576,6 +688,7 @@ def embed_node_outbound(
     Sync / mesh refresh updates dial ``config`` but never resets ``enabled`` /
     ``in_sub`` when ``preserve_flags`` is True (full Sync must not wipe toggles).
     New auto-mesh entries are created disabled (``enabled=False``, ``in_sub=False``).
+    Never embeds the core's own node — that egress is Direct.
     """
     if not isinstance(core, dict) or core.get("inherit_master"):
         return None
@@ -584,6 +697,9 @@ def embed_node_outbound(
     except Exception:
         return None
     if not isinstance(node, dict) or not node.get("enabled", True):
+        return None
+    cid = str(core.get("id") or "").strip()
+    if str(node.get("id") or "") in self_node_ids_for_core(store, cid):
         return None
     # Ensure master-side stub + bridge UUID/path exist for peers to dial
     nodes_mod.upsert_node_outbound(store, node)
@@ -648,17 +764,15 @@ def ensure_mesh_peer_outbounds(store: dict) -> None:
             if not cid:
                 continue
             # Nodes that run THIS core are "self" — skip embedding their own tag
-            self_ids = {
-                str(n.get("id"))
-                for n in nodes
-                if str(n.get("core_id") or "").strip() == cid
-            }
+            self_ids = self_node_ids_for_core(store, cid)
             for n in nodes:
                 nid = str(n.get("id") or "")
                 if nid in self_ids:
                     continue
                 # New peers off; existing flags preserved
                 embed_node_outbound(store, core, n, enabled=False, preserve_flags=True)
+            # Convert leftover self node_* (manual «from node» / old mesh) → Direct
+            normalize_self_outbounds(store, core)
     finally:
         _MESH_ENSURE_DEPTH.depth = depth
 

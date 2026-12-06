@@ -9598,6 +9598,13 @@ def core_edit_page(core_id: str, request: Request):
             nodes_mod.sync_all_node_outbounds(store)
         except Exception:
             pass
+        # Mesh peers + convert self node_* → Direct (same node that runs this core)
+        try:
+            if not core.get("inherit_master"):
+                cores_mod.ensure_mesh_peer_outbounds(store)
+                cores_mod.normalize_self_outbounds(store, core)
+        except Exception:
+            pass
         # Scope session for optional deep links; UI stays on this page
         if core.get("inherit_master"):
             request.session.pop(cores_mod.EDIT_CORE_SESSION, None)
@@ -9637,8 +9644,19 @@ def core_edit_page(core_id: str, request: Request):
     ]
     route_clients = xray.route_picker_clients(view)
     route_source_ips = xray.route_picker_source_ips(view)
-    # Independent core: only this profile's outbounds (no master list overlay)
-    preview_outs = list(view.get("outbounds_custom") or [])
+    # Independent core: only this profile's outbounds (no master list overlay).
+    # Hide self node_* (same node as this core) — shown as system Direct in UI.
+    self_ob_tags = cores_mod.self_outbound_tags_for_core(store, core_id) if not (core or {}).get("inherit_master") else set()
+    self_ob_ids = cores_mod.self_node_ids_for_core(store, core_id) if not (core or {}).get("inherit_master") else set()
+    preview_outs = []
+    for o in (view.get("outbounds_custom") or []):
+        if not isinstance(o, dict):
+            continue
+        tag = str(o.get("tag") or "")
+        nid = str(o.get("node_id") or "")
+        if (nid and nid in self_ob_ids) or (tag and tag in self_ob_tags):
+            continue
+        preview_outs.append(o)
     route_store = dict(view)
     route_store["outbounds_custom"] = list(preview_outs)
     if isinstance(view.get("balancers"), dict):
@@ -9839,6 +9857,18 @@ async def cores_panel_action(core_id: str, tab: str, action: str, request: Reque
                 return go(back)
             if not n0.get("enabled", True):
                 flash(request, "Нода выключена — включите её на странице Узлы", "error")
+                return go(back)
+            # Same node that runs this core → Direct, not node_* tunnel
+            if (
+                not inherit
+                and nid in cores_mod.self_node_ids_for_core(store, core_id)
+            ):
+                cores_mod.normalize_self_outbounds(store, core)
+                flash(
+                    request,
+                    f"Нода «{n0.get('name')}» — это эта же нода ядра → Direct (не {nodes_mod.node_outbound_tag(n0)})",
+                    "info",
+                )
                 return go(back)
             if inherit:
                 # Default/live master core — write into master outbounds list
