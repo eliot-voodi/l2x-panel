@@ -4843,14 +4843,16 @@ def _client_row(store: dict, c: dict) -> dict:
     limit = xray.gb_to_bytes(c.get("limit_gb"))
     daily_used = xray.client_daily_used_bytes(c)
     daily_limit = xray.gb_to_bytes(c.get("daily_limit_gb"))
-    grp = xray.client_group(store, c)
+    grps = xray.client_groups(store, c)
+    gnames = [str(g.get("name") or "").strip() for g in grps if str(g.get("name") or "").strip()]
     return {
         **c, "used": used, "limit_bytes": limit, "pct": min(100, int(100 * used / limit)) if limit else 0,
         "daily_used": daily_used, "daily_limit_bytes": daily_limit,
         "daily_pct": min(100, int(100 * daily_used / daily_limit)) if daily_limit else 0,
         "status": xray.client_status(c), "online_ips": ONLINE.get(c["email"], []), "sub_url": sub_url(c),
         "inbound_tags": [i["tag"] for i in xray.client_inbounds(store, c)], "days_left": xray.days_left(c),
-        "group_name": (grp or {}).get("name") or "",
+        "group_name": ", ".join(gnames),
+        "group_names": gnames,
         "effective_outbound": xray.client_default_outbound(store, c),
     }
 
@@ -4889,6 +4891,9 @@ def _client_sort_key(row: dict, sort: str):
     return (str(row.get("email") or "").lower(),)
 
 
+_CLIENT_PER_PAGE_OPTS = (20, 50, 100, 200, 500)
+
+
 @app.get("/clients", response_class=HTMLResponse)
 def clients_page(request: Request):
     if redir := _require(request):
@@ -4902,6 +4907,9 @@ def clients_page(request: Request):
     direction = str(request.query_params.get("dir") or "asc").strip().lower()
     if direction not in ("asc", "desc"):
         direction = "asc"
+    per_page = _int(request.query_params.get("per_page"), 20)
+    if per_page not in _CLIENT_PER_PAGE_OPTS:
+        per_page = 20
     rows = []
     for c in store["clients"]:
         row = _client_row(store, c)
@@ -4913,10 +4921,20 @@ def clients_page(request: Request):
             continue
         rows.append(row)
     rows.sort(key=lambda r: _client_sort_key(r, sort), reverse=(direction == "desc"))
+    filtered = len(rows)
+    pages = max(1, (filtered + per_page - 1) // per_page) if filtered else 1
+    page_n = max(1, _int(request.query_params.get("page"), 1))
+    if page_n > pages:
+        page_n = pages
+    start = (page_n - 1) * per_page
+    page_rows = rows[start:start + per_page]
     return page(
-        request, "clients.html", active="clients", items=rows, q=q, status=status, store=store,
-        total=len(store["clients"]), groups=xray.ensure_groups(store),
-        sort=sort, dir=direction,
+        request, "clients.html", active="clients", items=page_rows, q=q, status=status, store=store,
+        total=len(store["clients"]), filtered=filtered, groups=xray.ensure_groups(store),
+        sort=sort, dir=direction, page=page_n, pages=pages, per_page=per_page,
+        per_page_opts=_CLIENT_PER_PAGE_OPTS,
+        page_from=(start + 1) if filtered else 0,
+        page_to=min(start + per_page, filtered),
     )
 
 
@@ -5538,16 +5556,35 @@ async def clients_bulk(request: Request):
             before = len(store["clients"])
             store["clients"] = [c for c in store["clients"] if xray.client_status(c) not in ("expired", "limited")]
             msg = f"Удалено исчерпанных: {before - len(store['clients'])}"
-        elif action == "set_group" and selected:
+        elif action in ("set_group", "add_to_group") and selected:
             gid = str(form.get("group_id") or "").strip()
-            if gid and not xray.get_group(store, gid):
+            if not gid:
+                flash(request, "Выберите группу", "error")
+                return go("/clients")
+            if not xray.get_group(store, gid):
                 flash(request, "Неизвестная группа", "error")
                 return go("/clients")
+            # exclude_prev=1 → только эта группа; иначе добавить к существующим
+            exclude_prev = (
+                form.get("exclude_prev_groups") == "1"
+                or form.get("exclude_prev") == "1"
+                or action == "set_group"
+            )
+            n = 0
             for c in store["clients"]:
-                if c["email"] in selected:
-                    c["group_id"] = gid
-            gname = (xray.get_group(store, gid) or {}).get("name") if gid else "без группы"
-            msg = f"группа «{gname}»: {len(selected)}"
+                if c["email"] not in selected:
+                    continue
+                if exclude_prev:
+                    xray.set_client_group_ids(c, [gid])
+                else:
+                    cur = xray.client_group_ids(c)
+                    if gid not in cur:
+                        cur.append(gid)
+                    xray.set_client_group_ids(c, cur)
+                n += 1
+            gname = (xray.get_group(store, gid) or {}).get("name") or gid
+            mode = "только" if exclude_prev else "добавлена"
+            msg = f"группа «{gname}» ({mode}): {n}"
         elif action in ("enable", "disable", "delete", "reset") and selected:
             for c in list(store["clients"]):
                 if c["email"] not in selected:

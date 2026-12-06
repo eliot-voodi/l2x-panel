@@ -3,7 +3,7 @@
 {% import "_icons.html" as ic %}
 {% block title %}{{ t('Клиенты') }} · {{ app_name }}{% endblock %}
 {% block page_title %}{{ t('Клиенты') }}{% endblock %}
-{% block page_sub %}{{ items|length }} из {{ total }}{% endblock %}
+{% block page_sub %}{% if filtered is defined %}{{ page_from }}–{{ page_to }} из {{ filtered }}{% if filtered != total %} · всего {{ total }}{% endif %}{% else %}{{ items|length }} из {{ total }}{% endif %}{% endblock %}
 {% block top_actions %}
 <div class="actions">
   <a class="btn ghost" href="{{ bp }}/clients/migrate">{{ ic.icon('inbox') }}Миграция</a>
@@ -58,13 +58,44 @@
   th.sortable a:hover { color: var(--accent) }
   th.sortable .sort-ind { font-size: .7em; opacity: .45; line-height: 1 }
   th.sortable.active .sort-ind { opacity: 1; color: var(--accent) }
+  .clients-pager {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: .75rem; padding: .75rem 1rem; border-top: 1px solid var(--border);
+  }
+  .clients-pager .pager-links { display: flex; flex-wrap: wrap; gap: .35rem; align-items: center }
+  .clients-pager .pager-links a,
+  .clients-pager .pager-links span {
+    display: inline-flex; align-items: center; justify-content: center;
+    min-width: 2rem; height: 2rem; padding: 0 .55rem; border-radius: 8px;
+    border: 1px solid var(--border); color: inherit; text-decoration: none; font-size: .85rem;
+  }
+  .clients-pager .pager-links a:hover { border-color: var(--accent); color: var(--accent) }
+  .clients-pager .pager-links .cur {
+    background: var(--accent-soft); border-color: var(--accent); color: var(--accent); font-weight: 600;
+  }
+  .clients-pager .pager-links .disabled { opacity: .4; pointer-events: none }
+  .bulk-group-box {
+    display: flex; flex-wrap: wrap; gap: .45rem; align-items: center;
+    padding: .2rem .45rem; border: 1px solid var(--border); border-radius: 10px;
+    background: var(--surface);
+  }
+  .bulk-group-box label.chk {
+    display: inline-flex; align-items: center; gap: .35rem; margin: 0;
+    font-size: .78rem; color: var(--muted); white-space: nowrap; cursor: pointer;
+  }
 </style>
 {% endblock %}
 {% block content %}
 {% set sort = sort or 'email' %}
 {% set dir = dir or 'asc' %}
+{% set page = page or 1 %}
+{% set pages = pages or 1 %}
+{% set per_page = per_page or 20 %}
+{% set filtered = filtered if filtered is defined else (items|length) %}
+{% macro qbase() -%}status={{ status }}&q={{ q|urlencode }}&sort={{ sort }}&dir={{ dir }}&per_page={{ per_page }}{%- endmacro %}
+{% macro page_url(p) -%}?{{ qbase() }}&page={{ p }}{%- endmacro %}
 {% macro sort_url(col) -%}
-?status={{ status }}&q={{ q|urlencode }}&sort={{ col }}&dir={% if sort == col and dir == 'asc' %}desc{% else %}asc{% endif %}
+?status={{ status }}&q={{ q|urlencode }}&sort={{ col }}&dir={% if sort == col and dir == 'asc' %}desc{% else %}asc{% endif %}&per_page={{ per_page }}&page=1
 {%- endmacro %}
 {% macro sort_th(col, label, extra_class='') -%}
 <th class="sortable {% if sort == col %}active{% endif %} {{ extra_class }}">
@@ -73,33 +104,46 @@
   </a>
 </th>
 {%- endmacro %}
-<div class="flex between mb0 clients-toolbar" style="flex-wrap:wrap;margin-bottom:1rem">
+<div class="flex between mb0 clients-toolbar" style="flex-wrap:wrap;margin-bottom:1rem;gap:.75rem">
   <div class="seg">
     {% for key, label in [('', t('Все')), ('online', t('Онлайн')), ('active', t('Активные')), ('expired', t('Истёкшие')), ('limited', t('Исчерпан')), ('daily_limited', 'День'), ('disabled', t('Отключённые'))] %}
-    <a href="?status={{ key }}&q={{ q|urlencode }}&sort={{ sort }}&dir={{ dir }}" class="{% if status == key %}active{% endif %}">{{ label }}</a>
+    <a href="?status={{ key }}&q={{ q|urlencode }}&sort={{ sort }}&dir={{ dir }}&per_page={{ per_page }}&page=1" class="{% if status == key %}active{% endif %}">{{ label }}</a>
     {% endfor %}
   </div>
-  <form method="get" class="flex">
+  <form method="get" class="flex" style="flex-wrap:wrap;gap:.5rem;align-items:center">
     <input type="hidden" name="status" value="{{ status }}">
     <input type="hidden" name="sort" value="{{ sort }}">
     <input type="hidden" name="dir" value="{{ dir }}">
+    <input type="hidden" name="page" value="1">
+    <label class="dim small" style="display:inline-flex;align-items:center;gap:.35rem;margin:0">
+      На стр.
+      <select name="per_page" onchange="this.form.submit()" style="width:auto;min-width:4.5rem;padding:.3rem .45rem;font-size:.82rem">
+        {% for n in per_page_opts or [20, 50, 100, 200, 500] %}
+        <option value="{{ n }}" {% if per_page == n %}selected{% endif %}>{{ n }}</option>
+        {% endfor %}
+      </select>
+    </label>
     <input name="q" value="{{ q }}" placeholder="{{ t('Поиск') }}: email, комментарий, uuid" style="width:min(280px,100%)">
   </form>
 </div>
 
 <form method="post" action="{{ bp }}/clients/bulk" id="bulkform">
 <div class="card" style="padding:0">
-  <div class="flex" id="bulkbar" hidden style="padding:.7rem 1rem;border-bottom:1px solid var(--border);background:var(--accent-soft);flex-wrap:wrap">
+  <div class="flex" id="bulkbar" hidden style="padding:.7rem 1rem;border-bottom:1px solid var(--border);background:var(--accent-soft);flex-wrap:wrap;gap:.5rem;align-items:center">
     <b id="selcount">0</b> выбрано
     <button class="btn ghost sm" name="action" value="enable">Включить</button>
     <button class="btn ghost sm" name="action" value="disable">Выключить</button>
     <button class="btn ghost sm" name="action" value="reset" onclick="return confirm('Сбросить трафик выбранных?')">Сбросить трафик</button>
-    <span class="flex" style="gap:.35rem;align-items:center">
+    <span class="bulk-group-box">
       <select name="group_id" style="width:auto;min-width:160px;padding:.3rem .5rem;font-size:.82rem">
-        <option value="">— без группы —</option>
+        <option value="">— группа —</option>
         {% for g in groups or [] %}<option value="{{ g.id }}">{{ g.name }}</option>{% endfor %}
       </select>
-      <button class="btn ghost sm" name="action" value="set_group">Назначить группу</button>
+      <label class="chk" title="Снять с других групп и оставить только выбранную">
+        <input type="checkbox" name="exclude_prev_groups" value="1">
+        Исключить из предыдущих групп
+      </label>
+      <button class="btn sm" name="action" value="add_to_group" onclick="return requireGroup(this.form)">Включить в группу</button>
     </span>
     <button class="btn danger sm" name="action" value="delete" onclick="return confirm('Удалить выбранных клиентов?')">Удалить</button>
   </div>
@@ -216,6 +260,38 @@
     <div class="empty">Нет клиентов{% if q or status %} по фильтру{% endif %}</div>
     {% endif %}
   </div>
+
+  {% if filtered %}
+  <div class="clients-pager">
+    <div class="dim small">Показаны {{ page_from }}–{{ page_to }} из {{ filtered }}</div>
+    <div class="pager-links">
+      {% if page > 1 %}
+      <a href="{{ page_url(1) }}" title="Первая">«</a>
+      <a href="{{ page_url(page - 1) }}" title="Назад">‹</a>
+      {% else %}
+      <span class="disabled">«</span><span class="disabled">‹</span>
+      {% endif %}
+      {% set window = 2 %}
+      {% for p in range(1, pages + 1) %}
+        {% if p == 1 or p == pages or (p >= page - window and p <= page + window) %}
+          {% if p == page %}
+          <span class="cur">{{ p }}</span>
+          {% else %}
+          <a href="{{ page_url(p) }}">{{ p }}</a>
+          {% endif %}
+        {% elif p == page - window - 1 or p == page + window + 1 %}
+          <span class="disabled">…</span>
+        {% endif %}
+      {% endfor %}
+      {% if page < pages %}
+      <a href="{{ page_url(page + 1) }}" title="Вперёд">›</a>
+      <a href="{{ page_url(pages) }}" title="Последняя">»</a>
+      {% else %}
+      <span class="disabled">›</span><span class="disabled">»</span>
+      {% endif %}
+    </div>
+  </div>
+  {% endif %}
 </div>
 </form>
 
@@ -300,6 +376,15 @@
     var n = root.querySelectorAll('.sel:checked').length;
     document.getElementById('selcount').textContent = n;
     document.getElementById('bulkbar').hidden = n === 0;
+  }
+  function requireGroup(form) {
+    var sel = form.querySelector('select[name=group_id]');
+    if (!sel || !sel.value) {
+      alert('Выберите группу');
+      if (sel) sel.focus();
+      return false;
+    }
+    return true;
   }
   document.querySelectorAll('.sel').forEach(function (b) { b.addEventListener('change', upd); });
   var selall = document.getElementById('selall');
