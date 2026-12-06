@@ -1195,8 +1195,19 @@ def endpoint_for(ib: dict, ident: dict, host: str, remark: str) -> dict | None:
     mode = front_mode(ib)
     if mode:
         ep["port"] = FRONT_PORT
-    elif is_direct(ib) and sec == "tls" and not ep.get("sni"):
-        ep["sni"] = ep["address"]
+    # Real TLS (not Reality): client SNI must match the certificate on the node
+    # domain. Preset leftovers used Reality dest hosts (www.cloudflare.com) as
+    # sni_tls — that breaks handshake → Happ shows n/a.
+    if sec == "tls":
+        sni_now = str(ep.get("sni") or "").strip().lower().rstrip(".")
+        addr = str(ep.get("address") or ib.get("share_host") or host or "").strip()
+        mimic = (
+            not sni_now
+            or sni_now in ("www.cloudflare.com", "cloudflare.com", "www.microsoft.com", "microsoft.com", "dl.google.com")
+            or sni_now.endswith(".cloudflare.com")
+        )
+        if mimic and addr:
+            ep["sni"] = addr
     if mode == "sni" and sec == "tls" and not ep.get("sni"):
         ep["sni"] = ib.get("share_host") or host or ""
     elif mode == "raw":

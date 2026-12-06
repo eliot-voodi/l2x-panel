@@ -63,7 +63,9 @@ def default_preset_fields(key: str) -> dict[str, Any]:
     if key == "ws":
         base["ws_path"] = "/ws" + secrets.token_hex(3)
     if key in ("grpc", "ws"):
-        base["sni_tls"] = "www.cloudflare.com"
+        # Empty = use node public domain as TLS SNI (must match the cert).
+        # Do NOT default to www.cloudflare.com — that is Reality dest mimicry only.
+        base["sni_tls"] = ""
     return base
 
 
@@ -87,6 +89,11 @@ def ensure_protocol_presets(core: dict) -> dict:
             cur = pp.get(key) if isinstance(pp.get(key), dict) else {}
             merged = default_preset_fields(key)
             merged.update({k: v for k, v in cur.items() if v is not None and v != ""})
+            # Migrate bad TLS SNI left from early presets (Reality mimic host).
+            if key in ("grpc", "ws"):
+                sni_tls = str(merged.get("sni_tls") or "").strip().lower().rstrip(".")
+                if sni_tls in ("www.cloudflare.com", "cloudflare.com") or sni_tls.endswith(".cloudflare.com"):
+                    merged["sni_tls"] = ""
             out[key] = merged
         core["protocol_presets"] = out
         return out
@@ -213,7 +220,10 @@ def build_inbound_from_preset(key: str, fields: dict, *, ib_id: int = 0) -> dict
         if direct:
             # Public port with TLS terminated by Xray (certs filled by runtime/share host)
             st["security"] = "tls"
-            st["tls"]["server_name"] = str(fields.get("sni_tls") or "")
+            sni_tls = str(fields.get("sni_tls") or "").strip()
+            if sni_tls.lower().rstrip(".") in ("www.cloudflare.com", "cloudflare.com") or sni_tls.lower().endswith(".cloudflare.com"):
+                sni_tls = ""
+            st["tls"]["server_name"] = sni_tls
             st["tls"]["alpn"] = ["h2"]
             st["tls"]["fingerprint"] = fp
         else:
@@ -225,7 +235,10 @@ def build_inbound_from_preset(key: str, fields: dict, *, ib_id: int = 0) -> dict
         st["ws"]["path"] = str(fields.get("ws_path") or "/ws")
         if direct:
             st["security"] = "tls"
-            st["tls"]["server_name"] = str(fields.get("sni_tls") or "")
+            sni_tls = str(fields.get("sni_tls") or "").strip()
+            if sni_tls.lower().rstrip(".") in ("www.cloudflare.com", "cloudflare.com") or sni_tls.lower().endswith(".cloudflare.com"):
+                sni_tls = ""
+            st["tls"]["server_name"] = sni_tls
             st["tls"]["alpn"] = ["http/1.1"]
             st["tls"]["fingerprint"] = fp
         else:
