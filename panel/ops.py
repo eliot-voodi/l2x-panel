@@ -1721,6 +1721,144 @@ def import_certs_bundle(items: list | None) -> int:
     return n
 
 
+# Pi-hole v6 stores subscribed lists / exact domains in gravity.db (not pihole.toml).
+# Slim sync skips the 80MB+ DB; instead we ship these tiny policy tables (~KB) and rebuild.
+_GRAVITY_POLICY_TABLES = (
+    "group",
+    "adlist",
+    "domainlist",
+    "client",
+    "adlist_by_group",
+    "domainlist_by_group",
+    "client_by_group",
+)
+
+
+def _sql_lit(v) -> str:
+    if v is None:
+        return "NULL"
+    if isinstance(v, bool):
+        return "1" if v else "0"
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        return str(v)
+    if isinstance(v, (bytes, bytearray)):
+        return "X'" + bytes(v).hex() + "'"
+    return "'" + str(v).replace("'", "''") + "'"
+
+
+def export_doh_gravity_policy() -> dict | None:
+    """Export adlist/domainlist/group/client tables from gravity.db (no blocklist body)."""
+    import sqlite3
+    db = doh_dir() / "etc-pihole" / "gravity.db"
+    if not db.is_file():
+        return None
+    try:
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    except sqlite3.Error:
+        return None
+    out: dict = {}
+    try:
+        for t in _GRAVITY_POLICY_TABLES:
+            try:
+                cols = [str(r[1]) for r in con.execute(f'PRAGMA table_info("{t}")').fetchall()]
+                rows = [list(r) for r in con.execute(f'SELECT * FROM "{t}"').fetchall()]
+            except sqlite3.Error:
+                continue
+            if not cols:
+                continue
+            out[t] = {"cols": cols, "rows": rows}
+    finally:
+        con.close()
+    return out or None
+
+
+def _gravity_policy_to_sql(policy: dict) -> str:
+    parts = [
+        "PRAGMA foreign_keys=OFF;",
+        "BEGIN TRANSACTION;",
+        'DELETE FROM "adlist_by_group";',
+        'DELETE FROM "domainlist_by_group";',
+        'DELETE FROM "client_by_group";',
+        'DELETE FROM "adlist";',
+        'DELETE FROM "domainlist";',
+        'DELETE FROM "client";',
+        'DELETE FROM "group";',
+    ]
+    for t in _GRAVITY_POLICY_TABLES:
+        block = policy.get(t) if isinstance(policy.get(t), dict) else None
+        if not block:
+            continue
+        cols = [str(c) for c in (block.get("cols") or []) if c]
+        rows = block.get("rows") or []
+        if not cols:
+            continue
+        col_sql = ",".join(f'"{c}"' for c in cols)
+        for row in rows:
+            if not isinstance(row, (list, tuple)) or len(row) != len(cols):
+                continue
+            vals = ",".join(_sql_lit(v) for v in row)
+            # OR REPLACE: Pi-hole may recreate Default group mid-script
+            parts.append(f'INSERT OR REPLACE INTO "{t}" ({col_sql}) VALUES ({vals});')
+    parts.extend(["COMMIT;", "PRAGMA foreign_keys=ON;"])
+    return "\n".join(parts) + "\n"
+
+
+def import_doh_gravity_policy(policy: dict | None) -> dict:
+    """Replace Pi-hole list/domain/group policy tables, then caller runs ``pihole -g``."""
+    if not isinstance(policy, dict) or not policy:
+        return {"ok": False, "error": "empty policy"}
+    sql = _gravity_policy_to_sql(policy)
+    n_lists = len(((policy.get("adlist") or {}).get("rows")) or [])
+    n_dom = len(((policy.get("domainlist") or {}).get("rows")) or [])
+    root = doh_dir() / "etc-pihole"
+    root.mkdir(parents=True, exist_ok=True)
+    last_err = ""
+
+    def _run_sql_stdin(argv: list[str]) -> dict:
+        try:
+            p = subprocess.run(
+                argv,
+                input=sql,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            return {
+                "ok": p.returncode == 0,
+                "stderr": (p.stderr or "")[:400],
+                "stdout": (p.stdout or "")[:200],
+            }
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return {"ok": False, "stderr": str(exc), "stdout": ""}
+
+    if _pihole_container_running():
+        # Pipe SQL on stdin — ``.read`` via exec argv is unreliable with pihole-FTL.
+        for argv in (
+            ["docker", "exec", "-i", "-u", "0", "l2x-pihole", "pihole-FTL", "sqlite3", "/etc/pihole/gravity.db"],
+            ["docker", "exec", "-i", "l2x-pihole", "pihole-FTL", "sqlite3", "/etc/pihole/gravity.db"],
+        ):
+            r = _run_sql_stdin(argv)
+            if r.get("ok"):
+                return {"ok": True, "lists": n_lists, "domains": n_dom, "via": "docker"}
+            last_err = (r.get("stderr") or r.get("stdout") or "sqlite failed")[:300]
+
+    # Host-side apply on the bind-mounted DB (works when container is down / unlocked)
+    import sqlite3
+    db = root / "gravity.db"
+    if db.is_file():
+        try:
+            con = sqlite3.connect(str(db), timeout=30)
+            try:
+                con.executescript(sql)
+                con.commit()
+            finally:
+                con.close()
+            return {"ok": True, "lists": n_lists, "domains": n_dom, "via": "host"}
+        except sqlite3.Error as exc:
+            last_err = str(exc)[:300]
+    return {"ok": False, "error": last_err or "apply failed", "lists": n_lists, "domains": n_dom}
+
+
 def export_doh_bundle(
     *,
     max_file: int = PROMOTE_FILE_MAX,
@@ -1730,7 +1868,8 @@ def export_doh_bundle(
     """DoH/Pi-hole files for promote/sync (compose, .env, etc-pihole, dnsmasq).
 
     ``slim=True`` (regular Sync): skip regenerable gravity/list caches (100MB+).
-    Ships pihole.toml / custom.list / compose — agent recreates container + ``pihole -g``.
+    Ships pihole.toml / custom.list / compose + separate gravity policy JSON —
+    agent applies adlists then runs ``pihole -g``.
     """
     import base64
     root = doh_dir()

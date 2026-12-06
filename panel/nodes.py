@@ -2859,8 +2859,10 @@ def build_payload(store: dict, node: dict, build_config) -> dict:
 
     # Always ship DoH/Pi-hole settings + slim backup (lists/config, not gravity.db)
     # so agents get master Pi-hole policy on every Sync — not only mirror nodes.
+    # Adlists live in gravity.db → separate doh_gravity_policy (~KB) for slim sync.
     doh_settings_out = None
     doh_bundle_out: list = []
+    doh_gravity_policy_out = None
     try:
         import ops as ops_mod
         doh_src = ((store.get("settings") or {}).get("doh") or {})
@@ -2873,9 +2875,11 @@ def build_payload(store: dict, node: dict, build_config) -> dict:
                 )
             }
             doh_bundle_out = ops_mod.export_doh_bundle(slim=True)
+            doh_gravity_policy_out = ops_mod.export_doh_gravity_policy()
     except Exception:
         doh_settings_out = None
         doh_bundle_out = []
+        doh_gravity_policy_out = None
 
     # Hardening + direct-UI flag for this node (master-controlled)
     try:
@@ -2946,6 +2950,7 @@ def build_payload(store: dict, node: dict, build_config) -> dict:
         "settings": settings_out,
         "doh_settings": doh_settings_out,
         "doh_bundle": doh_bundle_out,
+        "doh_gravity_policy": doh_gravity_policy_out,
         "hardening": hardening_out,
         "allow_direct_ui": allow_direct_ui,
         "nodes": peers,

@@ -13746,18 +13746,35 @@ def _agent_apply_payload(payload: dict, *, hold_front_commit: bool = False) -> d
                 ns.pop("reverse_bridge", None)
                 ns.pop("nat", None)
     # DoH/Pi-hole files outside mutate — compose recreate can take ~1–2 min;
-    # gravity rebuild runs in a daemon thread so /agent/apply can return in time.
-    if payload.get("doh_bundle"):
+    # adlist policy applies sync; gravity rebuild runs in background.
+    if payload.get("doh_bundle") or payload.get("doh_gravity_policy"):
         try:
-            # Always recreate when files arrive — enabled=False used to skip recreate
-            # and left the live Pi-hole container on stale toml/lists.
-            doh_imp = ops.import_doh_bundle(
-                payload.get("doh_bundle") or [],
-                recreate=True,
-                gravity=False,
-            )
+            doh_imp = {"files": 0, "pihole": "skipped"}
+            if payload.get("doh_bundle"):
+                # Always recreate when files arrive — enabled=False used to skip recreate
+                # and left the live Pi-hole container on stale toml/lists.
+                doh_imp = ops.import_doh_bundle(
+                    payload.get("doh_bundle") or [],
+                    recreate=True,
+                    gravity=False,
+                )
+            pol_note = "skipped"
+            pol = payload.get("doh_gravity_policy")
+            if isinstance(pol, dict) and pol:
+                pol_res = ops.import_doh_gravity_policy(pol)
+                if pol_res.get("ok"):
+                    pol_note = (
+                        f"ok:{int(pol_res.get('lists') or 0)}lists/"
+                        f"{int(pol_res.get('domains') or 0)}dom"
+                    )
+                else:
+                    pol_note = f"fail:{(pol_res.get('error') or '?')[:80]}"
             grav_note = "skipped"
-            if int(doh_imp.get("files") or 0) > 0:
+            want_gravity = bool(
+                int(doh_imp.get("files") or 0) > 0
+                or (isinstance(pol, dict) and pol and str(pol_note).startswith("ok:"))
+            )
+            if want_gravity:
 
                 def _gravity_bg() -> None:
                     try:
@@ -13771,7 +13788,7 @@ def _agent_apply_payload(payload: dict, *, hold_front_commit: bool = False) -> d
             payload["_doh_sync_note"] = (
                 f"DoH/Pi-hole sync: {int(doh_imp.get('files') or 0)} files, "
                 f"container={doh_imp.get('pihole') or '?'}, "
-                f"gravity={grav_note}"
+                f"lists={pol_note}, gravity={grav_note}"
             )
         except Exception as exc:  # noqa: BLE001
             payload["_doh_sync_note"] = f"DoH/Pi-hole sync error: {exc}"
