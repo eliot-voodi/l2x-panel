@@ -46,7 +46,7 @@
       <div class="dim small mono">{{ node.domain or node.url }}{% if node.base_path %} · /{{ node.base_path }}/{% endif %}</div>
     </div>
     <div class="actions" style="flex-wrap:wrap">
-      {% if login_url %}
+      {% if login_url and node.allow_direct_ui %}
       <a class="btn ghost sm" href="{{ login_url }}" target="_blank" rel="noopener">Открыть панель ↗</a>
       {% endif %}
       <form method="get" action="{{ bp }}/settings-node"><input type="hidden" name="id" value="{{ node.id }}"><button class="btn ghost sm">{{ ic.icon('refresh') }} Обновить</button></form>
@@ -179,15 +179,15 @@
     <div><span class="dim small">Upstream</span><div class="mono small">{{ dst.upstream or (doh.upstream ~ ':' ~ doh.upstream_port) }}</div></div>
   </div>
   {% if dst.error %}<div class="hint mt" style="color:var(--danger)">{{ dst.error }}</div>{% endif %}
-  <div class="hint mt">Pi-hole слушает только localhost на ноде — жмите «Открыть Pi-hole admin» (прокси мастера). Пароль — из поля «Пароль Pi-hole» ниже.</div>
+  <div class="hint mt">Настройки Pi-hole / DoH задаются на мастере и уходят на ноду при <b>Sync</b> (export → import backup + API). Управление — только с мастера.</div>
   <div class="actions mt" style="flex-wrap:wrap">
-    <a class="btn" href="{{ bp }}/settings-node/{{ node.id }}/app/pihole/admin/" target="_blank" rel="noopener">Открыть Pi-hole admin ↗</a>
-    <form method="post" action="{{ bp }}/settings-node/{{ node.id }}/action"><input type="hidden" name="action" value="doh_pihole_link"><button class="btn ghost">Открыть в этой вкладке</button></form>
     <form method="post" action="{{ bp }}/settings-node/{{ node.id }}/action"
           onsubmit="return confirm('Установить Pi-hole (docker) на ноде {{ node.name }}?')"><input type="hidden" name="action" value="doh_install"><button class="btn ghost">Установить Pi-hole</button></form>
     <form method="post" action="{{ bp }}/settings-node/{{ node.id }}/action"
           onsubmit="return confirm('Обновить Pi-hole на ноде до latest?')"><input type="hidden" name="action" value="doh_update"><button class="btn ghost">Обновить Pi-hole</button></form>
     <form method="post" action="{{ bp }}/settings-node/{{ node.id }}/action"><input type="hidden" name="action" value="doh_stop"><button class="btn ghost">Остановить</button></form>
+    <form method="post" action="{{ bp }}/nodes/{{ node.id }}/sync"
+          onsubmit="return confirm('Sync DoH/Pi-hole настроек с мастера на {{ node.name }}?')"><button class="btn">Sync Pi-hole с мастера</button></form>
   </div>
 </div>
 
@@ -332,6 +332,21 @@
     </div>
   </form>
   <div class="hint mt">Нужен <code>public_host</code> мастера и открытый входящий TCP 5201–5299 на время теста. На ноде iperf3 ставится автоматически.</div>
+</div>
+
+<div class="card">
+  <h3>Прямой доступ к панели ноды</h3>
+  <div class="hint">По умолчанию прямой заход на URL ноды показывает новогоднюю заставку; подбор путей банит IP (iptables DROP) и пишет в Telegram. Включите доступ, чтобы открывать панель по прямой ссылке.</div>
+  <div class="row mt" style="gap:1rem;align-items:center;flex-wrap:wrap">
+    <div>{% if node.allow_direct_ui %}<span class="badge ok">прямой доступ вкл</span>{% else %}<span class="badge warn">только NY / Pi-hole</span>{% endif %}</div>
+    <form method="post" action="{{ bp }}/settings-node/{{ node.id }}/action">
+      <input type="hidden" name="action" value="toggle_direct_ui">
+      <button class="btn {% if node.allow_direct_ui %}ghost{% endif %}">{% if node.allow_direct_ui %}Выключить прямой доступ{% else %}Включить доступ по прямой ссылке{% endif %}</button>
+    </form>
+    {% if login_url and node.allow_direct_ui %}
+    <a class="btn ghost" href="{{ login_url }}" target="_blank" rel="noopener">Открыть ноду ↗</a>
+    {% endif %}
+  </div>
 </div>
 
 <div class="card">

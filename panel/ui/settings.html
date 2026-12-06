@@ -554,6 +554,34 @@
   <div class="hint">CLI: <code>l2x update v1.9.72</code> или <code>L2X_BRANCH=v1.9.72 SKIP_XRAY=1 bash install.sh --update</code></div>
 </div>
 {% include "_jobs.html" %}
+{% set hard = s.hardening or {} %}
+{% set pb = hard.probe_ban or {} %}
+{% set fb = hard.fail2ban or {} %}
+{% set fbs = fail2ban_status if fail2ban_status is defined else {} %}
+<form class="card" method="post" action="{{ bp }}/settings/save" style="max-width:720px">
+  <input type="hidden" name="section" value="hardening">
+  <h3>Защита нод · probe-ban</h3>
+  <div class="hint">Если прямой доступ к панели ноды выключен, подбор URL на агенте банит IP через iptables <code>L2X_PROBEBAN</code> (полный DROP) и шлёт уведомление в Telegram (IP + URL). Настройка уходит на ноды при Sync.</div>
+  <label class="check mt"><input type="checkbox" name="probe_ban_enabled" value="1" {% if pb.enabled is not defined or pb.enabled %}checked{% endif %}> Включить бан при подборе путей на ноде</label>
+  <label class="f mt">Срок бана, минут</label>
+  <input name="probe_ban_minutes" type="number" min="5" max="43200" value="{{ pb.ban_minutes or 1440 }}" style="max-width:160px">
+
+  <h3 class="mt">fail2ban · SSH</h3>
+  <div class="hint">Защита SSH на этом хосте (мастер). Устанавливает пакет fail2ban при первом включении. Ignore IP — исключения (CIDR или адрес, по одному в строке).</div>
+  <label class="check mt"><input type="checkbox" name="fail2ban_enabled" value="1" {% if fb.enabled %}checked{% endif %}> Включить fail2ban</label>
+  <label class="check mt"><input type="checkbox" name="fail2ban_ssh" value="1" {% if fb.ssh_enabled is not defined or fb.ssh_enabled %}checked{% endif %}> Jail sshd</label>
+  <div class="row mt">
+    <div style="max-width:120px"><label class="f">maxretry</label><input name="fail2ban_maxretry" type="number" min="1" value="{{ fb.maxretry or 5 }}"></div>
+    <div style="max-width:140px"><label class="f">findtime, с</label><input name="fail2ban_findtime" type="number" min="30" value="{{ fb.findtime or 600 }}"></div>
+    <div style="max-width:140px"><label class="f">bantime, с</label><input name="fail2ban_bantime" type="number" min="60" value="{{ fb.bantime or 3600 }}"></div>
+  </div>
+  <label class="f mt">IP-исключения (ignoreip)</label>
+  <textarea name="fail2ban_ignoreip" rows="3" class="mono" placeholder="127.0.0.1/8&#10;::1&#10;203.0.113.10">{{ (fb.ignoreip or ['127.0.0.1/8','::1'])|join('\n') }}</textarea>
+  {% if fbs %}
+  <div class="hint mt">fail2ban: {% if fbs.installed %}установлен{% else %}не установлен{% endif %}{% if fbs.active %} · <span class="badge ok">active</span>{% elif fbs.installed %} · inactive{% endif %}</div>
+  {% endif %}
+  <div class="actions mt"><button class="btn">{{ t('Сохранить') }}</button></div>
+</form>
 <div class="grid g2">
   <div class="card">
     <h3>TCP BBR</h3>

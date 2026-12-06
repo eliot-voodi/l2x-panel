@@ -1721,16 +1721,37 @@ def import_certs_bundle(items: list | None) -> int:
     return n
 
 
-def export_doh_bundle(*, max_file: int = PROMOTE_FILE_MAX, max_total: int = 64 * 1024 * 1024) -> list[dict]:
-    """DoH/Pi-hole files for promote (compose, .env, etc-pihole, dnsmasq). Skips oversized trees."""
+def export_doh_bundle(
+    *,
+    max_file: int = PROMOTE_FILE_MAX,
+    max_total: int = 64 * 1024 * 1024,
+    slim: bool = False,
+) -> list[dict]:
+    """DoH/Pi-hole files for promote/sync (compose, .env, etc-pihole, dnsmasq).
+
+    ``slim=True`` skips gravity / FTL databases (regular agent sync) — settings & lists only.
+    """
     import base64
     root = doh_dir()
     out: list[dict] = []
     if not root.is_dir():
         return out
+    skip_suffix = (
+        ".db", ".db-journal", ".db-wal", ".db-shm",
+        ".log", ".tmp", ".bak",
+    ) if slim else ()
+    skip_names = {
+        "gravity.db", "gravity_old.db", "pihole-FTL.db", "macvendor.db",
+    } if slim else set()
     total = 0
     for p in sorted(root.rglob("*")):
         if not p.is_file():
+            continue
+        rel = p.relative_to(root).as_posix()
+        if not _safe_zip_name(rel):
+            continue
+        name = p.name.lower()
+        if slim and (name in skip_names or any(name.endswith(suf) for suf in skip_suffix)):
             continue
         try:
             sz = p.stat().st_size
@@ -1740,9 +1761,6 @@ def export_doh_bundle(*, max_file: int = PROMOTE_FILE_MAX, max_total: int = 64 *
             continue
         if total + sz > max_total:
             break
-        rel = p.relative_to(root).as_posix()
-        if not _safe_zip_name(rel):
-            continue
         try:
             out.append({"rel": rel, "data_b64": base64.b64encode(p.read_bytes()).decode("ascii")})
             total += sz

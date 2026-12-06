@@ -2857,6 +2857,34 @@ def build_payload(store: dict, node: dict, build_config) -> dict:
             settings_out["panel"].pop("extra_hosts", None)
             settings_out["panel"].pop("base_path", None)
 
+    # Always ship DoH/Pi-hole settings + slim backup (lists/config, not gravity.db)
+    # so agents get master Pi-hole policy on every Sync — not only mirror nodes.
+    doh_settings_out = None
+    doh_bundle_out: list = []
+    try:
+        import ops as ops_mod
+        doh_src = ((store.get("settings") or {}).get("doh") or {})
+        if isinstance(doh_src, dict):
+            doh_settings_out = {
+                k: doh_src.get(k)
+                for k in (
+                    "enabled", "path_prefix", "upstream", "upstream_port",
+                    "pihole_web", "pihole_password", "timeout_sec",
+                )
+            }
+            doh_bundle_out = ops_mod.export_doh_bundle(slim=True)
+    except Exception:
+        doh_settings_out = None
+        doh_bundle_out = []
+
+    # Hardening + direct-UI flag for this node (master-controlled)
+    try:
+        h = ((store.get("settings") or {}).get("hardening") or {})
+        hardening_out = json.loads(json.dumps(h)) if isinstance(h, dict) else {}
+    except Exception:
+        hardening_out = {}
+    allow_direct_ui = bool(node.get("allow_direct_ui"))
+
     reverse_bridge = None
     if rv_on and node.get("as_outbound") and node.get("enabled", True):
         rv = ensure_reverse_master(store)
@@ -2916,6 +2944,10 @@ def build_payload(store: dict, node: dict, build_config) -> dict:
         "dns": cfg_store.get("dns") or {},
         "xray_settings": cfg_store.get("xray_settings") or {},
         "settings": settings_out,
+        "doh_settings": doh_settings_out,
+        "doh_bundle": doh_bundle_out,
+        "hardening": hardening_out,
+        "allow_direct_ui": allow_direct_ui,
         "nodes": peers,
         "pushed_at": now_iso(),
         "node_id": node.get("id"),

@@ -45,6 +45,7 @@ import nodes as nodes_mod
 import ops
 import protocols as P
 import doh as doh_mod
+import hardening as hardening_mod
 import masterdns as masterdns_mod
 import cheburcheck as tspu_mod
 import conn_analytics as conn_analytics
@@ -202,6 +203,17 @@ def default_settings() -> dict:
         "panel_update": {"auto_check": True, "interval_hours": 12},
         # max_conn_per_ip: iptables connlimit on :443 (0 = off). XHTTP/xmux needs hundreds of sockets.
         "iplimit": {"ban_minutes": 30, "max_conn_per_ip": 256},
+        "hardening": {
+            "probe_ban": {"enabled": True, "ban_minutes": 1440},
+            "fail2ban": {
+                "enabled": False,
+                "ssh_enabled": True,
+                "maxretry": 5,
+                "findtime": 600,
+                "bantime": 3600,
+                "ignoreip": ["127.0.0.1/8", "::1"],
+            },
+        },
         "xray_update": {"auto_check": True, "interval_hours": 12, "include_prerelease": False},
         "pia": {
             "username": "", "password_enc": "", "token_enc": "", "token_expires_at": "",
@@ -1111,7 +1123,9 @@ class BasePathMiddleware:
 class AgentNoUiMiddleware:
     """Thin node (role=agent): no full panel UI — only agent API, DoH, Pi-hole, NY home.
 
-    Unknown paths redirect to ``/`` (New Year landing + Pi-hole login).
+    Unknown paths redirect to ``/`` (New Year landing). When probe-ban is on,
+    path scanning triggers iptables DROP + Telegram notify (url + ip).
+    ``settings.nodes.allow_direct_ui`` unlocks the full panel on the node URL.
     """
 
     ALLOW_EXACT = ("/health", "/", "/pihole-login")
@@ -1129,18 +1143,88 @@ class AgentNoUiMiddleware:
         ns = (SETTINGS_CACHE or {}).get("nodes") or {}
         return (ns.get("role") or "") == "agent"
 
+    def _allow_direct(self) -> bool:
+        ns = (SETTINGS_CACHE or {}).get("nodes") or {}
+        return bool(ns.get("allow_direct_ui"))
+
+    def _client_ip_from_scope(self, scope: dict) -> str:
+        headers = {k.decode().lower(): v.decode() for k, v in (scope.get("headers") or [])}
+        # Prefer nginx-forwarded; trusted_proxies already sit in front on agents
+        xff = (headers.get("x-forwarded-for") or "").split(",")[0].strip()
+        if xff:
+            return xff
+        xri = (headers.get("x-real-ip") or "").strip()
+        if xri:
+            return xri
+        client = scope.get("client")
+        if client and client[0]:
+            return str(client[0])
+        return ""
+
+    def _handle_probe(self, scope: dict, path: str) -> None:
+        """Ban scanner IP (iptables DROP) and notify admins — best-effort, never raises."""
+        try:
+            store = _load_store()
+            if not hardening_mod.probe_ban_enabled(store):
+                return
+            ip = self._client_ip_from_scope(scope)
+            if not ip:
+                return
+            host = ""
+            for k, v in (scope.get("headers") or []):
+                if k.decode().lower() == "host":
+                    host = v.decode()
+                    break
+            url = f"https://{host}{path}" if host else path
+            res: dict = {"ok": False}
+            with STORE_LOCK:
+                st = _load_store()
+                # Skip re-ban spam for the same IP already active
+                already = {
+                    str(b.get("ip") or "")
+                    for b in (st.get("ip_bans") or [])
+                    if isinstance(b, dict) and (b.get("reason") == "probe" or b.get("email") == "probe")
+                }
+                if ip in already:
+                    return
+                res = hardening_mod.ban_probe_ip(st, ip, path=path)
+                if res.get("ok"):
+                    _save_store(st, kind="traffic")
+            if res.get("ok"):
+                try:
+                    _tg_admin(
+                        f"🚫 Probe ban на ноде\n"
+                        f"<b>IP</b>: <code>{tgbot.escape(ip)}</code>\n"
+                        f"<b>URL</b>: <code>{tgbot.escape(url)}</code>\n"
+                        f"iptables DROP · {int(res.get('minutes') or 0)} мин",
+                        flag="notify_iplimit",
+                        force=True,
+                    )
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
     async def __call__(self, scope, receive, send):
         if scope["type"] == "http" and self._is_agent():
+            if self._allow_direct():
+                await self.inner(scope, receive, send)
+                return
             path = scope.get("path") or "/"
             if not self._allowed(path):
                 method = (scope.get("method") or "GET").upper()
+                # Path scanning / random links → ban + NY redirect
+                self._handle_probe(scope, path)
                 if method in ("GET", "HEAD"):
                     resp = RedirectResponse(base_path() + "/", status_code=303)
                 else:
-                    resp = PlainTextResponse("L2X Node — только Pi-hole / agent API", status_code=403)
+                    resp = PlainTextResponse("L2X Node", status_code=403)
                 await resp(scope, receive, send)
                 return
         elif scope["type"] == "websocket" and self._is_agent():
+            if self._allow_direct():
+                await self.inner(scope, receive, send)
+                return
             path = scope.get("path") or "/"
             if not self._allowed(path):
                 await send({"type": "websocket.close", "code": 4403})
@@ -8186,6 +8270,10 @@ def settings_page(request: Request):
         ctx["bbr"] = ops.bbr_status()
         ctx["store"] = store
         ctx["panel_releases"] = ops.panel_releases(20)
+        try:
+            ctx["fail2ban_status"] = hardening_mod.fail2ban_status()
+        except Exception:
+            ctx["fail2ban_status"] = {}
     if tab == "masterdns":
         md = masterdns_mod.ensure_settings(store)
         pub = str((s.get("panel") or {}).get("public_host") or "")
@@ -8584,6 +8672,28 @@ async def settings_save(request: Request):
                 xray.enforce_conn_limits(store)
             except Exception:
                 pass
+        elif section == "hardening":
+            h = s.setdefault("hardening", {})
+            pb = h.setdefault("probe_ban", {})
+            pb["enabled"] = form.get("probe_ban_enabled") == "1"
+            pb["ban_minutes"] = max(5, min(60 * 24 * 30, _int(form.get("probe_ban_minutes"), 1440)))
+            fb = h.setdefault("fail2ban", {})
+            fb["enabled"] = form.get("fail2ban_enabled") == "1"
+            fb["ssh_enabled"] = form.get("fail2ban_ssh") == "1"
+            fb["maxretry"] = max(1, _int(form.get("fail2ban_maxretry"), 5))
+            fb["findtime"] = max(30, _int(form.get("fail2ban_findtime"), 600))
+            fb["bantime"] = max(60, _int(form.get("fail2ban_bantime"), 3600))
+            fb["ignoreip"] = hardening_mod.parse_ignoreip(str(form.get("fail2ban_ignoreip") or ""))
+            try:
+                fb_res = hardening_mod.apply_fail2ban(store)
+            except Exception as exc:  # noqa: BLE001
+                fb_res = {"ok": False, "error": str(exc)}
+            request.session["_hardening_apply"] = {
+                "ok": bool(fb_res.get("ok")),
+                "error": str(fb_res.get("error") or ""),
+                "fail2ban": bool(fb.get("enabled")),
+                "probe_ban": bool(pb.get("enabled")),
+            }
         elif section == "masterdns":
             md = masterdns_mod.ensure_settings(store)
             md["enabled"] = form.get("enabled") == "1"
@@ -8618,6 +8728,19 @@ async def settings_save(request: Request):
         # Force restart so token/enabled/admin_ids/proxy take effect immediately
         BOT.restart()
     _tg_change(f"⚙️ Настройки: секция <b>{tgbot.escape(section)}</b> сохранена")
+    if section == "hardening":
+        ha = request.session.pop("_hardening_apply", {}) or {}
+        if ha.get("fail2ban") and not ha.get("ok"):
+            flash(request, f"Защита сохранена, но fail2ban: {ha.get('error') or 'ошибка'}", "error")
+        else:
+            flash(
+                request,
+                "Защита сохранена"
+                + f" · fail2ban {'вкл' if ha.get('fail2ban') else 'выкл'}"
+                + f" · probe-ban {'вкл' if ha.get('probe_ban') else 'выкл'}",
+                "info",
+            )
+        return go("/settings?tab=system")
     if section in ("panel", "sub"):
         flash(request, *_ok_msg(
             "Настройки сохранены, nginx/front обновлён" if section == "sub" else "Настройки сохранены, HTTPS :443 обновлён",
@@ -11331,12 +11454,32 @@ async def settings_node_action(node_id: str, request: Request):
         tab = "settings"
     elif action in ("update_panel", "rollback_panel", "restore_master", "restart_panel",
                     "check_xray", "update_xray", "rollback_xray", "restart_xray",
-                    "iperf3_bench", "ensure_network_perf"):
+                    "iperf3_bench", "ensure_network_perf", "toggle_direct_ui"):
         tab = "system"
     elif action in ("doh_save", "doh_install", "doh_stop", "doh_update", "doh_pihole_link", "doh_status"):
         tab = "doh"
     elif action in ("mint_admin_session", "open_panel_session"):
         tab = "panel"
+
+    # Master-only: unlock / lock direct UI on the agent URL (pushed immediately)
+    if action == "toggle_direct_ui":
+        with mutate(history_section="nodes", history_note="toggle_direct_ui") as st:
+            n = next((x for x in nodes_mod.ensure_list(st) if x.get("id") == node_id), None)
+            if not n:
+                flash(request, "Нода не найдена", "error")
+                return go("/settings-node")
+            n["allow_direct_ui"] = not bool(n.get("allow_direct_ui"))
+            on = bool(n.get("allow_direct_ui"))
+            node_snap = dict(n)
+        try:
+            host = public_host()
+            payload = nodes_mod.build_payload(_load_store(), node_snap, xray.build_config)
+            push = nodes_mod.push(node_snap, payload, master_host=host)
+            note = "ok" if push.get("ok") or push.get("queued") else (push.get("error") or "push fail")
+        except Exception as exc:  # noqa: BLE001
+            note = str(exc)[:120]
+        flash(request, f"Прямой доступ к панели ноды: {'вкл' if on else 'выкл'} · sync {note}", "info")
+        return go(f"/settings-node?id={node_id}&tab=system")
 
     # Ensure remote admin session for embedded panel tab
     if action == "open_panel_session":
@@ -13532,12 +13675,42 @@ def _agent_apply_payload(payload: dict, *, hold_front_commit: bool = False) -> d
             nodes_mod.apply_promoted_settings(st, payload.get("settings"))
         if mirror and payload.get("nodes") is not None:
             st["nodes"] = list(payload["nodes"] or [])
+        # Pi-hole / DoH from master (settings + slim backup) on every sync
+        if isinstance(payload.get("doh_settings"), dict):
+            doh_dst = st.setdefault("settings", {}).setdefault("doh", {})
+            for k, v in payload["doh_settings"].items():
+                if v is None:
+                    continue
+                if k == "pihole_password" and not str(v).strip():
+                    continue
+                doh_dst[k] = v
+        if payload.get("doh_bundle"):
+            try:
+                ops.import_doh_bundle(payload.get("doh_bundle") or [], recreate=bool(
+                    ((st.get("settings") or {}).get("doh") or {}).get("enabled")
+                ))
+            except Exception:
+                pass
+            # Apply password after files land
+            try:
+                pw = str((((st.get("settings") or {}).get("doh") or {}).get("pihole_password") or "")).strip()
+                if pw:
+                    doh_mod.set_pihole_password(pw)
+            except Exception:
+                pass
+        if isinstance(payload.get("hardening"), dict):
+            st.setdefault("settings", {})["hardening"] = payload["hardening"]
+            try:
+                hardening_mod.apply_fail2ban(st)
+            except Exception:
+                pass
         ns = st.setdefault("settings", {}).setdefault("nodes", {})
         if not ns.get("agent_manual_off"):
             ns["agent_enabled"] = True
             ns["role"] = "agent"
         ns["mirror"] = mirror
         ns["runtime_preserve"] = False
+        ns["allow_direct_ui"] = bool(payload.get("allow_direct_ui"))
         ns["direct_connect"] = bool(payload.get("direct_connect"))
         dc_tag = str(payload.get("direct_connect_tag") or "").strip()
         if dc_tag:
@@ -13585,6 +13758,10 @@ def _agent_apply_payload(payload: dict, *, hold_front_commit: bool = False) -> d
                 tunnel_agent_res = nodes_mod.apply_tunnel_agent_local(tac)
         except Exception as exc:  # noqa: BLE001
             tunnel_agent_res = {"ok": False, "error": str(exc)}
+    try:
+        _refresh_settings_cache()
+    except Exception:
+        pass
     res = _apply_xray(_load_store(), hold_front_commit=hold_front_commit)
     err = res.get("error") or ""
     try:
