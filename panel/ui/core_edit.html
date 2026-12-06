@@ -173,52 +173,179 @@
   </div>
 </section>
 
-{# ===================== INBOUNDS ===================== #}
+{# ===================== INBOUNDS (protocol presets) ===================== #}
 {% set core_ib_next = '/cores/' ~ core.id ~ '?tab=inbounds' %}
+{% set pp = protocol_presets or {} %}
+{% set pp_en = pp.enabled or [] %}
 <section class="core-panel {% if core_tab == 'inbounds' %}active{% endif %}" data-panel="inbounds">
   <div class="card-head" style="margin-bottom:.75rem">
-    <h3 style="margin:0">Входящие</h3>
-    <a class="btn sm" href="{{ bp }}/inbounds/new?next={{ core_ib_next|urlencode }}">{{ ic.icon('plus') }}Добавить</a>
+    <h3 style="margin:0">Протоколы (пресеты)</h3>
   </div>
-  <div class="card" style="padding:0">
+
+  <form class="card" method="post" action="{{ bp }}/cores/{{ core.id }}/panel/inbounds/presets" style="max-width:920px">
+    <div class="hint" style="margin-bottom:1rem">
+      Включайте протоколы чекбоксами — inbounds и nginx front (:443 SNI / path) генерируются автоматически.
+      После сохранения нажмите <b>Применить</b>.
+    </div>
+
+    {% for key in preset_keys %}
+    {% set meta = preset_meta[key] %}
+    {% set f = pp[key] if pp[key] is mapping else {} %}
+    {% set on = key in pp_en %}
+    <div class="card" style="margin-bottom:.75rem;padding:.85rem 1rem;background:var(--surface-2)">
+      <label class="check" style="font-weight:600">
+        <input type="checkbox" name="preset_enabled" value="{{ key }}" {% if on %}checked{% endif %}>
+        {{ meta.title }}
+        <span class="badge" style="margin-left:.35rem">{{ meta.front }}{% if f.direct %}→direct{% endif %}</span>
+      </label>
+      <div class="row mt" style="opacity:{% if on %}1{% else %}.55{% endif %}">
+        <div style="max-width:110px">
+          <label class="f">Port</label>
+          <input name="preset_{{ key }}_port" type="number" min="1" max="65535" value="{{ f.port or meta.default_port }}">
+        </div>
+        <div style="max-width:10rem">
+          <label class="f">Fingerprint</label>
+          <select name="preset_{{ key }}_fp">
+            {% for fp in preset_fps %}
+            <option value="{{ fp }}" {% if (f.fp or 'firefox') == fp %}selected{% endif %}>{{ fp }}</option>
+            {% endfor %}
+          </select>
+        </div>
+        <div style="flex:1">
+          <label class="f">Remark</label>
+          <input name="preset_{{ key }}_remark" value="{{ f.remark or meta.title }}">
+        </div>
+        <div>{{ m.check('preset_' ~ key ~ '_direct', f.direct, 'Direct (свой порт, без nginx :443)') }}</div>
+      </div>
+
+      {% if key.startswith('reality') %}
+      <div class="row mt">
+        <div><label class="f">Reality SNI</label>
+          <input name="preset_{{ key }}_sni" value="{{ f.sni or 'www.cloudflare.com' }}" placeholder="www.cloudflare.com"></div>
+        <div><label class="f">Dest</label>
+          <input name="preset_{{ key }}_dest" value="{{ f.dest or 'www.cloudflare.com:443' }}" placeholder="host:443"></div>
+        <div style="max-width:10rem"><label class="f">Short ID</label>
+          <input name="preset_{{ key }}_short_id" class="mono" value="{{ f.short_id or '' }}"></div>
+      </div>
+      <div class="row mt">
+        <div><label class="f">Private key</label>
+          <input name="preset_{{ key }}_private_key" class="mono" value="{{ f.private_key or '' }}" placeholder="авто при сохранении"></div>
+        <div><label class="f">Public key</label>
+          <input name="preset_{{ key }}_public_key" class="mono" value="{{ f.public_key or '' }}" placeholder="авто"></div>
+      </div>
+      {% endif %}
+
+      {% if key in ('reality-grpc', 'grpc') %}
+      <div class="row mt">
+        <div><label class="f">gRPC serviceName</label>
+          <input name="preset_{{ key }}_grpc_service" class="mono" value="{{ f.grpc_service or 'grpc' }}"></div>
+      </div>
+      {% endif %}
+
+      {% if key == 'ws' %}
+      <div class="row mt">
+        <div><label class="f">WS path</label>
+          <input name="preset_{{ key }}_ws_path" class="mono" value="{{ f.ws_path or '/ws' }}"></div>
+      </div>
+      {% endif %}
+
+      {% if key in ('grpc', 'ws') %}
+      <div class="row mt">
+        <div><label class="f">TLS SNI (для direct)</label>
+          <input name="preset_{{ key }}_sni_tls" value="{{ f.sni_tls or '' }}" placeholder="домен сертификата"></div>
+      </div>
+      {% endif %}
+    </div>
+    {% endfor %}
+
+    <div class="actions mt"><button class="btn">Сохранить пресеты</button></div>
+  </form>
+
+  <div class="card" style="padding:0;margin-top:1rem">
+    <div class="card-head" style="padding:1rem 1rem 0"><h3 style="margin:0">Сгенерированные inbounds</h3></div>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Tag</th><th>Port</th><th>Front</th><th></th><th class="right">Действия</th></tr></thead>
+        <tbody>
+        {% for i in preview_inbounds if i._preset %}
+          <tr {% if i.enabled is defined and not i.enabled %}style="opacity:.5"{% endif %}>
+            <td class="mono"><b>{{ i.tag }}</b>
+              <div class="dim small">{{ i._preset }}{% if i.remark %} · {{ i.remark }}{% endif %}</div></td>
+            <td>{{ i.port or '—' }}</td>
+            <td class="small">
+              {% if i.direct %}<span class="badge">direct</span>
+              {% elif (i.stream.security or '') == 'reality' %}<span class="badge ok">sni :443</span>
+              {% elif (i.stream.network or '') in ('ws','grpc') %}<span class="badge ok">nginx path :443</span>
+              {% else %}<span class="badge">—</span>{% endif %}
+            </td>
+            <td>{% if i.enabled is not defined or i.enabled %}<span class="badge ok">on</span>{% else %}<span class="badge">off</span>{% endif %}</td>
+            <td>
+              <div class="actions" style="justify-content:flex-end">
+                <form method="post" action="{{ bp }}/cores/{{ core.id }}/panel/inbounds/toggle">
+                  <input type="hidden" name="id" value="{{ i.id }}">
+                  <button class="btn ghost icon" title="Вкл/выкл">{{ ic.icon('power') }}</button>
+                </form>
+              </div>
+            </td>
+          </tr>
+        {% else %}
+          <tr><td colspan="5" class="empty">Нет пресетов — отметьте протоколы выше и сохраните</td></tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  {% if legacy_inbounds %}
+  <div class="card" style="margin-top:1rem;padding:0">
+    <div class="card-head" style="padding:1rem 1rem 0;flex-wrap:wrap;gap:.5rem">
+      <h3 style="margin:0">Legacy inbounds</h3>
+      <span class="badge warn">произвольные — не трогаются пресетами</span>
+    </div>
     <div class="table-wrap">
       <table>
         <thead><tr><th>Tag</th><th>Port</th><th>Протокол</th><th></th><th class="right">Действия</th></tr></thead>
         <tbody>
-        {% for i in preview_inbounds %}
+        {% for i in legacy_inbounds %}
           <tr {% if i.enabled is defined and not i.enabled %}style="opacity:.5"{% endif %}>
-            <td class="mono"><b>{% if i.country %}{{ flag_emoji(i.country) }} {% endif %}{{ i.tag }}</b>{% if i.remark %}<div class="dim small">{{ i.remark }}</div>{% endif %}</td>
+            <td class="mono"><b>{% if i.country %}{{ flag_emoji(i.country) }} {% endif %}{{ i.tag }}</b>
+              {% if i.remark %}<div class="dim small">{{ i.remark }}</div>{% endif %}</td>
             <td>{{ i.port or '—' }}</td>
             <td class="small">{{ i.protocol or '—' }}
               {% if not i.direct and (i.stream.security or 'none') == 'none' and (i.stream.network or '') in ('ws','grpc','httpupgrade','xhttp') %}
-              <span class="badge ok" title="В ссылке клиента: security=tls, :443 через nginx">nginx→tls</span>
+              <span class="badge ok">nginx→tls</span>
               {% elif i.direct %}<span class="badge">direct</span>{% endif %}
             </td>
             <td>{% if i.enabled is not defined or i.enabled %}<span class="badge ok">on</span>{% else %}<span class="badge">off</span>{% endif %}</td>
             <td>
               <div class="actions" style="justify-content:flex-end">
-                <a class="btn ghost icon" title="Изменить (полные настройки)"
+                <a class="btn ghost icon" title="Расширенный редактор"
                    href="{{ bp }}/inbounds/{{ i.id }}/edit?next={{ core_ib_next|urlencode }}">{{ ic.icon('edit') }}</a>
                 <form method="post" action="{{ bp }}/cores/{{ core.id }}/panel/inbounds/toggle">
                   <input type="hidden" name="id" value="{{ i.id }}">
                   <button class="btn ghost icon" title="Вкл/выкл">{{ ic.icon('power') }}</button>
                 </form>
                 <form method="post" action="{{ bp }}/cores/{{ core.id }}/panel/inbounds/delete"
-                      onsubmit="return confirm('Удалить inbound {{ i.tag }}?')">
+                      onsubmit="return confirm('Удалить legacy inbound {{ i.tag }}?')">
                   <input type="hidden" name="id" value="{{ i.id }}">
                   <button class="btn danger icon">{{ ic.icon('trash') }}</button>
                 </form>
               </div>
             </td>
           </tr>
-        {% else %}
-          <tr><td colspan="5" class="empty">Нет inbounds — нажмите «Добавить» или «С мастера»</td></tr>
         {% endfor %}
         </tbody>
       </table>
     </div>
   </div>
-  <div class="hint">Создание и правка — полная форма inbound (nginx / Reality / WS / uTLS и т.д.). Без «Напрямую на порт» в ссылке клиента подставляется <code>security=tls</code> на :443. После правок нажмите <b>Применить</b>.</div>
+  {% endif %}
+
+  <div class="hint mt">
+    Пресеты → front: Reality = SNI passthrough :443; gRPC/WS без Direct = path на nginx :443; Direct = свой порт.
+    Произвольный inbound (legacy):
+    <a href="{{ bp }}/inbounds/new?next={{ core_ib_next|urlencode }}">открыть расширенный редактор</a>
+    — существующие кастомные конфиги не перетираются Sync пресетов.
+  </div>
 </section>
 
 {# ===================== OUTBOUNDS ===================== #}

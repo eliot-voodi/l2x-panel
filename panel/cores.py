@@ -166,6 +166,17 @@ def refresh_core_from_master(store: dict, core: dict) -> dict:
     return core
 
 
+def _ensure_core_presets(core: dict) -> None:
+    """Attach protocol_presets container (vpn-panel style) without wiping legacy inbounds."""
+    try:
+        import core_presets as cp
+        cp.ensure_protocol_presets(core)
+    except Exception:
+        core.setdefault("protocol_presets", {
+            "enabled": ["reality-tcp"],
+        })
+
+
 def ensure_cores(store: dict) -> list[dict]:
     """Ensure cores list exists; migrate legacy installs to one Default core."""
     cores = store.setdefault("cores", [])
@@ -223,6 +234,7 @@ def ensure_cores(store: dict) -> list[dict]:
             pass
         c.setdefault("created_at", now_iso())
         c.setdefault("updated_at", c.get("created_at") or now_iso())
+        _ensure_core_presets(c)
 
     if not cores:
         default = snapshot_from_master(store, name="Мастер", remark="Ядро мастер-ноды")

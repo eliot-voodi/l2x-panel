@@ -1,0 +1,312 @@
+"""Core protocol presets (vpn-panel style) → L2X inbound slices + nginx front.
+
+Presets are the primary way to configure inbounds on a core. Generated inbounds
+are tagged with ``_preset``; other inbounds are treated as legacy.
+"""
+from __future__ import annotations
+
+import copy
+import secrets
+from typing import Any
+
+import protocols as P
+
+PRESET_KEYS = ("reality-tcp", "reality-grpc", "grpc", "ws")
+
+PRESET_META: dict[str, dict[str, Any]] = {
+    "reality-tcp": {
+        "title": "VLESS + Reality + TCP (Vision)",
+        "default_port": 8444,
+        "front": "sni",
+    },
+    "reality-grpc": {
+        "title": "VLESS + Reality + gRPC",
+        "default_port": 4443,
+        "front": "sni",
+    },
+    "grpc": {
+        "title": "VLESS + gRPC + TLS (nginx path или direct)",
+        "default_port": 8443,
+        "front": "http",
+    },
+    "ws": {
+        "title": "VLESS + WebSocket + TLS (nginx path или direct)",
+        "default_port": 2053,
+        "front": "http",
+    },
+}
+
+FP_OPTIONS = [
+    "firefox", "chrome", "safari", "ios", "android", "edge", "360", "qq", "random", "randomized",
+]
+
+
+def default_preset_fields(key: str) -> dict[str, Any]:
+    meta = PRESET_META[key]
+    base = {
+        "port": int(meta["default_port"]),
+        "direct": False,
+        "fp": "firefox",
+        "remark": meta["title"],
+        "enabled": True,
+    }
+    if key.startswith("reality"):
+        base.update({
+            "sni": "www.cloudflare.com",
+            "dest": "www.cloudflare.com:443",
+            "short_id": secrets.token_hex(8),
+            "private_key": "",
+            "public_key": "",
+        })
+    if key == "reality-grpc" or key == "grpc":
+        base["grpc_service"] = "grpc" + secrets.token_hex(3)
+    if key == "ws":
+        base["ws_path"] = "/ws" + secrets.token_hex(3)
+    if key in ("grpc", "ws"):
+        base["sni_tls"] = "www.cloudflare.com"
+    return base
+
+
+def default_protocol_presets() -> dict[str, Any]:
+    return {
+        "enabled": ["reality-tcp"],
+        "reality-tcp": default_preset_fields("reality-tcp"),
+        "reality-grpc": default_preset_fields("reality-grpc"),
+        "grpc": default_preset_fields("grpc"),
+        "ws": default_preset_fields("ws"),
+    }
+
+
+def ensure_protocol_presets(core: dict) -> dict:
+    """Ensure core has protocol_presets; do not invent if legacy inbounds exist without presets."""
+    pp = core.get("protocol_presets")
+    if isinstance(pp, dict) and isinstance(pp.get("enabled"), list):
+        out = default_protocol_presets()
+        out["enabled"] = [k for k in pp.get("enabled") or [] if k in PRESET_KEYS]
+        for key in PRESET_KEYS:
+            cur = pp.get(key) if isinstance(pp.get(key), dict) else {}
+            merged = default_preset_fields(key)
+            merged.update({k: v for k, v in cur.items() if v is not None and v != ""})
+            out[key] = merged
+        core["protocol_presets"] = out
+        return out
+    # Fresh empty presets container — caller may still keep legacy inbounds
+    core.setdefault("protocol_presets", default_protocol_presets())
+    return core["protocol_presets"]
+
+
+def parse_presets_from_form(form) -> dict[str, Any]:
+    """Build protocol_presets from HTML form fields (core panel)."""
+    enabled = [k for k in form.getlist("preset_enabled") if k in PRESET_KEYS]
+    if not enabled:
+        # checkbox omitted → keep at least one if any ports posted
+        for k in PRESET_KEYS:
+            if str(form.get(f"preset_{k}_on") or "") in ("1", "true", "on"):
+                enabled.append(k)
+    out = default_protocol_presets()
+    out["enabled"] = enabled or ["reality-tcp"]
+
+    def _int(name: str, default: int) -> int:
+        try:
+            return max(1, min(65535, int(form.get(name) or default)))
+        except (TypeError, ValueError):
+            return default
+
+    for key in PRESET_KEYS:
+        fields = default_preset_fields(key)
+        prefix = f"preset_{key}_"
+        fields["port"] = _int(prefix + "port", fields["port"])
+        fields["direct"] = str(form.get(prefix + "direct") or "") in ("1", "true", "on")
+        fp = str(form.get(prefix + "fp") or fields["fp"]).strip()
+        fields["fp"] = fp if fp in FP_OPTIONS else "firefox"
+        fields["remark"] = str(form.get(prefix + "remark") or fields["remark"]).strip()[:80]
+        if key.startswith("reality"):
+            fields["sni"] = str(form.get(prefix + "sni") or fields["sni"]).strip().lower().rstrip(".")
+            dest = str(form.get(prefix + "dest") or "").strip()
+            if not dest:
+                dest = f"{fields['sni']}:443"
+            fields["dest"] = dest
+            sid = str(form.get(prefix + "short_id") or fields["short_id"]).strip().lower()
+            if sid and len(sid) % 2 == 0 and all(c in "0123456789abcdef" for c in sid):
+                fields["short_id"] = sid
+            fields["private_key"] = str(form.get(prefix + "private_key") or "").strip()
+            fields["public_key"] = str(form.get(prefix + "public_key") or "").strip()
+        if key in ("reality-grpc", "grpc"):
+            svc = str(form.get(prefix + "grpc_service") or fields.get("grpc_service") or "grpc").strip()
+            fields["grpc_service"] = svc or "grpc"
+        if key == "ws":
+            path = str(form.get(prefix + "ws_path") or fields.get("ws_path") or "/ws").strip()
+            if not path.startswith("/"):
+                path = "/" + path
+            fields["ws_path"] = path
+        if key in ("grpc", "ws"):
+            fields["sni_tls"] = str(form.get(prefix + "sni_tls") or fields.get("sni_tls") or "").strip().lower().rstrip(".")
+        out[key] = fields
+    return out
+
+
+def _ensure_reality_keys(fields: dict) -> None:
+    if fields.get("private_key") and fields.get("public_key"):
+        return
+    try:
+        import xray_runtime as xray
+        keys = xray.generate_reality_keys()
+        if keys.get("ok"):
+            fields["private_key"] = keys.get("private_key") or fields.get("private_key") or ""
+            fields["public_key"] = keys.get("public_key") or fields.get("public_key") or ""
+    except Exception:
+        pass
+
+
+def build_inbound_from_preset(key: str, fields: dict, *, ib_id: int = 0) -> dict:
+    """Materialize one L2X inbound from a preset key + fields."""
+    if key not in PRESET_KEYS:
+        raise ValueError(f"unknown preset: {key}")
+    fields = {**default_preset_fields(key), **(fields or {})}
+    tag = f"preset-{key}"
+    port = int(fields.get("port") or PRESET_META[key]["default_port"])
+    direct = bool(fields.get("direct"))
+    fp = str(fields.get("fp") or "firefox")
+    ib = P.default_inbound("vless", port, tag)
+    ib["id"] = ib_id
+    ib["tag"] = tag
+    ib["remark"] = str(fields.get("remark") or PRESET_META[key]["title"])[:80]
+    ib["enabled"] = fields.get("enabled", True) is not False
+    ib["direct"] = direct
+    ib["_preset"] = key
+    st = ib["stream"]
+    st["fingerprint"] = fp
+
+    if key == "reality-tcp":
+        _ensure_reality_keys(fields)
+        st["network"] = "raw"
+        st["security"] = "reality"
+        r = st["reality"]
+        r["dest"] = str(fields.get("dest") or "www.cloudflare.com:443")
+        sni = str(fields.get("sni") or "www.cloudflare.com")
+        r["server_names"] = [sni]
+        r["private_key"] = fields.get("private_key") or ""
+        r["public_key"] = fields.get("public_key") or ""
+        r["short_ids"] = [str(fields.get("short_id") or secrets.token_hex(8))]
+        r["fingerprint"] = fp
+        ib["settings"]["flow"] = "xtls-rprx-vision"
+        st["raw"]["header"] = "none"
+    elif key == "reality-grpc":
+        _ensure_reality_keys(fields)
+        st["network"] = "grpc"
+        st["security"] = "reality"
+        r = st["reality"]
+        r["dest"] = str(fields.get("dest") or "www.cloudflare.com:443")
+        sni = str(fields.get("sni") or "www.cloudflare.com")
+        r["server_names"] = [sni]
+        r["private_key"] = fields.get("private_key") or ""
+        r["public_key"] = fields.get("public_key") or ""
+        r["short_ids"] = [str(fields.get("short_id") or secrets.token_hex(8))]
+        r["fingerprint"] = fp
+        st["grpc"]["service_name"] = str(fields.get("grpc_service") or "grpc")
+        st["grpc"]["multi_mode"] = True
+        ib["settings"]["flow"] = ""
+    elif key == "grpc":
+        st["network"] = "grpc"
+        st["grpc"]["service_name"] = str(fields.get("grpc_service") or "grpc")
+        st["grpc"]["multi_mode"] = True
+        if direct:
+            # Public port with TLS terminated by Xray (certs filled by runtime/share host)
+            st["security"] = "tls"
+            st["tls"]["server_name"] = str(fields.get("sni_tls") or "")
+            st["tls"]["alpn"] = ["h2"]
+            st["tls"]["fingerprint"] = fp
+        else:
+            # nginx :443 terminates TLS → path to plain gRPC
+            st["security"] = "none"
+        ib["settings"]["flow"] = ""
+    elif key == "ws":
+        st["network"] = "ws"
+        st["ws"]["path"] = str(fields.get("ws_path") or "/ws")
+        if direct:
+            st["security"] = "tls"
+            st["tls"]["server_name"] = str(fields.get("sni_tls") or "")
+            st["tls"]["alpn"] = ["http/1.1"]
+            st["tls"]["fingerprint"] = fp
+        else:
+            st["security"] = "none"
+        ib["settings"]["flow"] = ""
+    return ib
+
+
+def sync_core_inbounds_from_presets(core: dict) -> list[dict]:
+    """Replace ``_preset`` inbounds from protocol_presets; keep legacy inbounds."""
+    pp = ensure_protocol_presets(core)
+    enabled = [k for k in (pp.get("enabled") or []) if k in PRESET_KEYS]
+    existing = [i for i in (core.get("inbounds") or []) if isinstance(i, dict)]
+    legacy = [i for i in existing if not i.get("_preset")]
+    by_preset = {str(i.get("_preset")): i for i in existing if i.get("_preset")}
+
+    generated: list[dict] = []
+    next_id = 1
+    used_ids = {int(i.get("id") or 0) for i in legacy}
+    for key in enabled:
+        fields = pp.get(key) if isinstance(pp.get(key), dict) else default_preset_fields(key)
+        prev = by_preset.get(key)
+        ib_id = int(prev.get("id") or 0) if prev else 0
+        if ib_id <= 0 or ib_id in used_ids:
+            while next_id in used_ids:
+                next_id += 1
+            ib_id = next_id
+            next_id += 1
+        used_ids.add(ib_id)
+        # Preserve traffic counters from previous generated inbound
+        ib = build_inbound_from_preset(key, fields, ib_id=ib_id)
+        if prev and isinstance(prev.get("traffic"), dict):
+            ib["traffic"] = copy.deepcopy(prev["traffic"])
+        # Sanity: generated inbound must map to sni/http/direct via existing front.py
+        mismatch = verify_preset_front(ib)
+        if mismatch:
+            ib["_front_warn"] = mismatch
+        generated.append(ib)
+        # Write back any generated keys (reality) into presets store
+        if key.startswith("reality"):
+            r = (ib.get("stream") or {}).get("reality") or {}
+            fields = dict(fields)
+            fields["private_key"] = r.get("private_key") or fields.get("private_key") or ""
+            fields["public_key"] = r.get("public_key") or fields.get("public_key") or ""
+            fields["short_id"] = (r.get("short_ids") or [fields.get("short_id")])[0]
+            pp[key] = fields
+
+    core["protocol_presets"] = pp
+    core["inbounds"] = generated + legacy
+    return core["inbounds"]
+
+
+def is_legacy_inbound(ib: dict) -> bool:
+    return isinstance(ib, dict) and not ib.get("_preset")
+
+
+def presets_summary(core: dict) -> list[str]:
+    pp = core.get("protocol_presets") if isinstance(core.get("protocol_presets"), dict) else {}
+    return [k for k in (pp.get("enabled") or []) if k in PRESET_KEYS]
+
+
+def expected_front_mode(key: str, fields: dict | None = None) -> str | None:
+    """Map preset → existing front.plan modes: sni / http / None(direct).
+
+    Does not invent new nginx modes — only what ``protocols.front_mode`` already
+    understands after ``build_inbound_from_preset``.
+    """
+    fields = fields or {}
+    if fields.get("direct"):
+        return None
+    meta = PRESET_META.get(key) or {}
+    return meta.get("front")  # "sni" | "http"
+
+
+def verify_preset_front(ib: dict) -> str | None:
+    """Return error string if inbound front_mode disagrees with its ``_preset``."""
+    key = str(ib.get("_preset") or "")
+    if key not in PRESET_KEYS:
+        return None
+    want = expected_front_mode(key, {"direct": bool(ib.get("direct"))})
+    got = P.front_mode(ib)
+    if want != got:
+        return f"{ib.get('tag')}: front_mode={got!r} expected {want!r} for preset {key}"
+    return None

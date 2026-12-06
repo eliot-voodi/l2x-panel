@@ -40,6 +40,7 @@ import hwid
 import inbound_lint
 import migrate as migrate_mod
 import cores as cores_mod
+import core_presets as core_presets_mod
 import nodes as nodes_mod
 import ops
 import protocols as P
@@ -1107,6 +1108,61 @@ class BasePathMiddleware:
         await self.inner(scope, receive, send)
 
 
+class AgentNoUiMiddleware:
+    """Thin node (role=agent): no local admin HTML UI — managed from master only.
+
+    Allows /agent/*, /health, static assets and DoH. Everything else gets a minimal
+    «managed by master» page (403). Sub/clients/groups stay on the master.
+    """
+
+    ALLOW_EXACT = ("/health",)
+    ALLOW_PREFIXES = ("/agent/", "/static/", "/doh/")
+
+    _PAGE = (
+        "<!DOCTYPE html><html lang=ru><head><meta charset=utf-8>"
+        "<meta name=viewport content=\"width=device-width,initial-scale=1\">"
+        "<title>L2X Node</title>"
+        "<style>"
+        "body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;"
+        "font-family:ui-sans-serif,system-ui,sans-serif;background:#0f1218;color:#e8eaef}"
+        "main{max-width:26rem;padding:2rem;text-align:center}"
+        "h1{font-size:1.2rem;font-weight:600;margin:0 0 .75rem}"
+        "p{margin:.4rem 0;opacity:.72;line-height:1.5;font-size:.95rem}"
+        ".mono{font-family:ui-monospace,monospace;font-size:.8rem;opacity:.45}"
+        "</style></head><body><main>"
+        "<h1>L2X Node</h1>"
+        "<p>Управляется мастером. Локальный веб-UI отключён.</p>"
+        "<p class=mono>/agent/* · /health</p>"
+        "</main></body></html>"
+    )
+
+    def __init__(self, inner):
+        self.inner = inner
+
+    def _allowed(self, path: str) -> bool:
+        if path in self.ALLOW_EXACT:
+            return True
+        return any(path.startswith(p) for p in self.ALLOW_PREFIXES)
+
+    def _is_agent(self) -> bool:
+        ns = (SETTINGS_CACHE or {}).get("nodes") or {}
+        return (ns.get("role") or "") == "agent"
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and self._is_agent():
+            path = scope.get("path") or "/"
+            if not self._allowed(path):
+                resp = HTMLResponse(self._PAGE, status_code=403)
+                await resp(scope, receive, send)
+                return
+        elif scope["type"] == "websocket" and self._is_agent():
+            path = scope.get("path") or "/"
+            if not self._allowed(path):
+                await send({"type": "websocket.close", "code": 4403})
+                return
+        await self.inner(scope, receive, send)
+
+
 class CsrfMiddleware:
     """Require csrf_token on browser form POSTs (session cookie auth).
 
@@ -1216,9 +1272,10 @@ class CsrfMiddleware:
         await self.inner(scope, replay, send)
 
 
-# Innermost → outermost: Csrf → Session → LoadShed → BasePath
-# LoadShed sits inside BasePath so paths are already stripped (/agent, /doh).
+# Innermost → outermost: AgentNoUi → Csrf → Session → LoadShed → BasePath
+# LoadShed / AgentNoUi sit inside BasePath so paths are already stripped (/agent, /doh).
 _COOKIE_INSECURE = os.environ.get("L2XPANEL_COOKIE_INSECURE", "").strip() in ("1", "true", "yes")
+app.add_middleware(AgentNoUiMiddleware)
 app.add_middleware(CsrfMiddleware)
 app.add_middleware(
     SessionMiddleware,
@@ -9633,6 +9690,11 @@ def core_edit_page(core_id: str, request: Request):
         core_next_inbounds=_core_back(core_id, "inbounds"),
         core_next_outbounds=_core_back(core_id, "outbounds"),
         core_next_routing=_core_back(core_id, "routing"),
+        protocol_presets=core_presets_mod.ensure_protocol_presets(core),
+        preset_meta=core_presets_mod.PRESET_META,
+        preset_keys=list(core_presets_mod.PRESET_KEYS),
+        preset_fps=list(core_presets_mod.FP_OPTIONS),
+        legacy_inbounds=[i for i in preview_ibs if core_presets_mod.is_legacy_inbound(i)],
         protocols=list(P.USER_PROTOCOLS),
         networks=list(P.NETWORKS),
         securities=("none", "tls", "reality"),
@@ -9817,24 +9879,55 @@ async def cores_panel_action(core_id: str, tab: str, action: str, request: Reque
         core = cores_mod.core_by_id(store, core_id) or {}
         if tab == "inbounds":
             ibs = store.setdefault("inbounds", [])
-            if action == "toggle":
+            if action == "presets":
+                # Protocol presets (vpn-panel style) → generate _preset inbounds; keep legacy
+                pp = core_presets_mod.parse_presets_from_form(form)
+                holder = {
+                    "protocol_presets": pp,
+                    "inbounds": list(ibs),
+                }
+                core_presets_mod.sync_core_inbounds_from_presets(holder)
+                ibs[:] = holder["inbounds"]
+                core["protocol_presets"] = holder["protocol_presets"]
+                if not inherit:
+                    core["inbounds"] = list(ibs)
+                core["updated_at"] = cores_mod.now_iso()
+                enabled = core_presets_mod.presets_summary(core)
+                flash(
+                    request,
+                    f"Пресеты: {', '.join(enabled) if enabled else 'нет'} → inbounds обновлены",
+                    "info",
+                )
+            elif action == "toggle":
                 ib_id = _int(form.get("id"))
                 ib = next((i for i in ibs if i.get("id") == ib_id), None)
                 if not ib:
                     flash(request, "Inbound не найден", "error")
                     return go(back)
                 ib["enabled"] = not ib.get("enabled", True)
+                # Keep preset enabled flag in sync when toggling a generated inbound
+                pk = ib.get("_preset")
+                if pk and isinstance(core.get("protocol_presets"), dict):
+                    fields = core["protocol_presets"].get(pk)
+                    if isinstance(fields, dict):
+                        fields["enabled"] = bool(ib["enabled"])
                 flash(request, f"Inbound {ib.get('tag')}: {'вкл' if ib['enabled'] else 'выкл'}", "info")
             elif action == "delete":
                 ib_id = _int(form.get("id"))
                 if len(ibs) <= 1:
                     flash(request, "Нельзя удалить последний inbound", "error")
                     return go(back)
+                doomed = next((i for i in ibs if i.get("id") == ib_id), None)
                 # In-place: store[list] is aliased to core[list] during mutate
                 keep = [i for i in ibs if i.get("id") != ib_id]
                 ibs[:] = keep
+                pk = (doomed or {}).get("_preset")
+                if pk and isinstance(core.get("protocol_presets"), dict):
+                    en = [k for k in (core["protocol_presets"].get("enabled") or []) if k != pk]
+                    core["protocol_presets"]["enabled"] = en
                 flash(request, "Inbound удалён", "info")
             elif action == "save":
+                # Legacy / advanced full editor — mark as non-preset so sync keeps it
                 ib_id = _int(form.get("id"))
                 is_new = not ib_id
                 if ib_id:
@@ -9858,12 +9951,14 @@ async def cores_panel_action(core_id: str, tab: str, action: str, request: Reque
                 if err:
                     flash(request, err, "error")
                     return go(back)
+                # Full editor saves are legacy (or upgraded legacy); drop _preset tag
+                ib.pop("_preset", None)
                 if is_new:
                     ibs.append(ib)
                 # Unique Reality SNI per inbound (nginx :443 can only map one port per SNI)
                 sni_fix = P.resolve_reality_sni_conflicts(ibs)
                 if is_new:
-                    msg = f"Inbound {ib.get('tag')} добавлен"
+                    msg = f"Inbound {ib.get('tag')} добавлен (legacy)"
                 else:
                     msg = f"Inbound {ib.get('tag')} сохранён"
                 if sni_fix:

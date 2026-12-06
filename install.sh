@@ -13,10 +13,11 @@
 #   --uninstall         remove services and code (data in /var/lib/l2xpanel is kept)
 #
 # Environment (non-interactive answers):
+#   L2X_ROLE      panel | node                  (default: node — agent without admin UI)
 #   L2X_HOST      public IP or domain           (default: detected IPv4)
-#   L2X_ADMIN     admin login                   (default: admin)
-#   L2X_PASSWORD  admin password                (default: random)
-#   L2X_PATH      secret panel path, "-" = none (default: random)
+#   L2X_ADMIN     admin login                   (default: admin; panel role only)
+#   L2X_PASSWORD  admin password                (default: random; panel role only)
+#   L2X_PATH      secret panel path, "-" = none (default: random; panel role only)
 #   L2X_MODE      nginx | direct                (default: nginx — panel on :80 behind nginx)
 #   L2X_PORT      panel port for direct mode    (default: 2053)
 #   L2X_SSL       ip | domain | none            (default: none) Let's Encrypt for HTTPS subscriptions
@@ -25,6 +26,7 @@
 #   XRAY_VERSION  Xray-core tag, e.g. v26.10.31 (default: latest)
 #   SKIP_XRAY=1   skip Xray install during --update (panel-only rollback)
 #   L2X_REPO, L2X_BRANCH  source repository / branch or tag (default: eliot-voodi/l2x-panel, main)
+#   L2X_AGENT_TOKEN  agent Bearer for node role (default: random)
 set -euo pipefail
 
 REPO_URL=${L2X_REPO:-https://github.com/eliot-voodi/l2x-panel}
@@ -611,14 +613,25 @@ EOF
   chmod 600 "$ENV_FILE"
   # the panel creates admin.json from PANEL_ADMIN_* only when it is missing
   rm -f "$DATA_DIR/admin.json" "$DATA_DIR/admins.json"
-  python3 - "$DATA_DIR/store.json" "$PANEL_PATH" "$PUBLIC_HOST" <<'EOF'
-import json, os, sys
-path, base_path, host = sys.argv[1:4]
+  python3 - "$DATA_DIR/store.json" "$PANEL_PATH" "$PUBLIC_HOST" "${INSTALL_ROLE:-panel}" "${AGENT_TOKEN:-}" <<'EOF'
+import json, os, secrets, sys
+path, base_path, host, role, agent_tok = sys.argv[1:6]
 try:
     d = json.load(open(path, encoding="utf-8"))
 except (OSError, ValueError):
     d = {}
 d.setdefault("settings", {}).setdefault("panel", {}).update({"base_path": base_path, "public_host": host})
+ns = d.setdefault("settings", {}).setdefault("nodes", {})
+if role == "node":
+    ns["role"] = "agent"
+    ns["agent_enabled"] = True
+    ns["agent_manual_off"] = False
+    if not (ns.get("agent_token") or "").strip():
+        ns["agent_token"] = (agent_tok or "").strip() or secrets.token_urlsafe(32)
+else:
+    # Fresh panel install stays master unless already demoted
+    ns.setdefault("role", "master")
+    ns.setdefault("agent_enabled", True)
 tmp = path + ".tmp"
 json.dump(d, open(tmp, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
 os.replace(tmp, path)
@@ -1006,20 +1019,44 @@ configure() {
   local detected
   detected=$(curl -4 -fsS --max-time 5 https://api.ipify.org 2>/dev/null || hostname -I | awk '{print $1}')
 
-  ask PUBLIC_HOST "IP или домен сервера (для ссылок и подписок)" "${L2X_HOST:-$detected}"
-  ask ADMIN_USER "Логин администратора" "${L2X_ADMIN:-admin}"
-  ask ADMIN_PASSWORD "Пароль администратора" "${L2X_PASSWORD:-$(rand 16)}"
-  [ ${#ADMIN_PASSWORD} -ge 8 ] || die "Пароль должен быть не короче 8 символов"
-  ask PANEL_PATH "Секретный путь панели" "${L2X_PATH:-$(rand 12)}"
-  PANEL_PATH=${PANEL_PATH#/}; PANEL_PATH=${PANEL_PATH%/}
-  [ -n "$PANEL_PATH" ] || PANEL_PATH=$(rand 12)
-  [[ $PANEL_PATH =~ ^[A-Za-z0-9_-]+$ ]] || die "Путь: только латиница, цифры, _ и -"
+  # Default = node (thin agent). Master panel is an explicit choice.
+  local role_choice=1
+  case "${L2X_ROLE:-node}" in panel|master) role_choice=2 ;; esac
+  choose role_choice "Что установить?" "$role_choice" \
+    "1|Нода (agent) — Xray + sync с мастера, без веб-UI (рекомендуется)" \
+    "2|Панель (master) — полный UI, клиенты, ядра, подписки"
+  if [ "$role_choice" = 2 ]; then
+    INSTALL_ROLE=panel
+  else
+    INSTALL_ROLE=node
+  fi
+
+  ask PUBLIC_HOST "IP или домен сервера" "${L2X_HOST:-$detected}"
+
+  if [ "$INSTALL_ROLE" = panel ]; then
+    ask ADMIN_USER "Логин администратора" "${L2X_ADMIN:-admin}"
+    ask ADMIN_PASSWORD "Пароль администратора" "${L2X_PASSWORD:-$(rand 16)}"
+    [ ${#ADMIN_PASSWORD} -ge 8 ] || die "Пароль должен быть не короче 8 символов"
+    ask PANEL_PATH "Секретный путь панели" "${L2X_PATH:-$(rand 12)}"
+    PANEL_PATH=${PANEL_PATH#/}; PANEL_PATH=${PANEL_PATH%/}
+    [ -n "$PANEL_PATH" ] || PANEL_PATH=$(rand 12)
+    [[ $PANEL_PATH =~ ^[A-Za-z0-9_-]+$ ]] || die "Путь: только латиница, цифры, _ и -"
+  else
+    ADMIN_USER=admin
+    ADMIN_PASSWORD=$(rand 20)
+    PANEL_PATH=$(rand 12)
+    AGENT_TOKEN=${L2X_AGENT_TOKEN:-$(rand 32)}
+  fi
 
   local m=1
   [ "${L2X_MODE:-nginx}" = direct ] && m=2
-  choose m "Как открывать панель?" "$m" \
-    "1|Через nginx на порту 80 (рекомендуется)" \
-    "2|Напрямую на отдельном порту, без nginx"
+  if [ "$INSTALL_ROLE" = panel ]; then
+    choose m "Как открывать панель?" "$m" \
+      "1|Через nginx на порту 80 (рекомендуется)" \
+      "2|Напрямую на отдельном порту, без nginx"
+  else
+    m=1  # node: always nginx for inbound front on :443
+  fi
   if [ "$m" = 2 ]; then
     MODE=direct
     ask PANEL_PORT "Порт панели" "${L2X_PORT:-2053}"
@@ -1036,10 +1073,21 @@ configure() {
   local s=3 def_domain=""
   case "${L2X_SSL:-none}" in ip) s=1 ;; domain) s=2 ;; esac
   is_ip "$PUBLIC_HOST" || { def_domain=$PUBLIC_HOST; [ "$s" = 1 ] && s=2; }
-  choose s "HTTPS для подписок (нужен для Happ и др.) — сертификат Let's Encrypt:" "$s" \
-    "1|На IP сервера (без домена, 6 дней, продлевается автоматически)" \
-    "2|На домен (90 дней, A-запись домена должна указывать на сервер)" \
-    "3|Пропустить (можно позже: Настройки → Сертификаты)"
+  if [ "$INSTALL_ROLE" = panel ]; then
+    choose s "HTTPS для подписок (нужен для Happ и др.) — сертификат Let's Encrypt:" "$s" \
+      "1|На IP сервера (без домена, 6 дней, продлевается автоматически)" \
+      "2|На домен (90 дней, A-запись домена должна указывать на сервер)" \
+      "3|Пропустить (можно позже: Настройки → Сертификаты)"
+  else
+    # Node: prefer domain cert for nginx :443 front when host is a domain
+    if [ -n "${L2X_SSL:-}" ]; then
+      case "${L2X_SSL}" in ip) s=1 ;; domain) s=2 ;; *) s=3 ;; esac
+    elif is_ip "$PUBLIC_HOST"; then
+      s=3
+    else
+      s=2
+    fi
+  fi
   SSL=none SSL_DOMAIN="" SSL_EMAIL=""
   if [ "$s" = 1 ]; then
     is_ip "$PUBLIC_HOST" || ask PUBLIC_HOST "Публичный IP сервера" "$detected"
@@ -1053,10 +1101,16 @@ configure() {
   [ "$SSL" != none ] && ask SSL_EMAIL "E-mail для Let's Encrypt (необязательно)" "${L2X_EMAIL:-}"
 
   step "Проверьте параметры"
-  printf '  Адрес:          %s\n  Логин:          %s\n  Пароль:         %s\n  Секретный путь: %s\n' \
-    "$PUBLIC_HOST" "$ADMIN_USER" "$ADMIN_PASSWORD" "${PANEL_PATH:-нет}"
-  printf '  Доступ:         %s\n  Xray-core:      %s\n  HTTPS подписок: %s\n\n' \
-    "$([ "$MODE" = nginx ] && echo 'nginx :80' || echo "напрямую :$PANEL_PORT")" \
+  printf '  Роль:           %s\n  Адрес:          %s\n' \
+    "$([ "$INSTALL_ROLE" = panel ] && echo 'panel (master)' || echo 'node (agent)')" "$PUBLIC_HOST"
+  if [ "$INSTALL_ROLE" = panel ]; then
+    printf '  Логин:          %s\n  Пароль:         %s\n  Секретный путь: %s\n' \
+      "$ADMIN_USER" "$ADMIN_PASSWORD" "${PANEL_PATH:-нет}"
+  else
+    printf '  Управление:     только с мастера (/agent/*)\n'
+  fi
+  printf '  Доступ:         %s\n  Xray-core:      %s\n  HTTPS:          %s\n\n' \
+    "$([ "$MODE" = nginx ] && echo 'nginx :80/:443' || echo "напрямую :$PANEL_PORT")" \
     "${XRAY_VERSION:-установленный}" "$([ "$SSL" = none ] && echo нет || echo "Let's Encrypt ($SSL)")"
   if [ "$INTERACTIVE" = 1 ]; then confirm "Начать установку?" y || die "Отменено"; fi
 }
@@ -1066,6 +1120,16 @@ summary() {
   is_ip "$PUBLIC_HOST" && base="http://$PUBLIC_HOST"
   local ver
   ver=$(tr -d '[:space:]' <"$APP_DIR/VERSION" 2>/dev/null || echo '?')
+  if [ "${INSTALL_ROLE:-panel}" = node ]; then
+    printf '\n%s  ════════════════════ L2X Node %s установлена ════════════════════%s\n\n' "$G" "$ver" "$N"
+    printf '  Роль:     %snode (agent)%s — веб-UI отключён, управление только с мастера\n' "$W" "$N"
+    printf '  Хост:     %s%s%s\n' "$W" "$PUBLIC_HOST" "$N"
+    printf '  API:      /agent/apply · /agent/pull · /agent/report · /health\n'
+    printf '\n  Добавьте ноду на мастере (Ноды → SSH) или укажите agent token в реестре.\n'
+    printf '  Меню на сервере: %sl2x%s (update / uninstall).\n' "$W" "$N"
+    printf '  Откройте в файрволе: 80/tcp, 443/tcp (и SSH).\n\n'
+    return 0
+  fi
   printf '\n%s  ════════════════════ L2X Panel %s установлена ════════════════════%s\n\n' "$G" "$ver" "$N"
   printf '  Панель:   %s%s%s/%s   (корень сайта и прочие пути уводят на ya.ru)\n' "$W" "$base" "$path" "$N"
   printf '  Логин:    %s%s%s\n  Пароль:   %s%s%s\n' "$W" "$ADMIN_USER" "$N" "$W" "$ADMIN_PASSWORD" "$N"

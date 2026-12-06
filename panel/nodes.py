@@ -4010,6 +4010,11 @@ def provision_via_ssh(
             }
 
         sftp = client.open_sftp()
+        # Prefer L2X_PROVISION_BRANCH / L2X_BRANCH so feature installs pull matching install.sh
+        prov_branch = (
+            str(os.environ.get("L2X_PROVISION_BRANCH") or os.environ.get("L2X_BRANCH") or "main").strip()
+            or "main"
+        )
         # Non-interactive install: ensure curl, fail hard on errors (no silent "exit=0").
         env_body = "\n".join([
             "#!/bin/bash",
@@ -4021,6 +4026,9 @@ def provision_via_ssh(
             # NAT: :80 unreachable → no Let's Encrypt; node never serves public HTTPS
             "export L2X_SSL=none" if nat else "export L2X_SSL=domain",
             "export L2X_MODE=nginx",
+            "export L2X_ROLE=node",
+            f"export L2X_BRANCH={json.dumps(prov_branch)[1:-1]}",
+            f"export L2X_AGENT_TOKEN={json.dumps(agent_tok)[1:-1]}",
             "export L2X_ADMIN=admin",
             f"export L2X_PASSWORD={json.dumps(admin_password)[1:-1]}",
             f"export L2X_PATH={json.dumps(panel_path)[1:-1]}",
@@ -4043,9 +4051,10 @@ def provision_via_ssh(
             # Bootstrap install.sh with retries — raw.githubusercontent.com / GitHub often 503
             "INSTALL_SH=/tmp/l2x_install.sh",
             "ok=0",
+            "BR=\"${L2X_BRANCH:-main}\"",
             "for u in \\",
-            "  https://raw.githubusercontent.com/eliot-voodi/l2x-panel/main/install.sh \\",
-            "  https://cdn.jsdelivr.net/gh/eliot-voodi/l2x-panel@main/install.sh",
+            "  \"https://raw.githubusercontent.com/eliot-voodi/l2x-panel/${BR}/install.sh\" \\",
+            "  \"https://cdn.jsdelivr.net/gh/eliot-voodi/l2x-panel@${BR}/install.sh\"",
             "do",
             "  for i in 1 2 3 4 5; do",
             "    echo \"bootstrap $u try $i\"",
