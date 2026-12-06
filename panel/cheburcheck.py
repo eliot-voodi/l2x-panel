@@ -36,8 +36,8 @@ SOFT_VERDICTS = frozenset({"ok", "uncertain", "whitelist", "cdn_unblocked"})
 # not when a single probe flakes.
 TSPU_MIN_HITS = 3
 TSPU_MIN_RATIO = 0.15
-# Cheburcheck scanners trickle in; do not score until this wait (same as the site UI).
-PROBE_WAIT_SEC = 30.0
+# Cheburcheck scanners trickle in; wait a full minute before scoring (site UI needs time).
+PROBE_WAIT_SEC = 60.0
 PROBE_MAX_SEC = 180.0
 PROBE_IDLE_SEC = 20.0
 
@@ -272,7 +272,7 @@ def _probe_blocked(counts: dict[str, int]) -> bool:
 
 
 def probe_dynamic(check_id: str, api_token: str, *, timeout: float = PROBE_MAX_SEC) -> dict[str, Any]:
-    """GET /probe/?id=… — needs Bearer token. Aggregates SSE verdicts after ≥30s."""
+    """GET /probe/?id=… — needs Bearer token. Aggregates SSE verdicts after ≥60s."""
     token = (api_token or "").strip()
     cid = (check_id or "").strip()
     if not token:

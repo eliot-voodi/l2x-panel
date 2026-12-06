@@ -9456,7 +9456,7 @@ def nodes_tspu_check(request: Request):
         return {"ok": True, "changes": len(ev or [])}
 
     NODES_JOB["id"] = ops.start_job("tspu-check", do_check)
-    flash(request, "Проверка TSPU запущена (cheburcheck.ru)", "info")
+    flash(request, "Проверка TSPU запущена (~1 мин на ноду, ждать сканеры cheburcheck)", "info")
     return go("/nodes")
 
 
