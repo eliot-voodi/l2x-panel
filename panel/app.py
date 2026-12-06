@@ -9664,9 +9664,22 @@ def core_edit_page(core_id: str, request: Request):
     route_ob_tags = xray.all_outbound_tags(route_store)
     node_ib_rows = nodes_mod.node_inbound_inventory(store, core_id=core_id)
     bal_choices = nodes_mod.balancer_member_choices(store, core_id=core_id)
+    try:
+        core_bbr = cores_mod.collect_core_bbr_status(store, core or {})
+    except Exception:
+        core_bbr = {
+            "desired": bool((core or {}).get("bbr", True)),
+            "enabled": bool((core or {}).get("bbr", True)),
+            "mixed": False,
+            "congestion": "",
+            "qdisc": "",
+            "nodes": [],
+            "error": "",
+        }
     return page(
         request, "core_edit.html", active="cores",
         core=core,
+        core_bbr=core_bbr,
         summary=cores_mod.core_summary(core),
         usage=usage,
         nodes=cores_mod.nodes_for_core(store, core_id),
@@ -10342,6 +10355,10 @@ async def cores_apply(core_id: str, request: Request):
                         ok_n += 1
                 except Exception:
                     pass
+            try:
+                cores_mod.apply_core_bbr(st, c0)
+            except Exception:
+                pass
             if inherit or c0.get("is_default"):
                 xr = _apply_xray(_load_store(), xray_only=True)
                 if not xr.get("ok"):
@@ -10430,6 +10447,7 @@ async def cores_action(core_id: str, action: str, request: Request):
         return go("/cores")
 
     go_edit = form.get("stay") == "1"
+    bbr_push = False
     with mutate(history_section="cores", history_note=f"core {action}", edit_core_id="") as store:
         cores_mod.ensure_cores(store)
         core = cores_mod.core_by_id(store, core_id)
@@ -10445,6 +10463,12 @@ async def cores_action(core_id: str, action: str, request: Request):
                 return go(f"/cores/{core_id}")
             flash(request, "Ядро удалено", "info")
             return go("/cores")
+        elif action == "bbr":
+            want = str(form.get("enable") or form.get("bbr") or "") in ("1", "true", "on", "yes")
+            core["bbr"] = want
+            core["updated_at"] = cores_mod.now_iso()
+            bbr_push = True
+            flash(request, f"BBR: {'вкл' if want else 'выкл'} — применяю на ноды…", "info")
         elif action == "save":
             # Partial forms omit log/online checkboxes. Forcing "0" when absent
             # silently set statsUserOnline=false on every core save → Online: 0.
@@ -10467,7 +10491,13 @@ async def cores_action(core_id: str, action: str, request: Request):
                 data["sub_custom_json_form"] = "1"
                 data["sub_custom_json"] = "1" if form.get("sub_custom_json") else "0"
                 data["sub_custom_json_template"] = str(form.get("sub_custom_json_template") or "")
+            if form.get("bbr_form"):
+                data["bbr_form"] = "1"
+                data["bbr"] = "1" if form.get("bbr") else "0"
+            prev_bbr = bool(core.get("bbr", True))
             errs = cores_mod.update_core_settings(core, data)
+            if (not errs) and form.get("bbr_form") and (bool(core.get("bbr", True)) != prev_bbr):
+                bbr_push = True
             # Turning off inherit without slices → snapshot master (PasarGuard fixed config)
             if not errs and was_inherit and not core.get("inherit_master"):
                 if not (core.get("inbounds") or core.get("outbounds_custom") or core.get("routes")):
@@ -10548,7 +10578,24 @@ async def cores_action(core_id: str, action: str, request: Request):
                 flash(request, f"Sync ядра «{core.get('name')}»: {ok_n}/{len(nodes)} нод", "info")
         else:
             flash(request, "Неизвестное действие", "error")
-    if go_edit or action == "save":
+    if bbr_push:
+        st = _load_store()
+        c0 = cores_mod.core_by_id(st, core_id) or {}
+        try:
+            br = cores_mod.apply_core_bbr(st, c0)
+            ok_n = sum(1 for r in (br.get("results") or []) if r.get("ok"))
+            tot = len(br.get("results") or [])
+            if br.get("ok"):
+                flash(request, f"BBR {'вкл' if br.get('enabled') else 'выкл'} на {ok_n}/{tot}", "info")
+            else:
+                flash(
+                    request,
+                    f"BBR частично: {ok_n}/{tot} · {br.get('error') or 'см. ноды'}",
+                    "error",
+                )
+        except Exception as exc:  # noqa: BLE001
+            flash(request, f"BBR: {exc}", "error")
+    if go_edit or action in ("save", "bbr"):
         tab = str(form.get("tab") or "").strip().lower()
         if tab in {t[0] for t in CORE_EDITOR_TABS}:
             return go(_core_back(core_id, tab))
@@ -12364,6 +12411,7 @@ def _manage_snapshot(store: dict) -> dict:
         },
         "xray": xs,
         "sys": snap_sys,
+        "bbr": ops.bbr_status(),
         "summary": summary,
     }
 
@@ -12585,6 +12633,18 @@ def _manage_action(action: str, payload: dict) -> dict:
 
     if action == "ensure_network_perf":
         return ops.ensure_network_perf()
+
+    if action == "bbr_status":
+        return {"ok": True, "error": "", **ops.bbr_status()}
+
+    if action == "bbr_set":
+        enable = payload.get("enable")
+        if isinstance(enable, str):
+            want = enable.strip().lower() in ("1", "true", "yes", "on")
+        else:
+            want = bool(enable) if enable is not None else True
+        r = ops.bbr_set(want)
+        return {"ok": bool(r.get("ok")), "error": r.get("error") or "", **r}
 
     if action == "iperf3_ensure":
         return ops.ensure_iperf3()

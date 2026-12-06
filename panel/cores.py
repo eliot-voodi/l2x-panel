@@ -142,6 +142,7 @@ def snapshot_from_master(store: dict, *, name: str = "Мастер", remark: str
         "sub_custom_json": False,
         "sub_custom_json_template": "",
         "cascade": True,
+        "bbr": True,
         "inbounds": _filter_inbounds(store.get("inbounds")),
         # One-time deep copy — cores never share live lists with the master
         "outbounds_custom": _filter_outbounds(store.get("outbounds_custom"), keep_nodes=True),
@@ -202,6 +203,10 @@ def ensure_cores(store: dict) -> list[dict]:
             c["cascade"] = True
         else:
             c["cascade"] = bool(c.get("cascade"))
+        if "bbr" not in c:
+            c["bbr"] = True
+        else:
+            c["bbr"] = bool(c.get("bbr"))
         c["exclude_inbound_tags"] = parse_tag_set(c.get("exclude_inbound_tags"))
         c["fallbacks_inbound_tags"] = parse_tag_set(c.get("fallbacks_inbound_tags"))
         if not isinstance(c.get("config"), dict):
@@ -843,6 +848,7 @@ def create_core(
             "sub_custom_json": False,
             "sub_custom_json_template": "",
             "cascade": True,
+            "bbr": True,
             **_empty_slices(),
             "created_at": now_iso(),
             "updated_at": now_iso(),
@@ -910,6 +916,9 @@ def update_core_settings(core: dict, form: dict) -> list[str]:
         if want and not core.get("is_default"):
             want = False
         core["inherit_master"] = want
+
+    if "bbr" in form or "bbr_form" in form:
+        core["bbr"] = str(form.get("bbr") or "") in ("1", "true", "on", "yes")
 
     xs = core.setdefault("xray_settings", {})
     if not isinstance(xs, dict):
@@ -1106,6 +1115,107 @@ def set_default_core(store: dict, core_id: str) -> str | None:
 def nodes_for_core(store: dict, core_id: str) -> list[dict]:
     cid = str(core_id or "")
     return [n for n in (store.get("nodes") or []) if isinstance(n, dict) and n.get("core_id") == cid]
+
+
+def apply_core_bbr(store: dict, core: dict) -> dict:
+    """Push core BBR desired state to every enabled node on this core (and local if master core)."""
+    try:
+        import ops as ops_mod
+        import nodes as nodes_mod
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": str(exc), "results": []}
+    want = bool(core.get("bbr", True)) if isinstance(core, dict) else True
+    cid = str((core or {}).get("id") or "")
+    results: list[dict] = []
+    # Master / inherit core also runs Xray on this host — apply locally.
+    if (core or {}).get("is_default") or (core or {}).get("inherit_master"):
+        try:
+            local = ops_mod.bbr_set(want)
+        except Exception as exc:  # noqa: BLE001
+            local = {"ok": False, "error": str(exc)}
+        results.append({"where": "local", "name": "мастер", **local})
+    for n in nodes_for_core(store, cid):
+        if not isinstance(n, dict) or not n.get("enabled", True):
+            continue
+        name = str(n.get("name") or n.get("domain") or n.get("id") or "?")
+        try:
+            rem = nodes_mod.manage_request(
+                n, action="bbr_set", params={"enable": bool(want)}, timeout=20,
+            )
+        except Exception as exc:  # noqa: BLE001
+            rem = {"ok": False, "error": str(exc)}
+        if not isinstance(rem, dict):
+            rem = {"ok": False, "error": "bad response"}
+        results.append({"where": "node", "name": name, "id": n.get("id"), **rem})
+    ok = bool(results) and all(bool(r.get("ok")) for r in results)
+    if not results:
+        # No nodes yet — still record desired state; apply when nodes appear.
+        ok = True
+    return {"ok": ok, "enabled": want, "results": results}
+
+
+def collect_core_bbr_status(store: dict, core: dict) -> dict:
+    """Desired BBR + live status from nodes of this core (best-effort, short timeouts)."""
+    try:
+        import ops as ops_mod
+        import nodes as nodes_mod
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "desired": True,
+            "enabled": None,
+            "congestion": "",
+            "qdisc": "",
+            "nodes": [],
+            "error": str(exc),
+        }
+    desired = bool(core.get("bbr", True)) if isinstance(core, dict) else True
+    cid = str((core or {}).get("id") or "")
+    nodes_st: list[dict] = []
+    if (core or {}).get("is_default") or (core or {}).get("inherit_master"):
+        try:
+            st = ops_mod.bbr_status()
+        except Exception as exc:  # noqa: BLE001
+            st = {"enabled": False, "congestion": "", "qdisc": "", "error": str(exc)}
+        nodes_st.append({"name": "мастер", "where": "local", **st})
+    for n in nodes_for_core(store, cid):
+        if not isinstance(n, dict) or not n.get("enabled", True):
+            continue
+        name = str(n.get("name") or n.get("domain") or n.get("id") or "?")
+        try:
+            rem = nodes_mod.manage_request(n, action="bbr_status", timeout=8)
+        except Exception as exc:  # noqa: BLE001
+            rem = {"ok": False, "error": str(exc)}
+        if not isinstance(rem, dict):
+            rem = {"ok": False, "error": "bad response"}
+        nodes_st.append({
+            "name": name,
+            "where": "node",
+            "id": n.get("id"),
+            "enabled": rem.get("enabled"),
+            "congestion": rem.get("congestion") or "",
+            "qdisc": rem.get("qdisc") or "",
+            "ok": rem.get("ok", True),
+            "error": rem.get("error") or "",
+        })
+    live_flags = [bool(x.get("enabled")) for x in nodes_st if x.get("enabled") is not None]
+    enabled = None
+    if live_flags:
+        if all(live_flags):
+            enabled = True
+        elif not any(live_flags):
+            enabled = False
+        else:
+            enabled = None  # mixed
+    sample = next((x for x in nodes_st if x.get("congestion")), {})
+    return {
+        "desired": desired,
+        "enabled": enabled if enabled is not None else desired,
+        "mixed": enabled is None and bool(live_flags),
+        "congestion": sample.get("congestion") or "",
+        "qdisc": sample.get("qdisc") or "",
+        "nodes": nodes_st,
+        "error": "",
+    }
 
 
 def core_node_domain(store: dict, core_id: str) -> str:

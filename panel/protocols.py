@@ -1841,10 +1841,11 @@ def xray_unified_client_config(
     doh_in_tunnel: bool = False,
     remarks: str = "",
 ) -> dict:
-    """Single Ascella-style Xray profile: transports as outbounds + cascade balancers.
+    """Single Ascella-style Xray profile: transports as outbounds + round-robin balancer.
 
     Order: Reality Vision → Hysteria2 → XHTTP → XHTTP Reality → WS → other.
-    Failover via leastLoad balancers + loopback reroutes (same pattern as Ascella JP).
+    BAL-1 uses strategy ``random`` over all protocol outbounds so load is spread
+    evenly (clients do not stick to one transport).
     """
     raw_eps = [e for e in endpoints if e and e.get("protocol") != "wireguard"]
     # One outbound per transport; drop duplicates from multi-identity subs.
@@ -1878,37 +1879,14 @@ def xray_unified_client_config(
         proxy_tags.append(tag)
         outbounds.append(_endpoint_to_named_outbound(ep, tag))
 
-    balancers: list[dict] = []
+    # Round-robin style: one balancer, all protocols, Xray ``random`` strategy
+    balancers: list[dict] = [{
+        "tag": "BAL-1",
+        "selector": list(proxy_tags),
+        "fallbackTag": proxy_tags[0],
+        "strategy": {"type": "random"},
+    }]
     rules: list[dict] = []
-    # Ascella cascade: one balancer per outbound, fallback → next via loopback
-    if len(proxy_tags) == 1:
-        balancers.append({
-            "tag": "BAL-1",
-            "selector": [proxy_tags[0]],
-            "fallbackTag": proxy_tags[0],
-            "strategy": {"type": "leastLoad", "settings": {"expected": 1}},
-        })
-    else:
-        for i, tag in enumerate(proxy_tags):
-            bal_tag = f"BAL-{i + 1}"
-            if i + 1 < len(proxy_tags):
-                loop_tag = f"LOOP-{i + 1}"
-                reroute = f"REROUTE-{i + 1}"
-                outbounds.append({"tag": loop_tag, "protocol": "loopback", "settings": {"inboundTag": reroute}})
-                balancers.append({
-                    "tag": bal_tag,
-                    "selector": [tag],
-                    "fallbackTag": loop_tag,
-                    "strategy": {"type": "leastLoad", "settings": {"expected": 1}},
-                })
-                rules.append({"inboundTag": [reroute], "balancerTag": f"BAL-{i + 2}"})
-            else:
-                balancers.append({
-                    "tag": bal_tag,
-                    "selector": [tag],
-                    "fallbackTag": proxy_tags[0],
-                    "strategy": {"type": "leastLoad", "settings": {"expected": 1}},
-                })
 
     outbounds.extend([
         {"tag": "direct", "protocol": "freedom", "settings": {"userLevel": 8},

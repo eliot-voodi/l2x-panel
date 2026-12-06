@@ -100,6 +100,45 @@
     <div class="actions mt"><button class="btn ghost">Сохранить профиль</button></div>
   </form>
 
+  {% set bbr = core_bbr or {} %}
+  <div class="card" style="max-width:720px">
+    <h3>TCP BBR</h3>
+    <div class="small">
+      Состояние:
+      {% if bbr.mixed %}
+        <span class="badge">смешано</span>
+      {% elif bbr.enabled %}
+        <span class="badge ok">вкл</span>
+      {% else %}
+        <span class="badge">выкл</span>
+      {% endif %}
+      {% if bbr.congestion %} · congestion: <b>{{ bbr.congestion }}</b>{% endif %}
+      {% if bbr.qdisc %} · qdisc: <b>{{ bbr.qdisc }}</b>{% endif %}
+      · по умолчанию: <b>вкл</b>
+    </div>
+    {% if bbr.nodes %}
+    <ul class="small" style="margin:.5rem 0 0;padding-left:1.1rem">
+      {% for n in bbr.nodes %}
+      <li>
+        <b>{{ n.name }}</b> —
+        {% if n.enabled %}<span class="badge ok">BBR</span>{% else %}<span class="badge">{{ n.congestion or 'off' }}</span>{% endif %}
+        {% if n.error %}<span class="dim"> · {{ n.error }}</span>{% endif %}
+      </li>
+      {% endfor %}
+    </ul>
+    {% endif %}
+    <form method="post" action="{{ bp }}/cores/{{ core.id }}/bbr" class="actions mt">
+      <input type="hidden" name="stay" value="1">
+      <input type="hidden" name="tab" value="general">
+      {% if bbr.desired %}
+      <button class="btn ghost" name="enable" value="0">Выключить BBR</button>
+      {% else %}
+      <button class="btn" name="enable" value="1">Включить BBR</button>
+      {% endif %}
+    </form>
+    <div class="hint mt">Применяется на все ноды этого ядра (sysctl tcp_congestion_control + fq).</div>
+  </div>
+
   <div class="grid g2">
     <div class="card">
       <div class="card-head"><h3>Входящие</h3>
@@ -392,7 +431,9 @@
         style="margin-bottom:.75rem;padding:.85rem 1rem;max-width:920px">
     {{ m.check('cascade', core.cascade if core.cascade is defined else True, 'Каскад') }}
     <div class="hint mt" style="margin-bottom:.5rem">
-      Каскад: клиент получает только inbound (LOOP) и правила с outbound <code>client</code>
+      Клиентский JSON: балансировка протоколов <b>round-robin</b> (<code>random</code> по всем inbound) —
+      нагрузка распределяется равномерно, без залипания на одном транспорте.
+      Каскад: в профиль попадают только правила с outbound <code>client</code>
       (обход VPN на устройстве). Остальная маршрутизация (<code>node_*</code>, direct, балансировщики)
       выполняется <b>на сервере</b>.
     </div>

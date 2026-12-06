@@ -184,6 +184,7 @@ MANAGE_READ = frozenset({
     "nodes",
     "doh_status", "doh_stats",
     "reality_scan",
+    "bbr_status",
 })
 # Mutating ops OK on agents; blocked on master unless allow_master_manage
 MANAGE_WRITE = frozenset({
@@ -192,6 +193,7 @@ MANAGE_WRITE = frozenset({
     "iperf3_ensure", "iperf3_client", "iperf3_serve",
     "console_connect",
     "doh_save", "doh_install", "doh_stop", "doh_update", "doh_pihole_link",
+    "bbr_set",
 })
 # High-impact: need confirm + blocked on master by default.
 # set_admin_password: Settings Node reset of primary (or named) local admin — confirm=yes required.
