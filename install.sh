@@ -771,6 +771,13 @@ cutover_blue_green() {
   new_addr=$(slot_addr "$new_slot")
   before=$(tr -d '[:space:]' <"$old_dir/VERSION" 2>/dev/null || echo '?')
 
+  # Prevent live watchdog (heal_panel_upstream) from stopping the standby mid-cutover
+  # when hot_standby is off (single-slot / low-RAM hosts).
+  mkdir -p "$ETC_DIR"
+  touch "$ETC_DIR/updating"
+  _l2x_clear_updating() { rm -f "$ETC_DIR/updating"; }
+  trap '_l2x_clear_updating' EXIT
+
   migrate_nginx_to_named_upstream
   # Keep traffic on the CURRENT active addr (do not force :8090 — may already be on next).
   write_panel_upstream "$(active_addr)"
@@ -824,6 +831,8 @@ cutover_blue_green() {
   after=$(tr -d '[:space:]' <"$new_dir/VERSION" 2>/dev/null || echo '?')
   # L2X tunnel binaries from GitHub Release → /usr/local/bin + /var/www/l2x-public
   install_tunnel_bins "$after" || true
+  _l2x_clear_updating
+  trap - EXIT
   ok "Панель: v$before → $after (dual-slot $old_slot→$new_slot, без простоя)"
   printf '\n  Адрес панели: %s%s%s\n  Активный слот: %s%s%s (:%s)\n  Меню: %sl2x%s\n\n' \
     "$W" "$(/usr/local/bin/l2x url 2>/dev/null)" "$N" \

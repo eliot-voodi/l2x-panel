@@ -230,6 +230,12 @@ def heal_panel_upstream() -> dict | None:
         # Single-slot: no in-process /health probes, flip, or systemctl restart (watchdog
         # load + self-HTTP checks were wedging uvicorn on 2GB hosts). Keep nginx pinned.
         _HEAL_PRIMARY_FAILS = 0
+        # install.sh dual-slot cutover sets this so we don't kill :8091 mid-update
+        try:
+            if Path("/etc/l2xpanel/updating").exists():
+                return None
+        except Exception:
+            pass
         try:
             st = _run(["systemctl", "is-active", standby["unit"]], 5)
             if (st.get("stdout") or "").strip() in ("active", "activating"):
