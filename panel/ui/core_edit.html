@@ -431,8 +431,8 @@
         style="margin-bottom:.75rem;padding:.85rem 1rem;max-width:920px">
     {{ m.check('cascade', core.cascade if core.cascade is defined else True, 'Каскад') }}
     <div class="hint mt" style="margin-bottom:.5rem">
-      Клиентский JSON: балансировка протоколов <b>round-robin</b> (<code>random</code> по всем inbound) —
-      нагрузка распределяется равномерно, без залипания на одном транспорте.
+      Клиентский JSON: балансировка протоколов <code>roundRobin</code> по всем inbound —
+      нагрузка по кругу, без залипания на одном транспорте.
       Каскад: в профиль попадают только правила с outbound <code>client</code>
       (обход VPN на устройстве). Остальная маршрутизация (<code>node_*</code>, direct, балансировщики)
       выполняется <b>на сервере</b>.

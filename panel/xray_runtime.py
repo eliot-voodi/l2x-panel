@@ -3308,7 +3308,7 @@ def client_json_subscription_profiles(
     """Build ``?format=json`` payload.
 
     Default: **one Ascella-style profile per core** — all inbounds × all nodes of
-    that core become outbounds with round-robin (``random``) across protocols.
+    that core become outbounds with ``roundRobin`` across protocols.
 
     Custom JSON on a core replaces auto-generation for that core.
     ``flat=1`` → one profile per endpoint (legacy).
@@ -3499,11 +3499,13 @@ def _client_balancers_from_core(core: dict, proxy_tags: list[str]) -> list[dict]
             continue
         seen.add(tag)
         strategy = str(b.get("strategy") or "").strip()
-        if strategy not in ("leastPing", "leastLoad", "random"):
+        if strategy not in ("leastPing", "leastLoad", "random", "roundRobin"):
             strategy = {
                 "least_ping": "leastPing",
                 "least_load": "leastLoad",
                 "random": "random",
+                "round_robin": "roundRobin",
+                "roundrobin": "roundRobin",
             }.get(key, "leastPing")
         raw_members = [str(m).strip() for m in (b.get("members") or []) if str(m).strip()]
         selector = [m for m in raw_members if m in proxy_set]
@@ -3668,7 +3670,7 @@ def _strip_ru_client_direct(rule: dict) -> dict | None:
 
 
 def _strip_cascade_balancers(cfg: dict) -> dict:
-    """Remove Ascella LOOP/REROUTE cascade; one round-robin (random) balancer over all tags."""
+    """Remove Ascella LOOP/REROUTE cascade; one ``roundRobin`` balancer over all tags."""
     if not isinstance(cfg, dict):
         return cfg
     outs = [o for o in (cfg.get("outbounds") or []) if isinstance(o, dict)]
@@ -3706,7 +3708,7 @@ def _strip_cascade_balancers(cfg: dict) -> dict:
             "tag": "BAL-1",
             "selector": list(proxy_tags),
             "fallbackTag": proxy_tags[0],
-            "strategy": {"type": "random"},
+            "strategy": {"type": "roundRobin"},
         }]
         rules.append({"type": "field", "network": "tcp,udp", "balancerTag": "BAL-1"})
     else:
@@ -3718,7 +3720,7 @@ def _strip_cascade_balancers(cfg: dict) -> dict:
 def merge_core_routing_into_client_cfg(cfg: dict, core: dict | None) -> dict:
     """Keep Ascella cascade balancers; inject core routes; pin subjectSelector to inbound tags.
 
-    Client JSON: round-robin (``random``) over inbound protocol tags.
+    Client JSON: ``roundRobin`` over inbound protocol tags.
     Core panel balancers are **server-side**; do not flatten them into one leastPing selector.
     With cascade ON, only routes whose outbound is ``client`` go into the phone JSON
     (device direct). ``node_*`` / ``direct`` / balancers stay on the server.

@@ -1844,8 +1844,8 @@ def xray_unified_client_config(
     """Single Ascella-style Xray profile: transports as outbounds + round-robin balancer.
 
     Order: Reality Vision → Hysteria2 → XHTTP → XHTTP Reality → WS → other.
-    BAL-1 uses strategy ``random`` over all protocol outbounds so load is spread
-    evenly (clients do not stick to one transport).
+    BAL-1 uses strategy ``roundRobin`` over all protocol outbounds so load is
+    spread evenly in order (clients do not stick to one transport).
     """
     raw_eps = [e for e in endpoints if e and e.get("protocol") != "wireguard"]
     # One outbound per transport; drop duplicates from multi-identity subs.
@@ -1879,12 +1879,12 @@ def xray_unified_client_config(
         proxy_tags.append(tag)
         outbounds.append(_endpoint_to_named_outbound(ep, tag))
 
-    # Round-robin style: one balancer, all protocols, Xray ``random`` strategy
+    # Xray ``roundRobin``: cycle protocols in order for even load
     balancers: list[dict] = [{
         "tag": "BAL-1",
         "selector": list(proxy_tags),
         "fallbackTag": proxy_tags[0],
-        "strategy": {"type": "random"},
+        "strategy": {"type": "roundRobin"},
     }]
     rules: list[dict] = []
 
