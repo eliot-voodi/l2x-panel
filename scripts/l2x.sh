@@ -212,6 +212,109 @@ logs() {
   journalctl -u "${u:-xray}" -n 200 --no-pager
 }
 
+# Agent API key (settings.nodes.agent_token) — master ↔ node Bearer token
+agent_token_show() {
+  c_head "Agent API ключ"
+  pyrun <<'EOF'
+import hashlib, json, os, secrets
+p = os.path.join(os.environ["L2XPANEL_DATA"], "store.json")
+s = json.load(open(p, encoding="utf-8"))
+ns = s.setdefault("settings", {}).setdefault("nodes", {})
+tok = str(ns.get("agent_token") or "").strip()
+changed = False
+if not tok:
+    tok = secrets.token_urlsafe(32)
+    ns["agent_token"] = tok
+    changed = True
+want_hash = hashlib.sha256(tok.encode()).hexdigest()
+if ns.get("agent_token_hash") != want_hash:
+    ns["agent_token_hash"] = want_hash
+    changed = True
+ns.setdefault("agent_enabled", True)
+if changed:
+    tmp = p + ".tmp"
+    json.dump(s, open(tmp, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+    os.replace(tmp, p)
+role = ns.get("role") or "master"
+print(f"role={role}")
+print(f"agent_enabled={bool(ns.get('agent_enabled'))}")
+print(tok)
+EOF
+  c_warn "Этот ключ мастер указывает в карточке ноды (token) для /agent/*."
+  c_warn "После смены ключа обновите token на мастере (или на всех нодах, если это мастер)."
+}
+
+agent_token_set() {
+  local new="$1"
+  if [ -z "$new" ]; then
+    read -r -p "Новый Agent API ключ (пусто = отмена): " new
+  fi
+  [ -n "$new" ] || { c_warn "отмена"; return 1; }
+  [ ${#new} -ge 16 ] || { c_err "Слишком короткий (мин. 16 символов)"; return 1; }
+  pyrun "$new" <<'EOF'
+import hashlib, json, os, sys
+p = os.path.join(os.environ["L2XPANEL_DATA"], "store.json")
+s = json.load(open(p, encoding="utf-8"))
+ns = s.setdefault("settings", {}).setdefault("nodes", {})
+tok = str(sys.argv[1] or "").strip()
+ns["agent_token"] = tok
+ns["agent_token_hash"] = hashlib.sha256(tok.encode()).hexdigest()
+ns["agent_enabled"] = True
+ns["agent_manual_off"] = False
+tmp = p + ".tmp"
+json.dump(s, open(tmp, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+os.replace(tmp, p)
+print(tok)
+EOF
+  c_ok "Agent API ключ сохранён"
+  c_warn "Скопируйте его в карточку ноды на мастере (поле token), иначе sync/manage не пройдёт."
+}
+
+agent_token_regen() {
+  local tok
+  tok=$(pyrun <<'EOF'
+import hashlib, json, os, secrets
+p = os.path.join(os.environ["L2XPANEL_DATA"], "store.json")
+s = json.load(open(p, encoding="utf-8"))
+ns = s.setdefault("settings", {}).setdefault("nodes", {})
+tok = secrets.token_urlsafe(32)
+ns["agent_token"] = tok
+ns["agent_token_hash"] = hashlib.sha256(tok.encode()).hexdigest()
+ns["agent_enabled"] = True
+ns["agent_manual_off"] = False
+tmp = p + ".tmp"
+json.dump(s, open(tmp, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+os.replace(tmp, p)
+print(tok)
+EOF
+)
+  c_ok "Новый Agent API ключ:"
+  echo "$tok"
+  c_warn "Обновите token на мастере для этой ноды (или на нодах, если это мастер)."
+}
+
+agent_api_key_menu() {
+  cat <<EOF
+
+  ── Agent API ключ (нода ↔ мастер) ──
+   1) Показать текущий ключ
+   2) Сгенерировать новый
+   3) Задать свой ключ
+   0) Назад
+EOF
+  read -r -p "Выбор: " ach
+  case "$ach" in
+    1) agent_token_show ;;
+    2)
+      read -r -p "Сгенерировать новый ключ? Старый перестанет работать [y/N]: " conf
+      case "$conf" in y|Y|yes|YES) agent_token_regen ;; *) c_warn "отмена" ;; esac
+      ;;
+    3) agent_token_set "" ;;
+    0|"") return ;;
+    *) c_warn "Неизвестный пункт" ;;
+  esac
+}
+
 menu() {
   cat <<EOF
 
@@ -236,6 +339,7 @@ menu() {
   16) Откатить панель на тег
   17) Откатить Xray (.bak или тег)
   18) Удалить панель
+  19) Agent API ключ (нода ↔ мастер)
    0) Выход
 EOF
   read -r -p "Выбор: " ch
@@ -272,6 +376,7 @@ print("OK" if r.get("ok") else "ERROR: " + str(r.get("error") or r))
 EOF
       ;;
     18) run_installer --uninstall; exit 0 ;;
+    19) agent_api_key_menu ;;
     0|q) exit 0 ;;
     *) c_warn "Неизвестный пункт" ;;
   esac
@@ -286,6 +391,14 @@ case "${1:-}" in
   disable-2fa) disable_2fa ;;
   reset-path) reset_base_path ;;
   backup) backup ;;
+  agent-token|api-key)
+    case "${2:-show}" in
+      show|"") agent_token_show ;;
+      regen|new|generate) agent_token_regen ;;
+      set) agent_token_set "${3:-}" ;;
+      *) echo "Использование: l2x agent-token [show|regen|set TOKEN]"; exit 1 ;;
+    esac
+    ;;
   update)
     # l2x update [--full] [TAG]
     full=0; tag=""
@@ -316,5 +429,5 @@ EOF
     ;;
   uninstall) run_installer --uninstall ;;
   "") while true; do menu; done ;;
-  *) echo "Использование: l2x [status|restart|url|reset-password|disable-2fa|reset-path|backup|update [TAG]|rollback-xray [TAG]|uninstall]" ;;
+  *) echo "Использование: l2x [status|restart|url|reset-password|disable-2fa|reset-path|backup|agent-token [show|regen|set TOKEN]|update [TAG]|rollback-xray [TAG]|uninstall]" ;;
 esac

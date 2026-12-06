@@ -78,6 +78,9 @@ def test_l2x_cli():
             fail("l2x.sh", f"missing {needle}")
     if 'systemctl restart l2xpanel &&' in text or 'systemctl restart l2xpanel xray' in text:
         fail("l2x.sh", "hardcoded restart l2xpanel — must use panel_unit")
+    for needle in ("agent_api_key_menu", "agent_token_show", "agent_token_regen", "agent-token"):
+        if needle not in text:
+            fail("l2x.sh", f"missing {needle}")
     ok("l2x.sh active unit helpers")
 
 
