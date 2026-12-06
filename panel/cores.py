@@ -729,8 +729,9 @@ def embed_node_outbound(
             continue
         if o.get("node_id") == node.get("id") or str(o.get("tag") or "") == tag:
             if preserve_flags:
-                entry["enabled"] = bool(o.get("enabled", False))
-                entry["in_sub"] = bool(o.get("in_sub", False))
+                # Keep admin toggles; default missing → off (never silently enable)
+                entry["enabled"] = bool(o.get("enabled")) if "enabled" in o else False
+                entry["in_sub"] = bool(o.get("in_sub")) if "in_sub" in o else False
             elif enabled is not None:
                 entry["enabled"] = bool(enabled)
             outs[i] = entry

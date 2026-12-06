@@ -10266,17 +10266,21 @@ async def cores_panel_action(core_id: str, tab: str, action: str, request: Reque
                     flash(request, f"Outbound «{tag or '?'}» не найден", "error")
                     return go(back)
                 if action == "toggle":
-                    o["enabled"] = not o.get("enabled", True)
+                    want = not bool(o.get("enabled"))
+                    o["enabled"] = want
                     if o.get("kind") == "node" and o.get("node_id"):
                         n = next(
                             (x for x in (store.get("nodes") or []) if x.get("id") == o.get("node_id")),
                             None,
                         )
                         if n is not None:
-                            if o["enabled"]:
+                            if want:
                                 n["as_outbound"] = True
-                            nodes_mod.upsert_node_outbound(store, n)
-                    flash(request, f"{tag}: {'вкл' if o['enabled'] else 'выкл'}", "info")
+                            nodes_mod.upsert_node_outbound(store, n, force_enabled=want)
+                    o2 = next((x for x in outs if str(x.get("tag") or "") == tag), None)
+                    if o2 is not None:
+                        o2["enabled"] = want
+                    flash(request, f"{tag}: {'вкл' if want else 'выкл'}", "info")
                 elif action == "delete":
                     # On live master, node stubs are fleet-wide — disable instead of delete.
                     # On an independent core they are embedded copies — removable.
@@ -10463,8 +10467,19 @@ async def cores_panel_action(core_id: str, tab: str, action: str, request: Reque
                 raw_fb = str(form.get("fallback") or "direct").strip()
                 b["fallback"] = "none" if raw_fb.lower() in ("none", "-", "off") else (raw_fb or "direct")
                 getlist = getattr(form, "getlist", None)
-                members = [str(x) for x in (getlist("members") if callable(getlist) else [])]
-                b["members"] = members
+                raw_members = [str(x) for x in (getlist("members") if callable(getlist) else [])]
+                # Never keep disabled outbound tags in the balancer selector
+                enabled_tags = {
+                    str(x.get("tag") or "")
+                    for x in (store.get("outbounds_custom") or [])
+                    if isinstance(x, dict) and x.get("tag") and x.get("enabled", True)
+                }
+                members = [t for t in raw_members if t in enabled_tags]
+                # [] = auto pool of currently enabled customs (same as /balancers)
+                if not members or set(members) == enabled_tags:
+                    b["members"] = []
+                else:
+                    b["members"] = members
                 if key == "least_load":
                     b["expected"] = max(1, _int(form.get("expected"), 1))
                     b["max_rtt"] = str(form.get("max_rtt") or "1s")

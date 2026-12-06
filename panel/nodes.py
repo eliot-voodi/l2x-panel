@@ -1920,11 +1920,12 @@ def classify_node_egress(node: dict | None) -> str:
     return "bridge"
 
 
-def upsert_node_outbound(store: dict, node: dict) -> None:
+def upsert_node_outbound(store: dict, node: dict, *, force_enabled: bool | None = None) -> None:
     """Sync node → outbounds_custom for every enabled node.
 
     New entries are created **disabled** (and ``in_sub=False``); manual toggle
     enables them. Sync refreshes config/remark but preserves ``enabled`` / ``in_sub``.
+    ``force_enabled`` overrides the preserved flag (core/outbounds power toggle).
     ``as_outbound`` still gates live tunnel/bridge plumbing; enabling an outbound
     in the UI should set ``as_outbound`` (see core/outbounds toggle).
     """
@@ -1943,7 +1944,10 @@ def upsert_node_outbound(store: dict, node: dict) -> None:
     # Live reverse/tunnel/bridge setup only when node is marked as outbound or already enabled
     plumbing = bool(node.get("as_outbound")) or bool(existing and existing.get("enabled"))
     title = node_user_title(node)
-    prev_enabled = bool(existing.get("enabled")) if existing else False
+    if force_enabled is not None:
+        prev_enabled = bool(force_enabled)
+    else:
+        prev_enabled = bool(existing.get("enabled")) if existing else False
     prev_in_sub = bool(existing.get("in_sub")) if existing else False
     keep_test = existing.get("last_test") if existing else None
 

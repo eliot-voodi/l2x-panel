@@ -54,10 +54,16 @@
       {% for o in custom %}<option value="{{ o.tag }}" {% if b.fallback == o.tag %}selected{% endif %}>{{ outbound_label(store, o.tag) }}</option>{% endfor %}
     </select>
     <div class="hint">none → <code>fallbackTag=block</code> (blackhole). Без fallbackTag Xray при мёртвом пуле уходит в default outbound (= direct).</div>
-    <label class="f">Участники (пусто / всё = авто: включённые custom/node)</label>
+    <label class="f">Участники (пусто / всё = авто: только включённые)</label>
+    <div class="hint">Выключенные outbounds в selector не попадают.</div>
     <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:.1rem .5rem">
       {% for o in custom %}
-        <label class="check small"><input type="checkbox" name="members" value="{{ o.tag }}" {% if not b.members or o.tag in b.members %}checked{% endif %}>{{ outbound_label(store, o.tag) }}</label>
+        {% set en = o.enabled is not defined or o.enabled %}
+        <label class="check small" {% if not en %}style="opacity:.45"{% endif %}>
+          <input type="checkbox" name="members" value="{{ o.tag }}"
+            {% if not en %}disabled{% elif b.members and o.tag in b.members %}checked{% elif not b.members and en %}checked{% endif %}>
+          {{ outbound_label(store, o.tag) }}{% if not en %} <span class="dim">(выкл)</span>{% endif %}
+        </label>
       {% endfor %}
     </div>
     <div class="actions mt"><button class="btn">{{ t('Сохранить') }}</button></div>

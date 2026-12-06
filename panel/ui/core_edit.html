@@ -671,13 +671,23 @@
         {% endfor %}
       </select>
       <label class="f">Участники</label>
+      <div class="hint">Только <b>включённые</b> outbounds. Выключенные теги в балансировщик не попадают.</div>
       <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:.1rem .5rem">
+        {% set ns = namespace(any_en=false) %}
         {% for o in preview_outbounds %}
-          <label class="check small"><input type="checkbox" name="members" value="{{ o.tag }}"
-            {% if not b.members or o.tag in b.members %}checked{% endif %}>{{ o.tag }}</label>
+          {% set en = o.enabled is not defined or o.enabled %}
+          {% if en %}{% set ns.any_en = true %}{% endif %}
+          <label class="check small" {% if not en %}style="opacity:.45"{% endif %}>
+            <input type="checkbox" name="members" value="{{ o.tag }}"
+              {% if not en %}disabled{% elif b.members and o.tag in b.members %}checked{% elif not b.members and en %}checked{% endif %}>
+            {{ o.tag }}{% if not en %} <span class="dim">(выкл)</span>{% endif %}
+          </label>
         {% else %}
           <span class="dim small">Нет custom outbounds</span>
         {% endfor %}
+        {% if preview_outbounds and not ns.any_en %}
+          <span class="dim small">Нет включённых outbounds — сначала включите на вкладке Исходящие</span>
+        {% endif %}
       </div>
       <div class="actions mt"><button class="btn">Сохранить</button></div>
     </form>
