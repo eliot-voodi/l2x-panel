@@ -2044,10 +2044,63 @@ def sync_all_node_outbounds(store: dict) -> None:
             upsert_node_outbound(store, n)
     # drop stale node_* outbounds whose node was deleted
     ids = {n.get("id") for n in store.get("nodes") or []}
-    store["outbounds_custom"] = [
+    keep = [
         o for o in (store.get("outbounds_custom") or [])
         if o.get("kind") != "node" or o.get("node_id") in ids
     ]
+    # In-place replace — never rebind store["outbounds_custom"].
+    # mutate(edit_core_id=…) aliases this key to the core's list; a rebinding would
+    # make toggles write to a detached copy that is discarded on mutate exit.
+    customs = store.get("outbounds_custom")
+    if isinstance(customs, list):
+        customs[:] = keep
+    else:
+        store["outbounds_custom"] = keep
+
+
+def outbound_enable_error(o: dict | None) -> str | None:
+    """If outbound cannot be turned on, return a short Russian error; else None."""
+    if not isinstance(o, dict):
+        return "Outbound повреждён"
+    tag = str(o.get("tag") or "?").strip() or "?"
+    # Reverse portals dial via Xray reverse — empty config is OK
+    if o.get("reverse") or o.get("kind") == "reverse":
+        return None
+    cfg = o.get("config") if isinstance(o.get("config"), dict) else {}
+    if not cfg:
+        return (
+            f"{tag}: нет dial-конфига (нода без domain/bridge или не синхронизирована). "
+            "Сначала Sync / проверьте domain ноды."
+        )
+    proto = str(cfg.get("protocol") or "").strip().lower()
+    if not proto:
+        return f"{tag}: в конфиге нет protocol"
+    settings = cfg.get("settings") if isinstance(cfg.get("settings"), dict) else {}
+    if proto in ("vless", "vmess"):
+        vnext = settings.get("vnext")
+        if not isinstance(vnext, list) or not vnext:
+            return f"{tag}: {proto} — пустой vnext (нет адреса сервера)"
+        first = vnext[0] if isinstance(vnext[0], dict) else {}
+        if not str(first.get("address") or "").strip():
+            return f"{tag}: {proto} — пустой address в vnext"
+    elif proto in ("trojan", "shadowsocks", "socks", "http"):
+        servers = settings.get("servers")
+        if not isinstance(servers, list) or not servers:
+            return f"{tag}: {proto} — пустой servers"
+        first = servers[0] if isinstance(servers[0], dict) else {}
+        if not str(first.get("address") or first.get("addr") or "").strip():
+            return f"{tag}: {proto} — пустой address в servers"
+    elif proto == "wireguard":
+        peers = settings.get("peers")
+        if not isinstance(peers, list) or not peers:
+            return f"{tag}: wireguard — нет peers"
+    stream = cfg.get("streamSettings") if isinstance(cfg.get("streamSettings"), dict) else {}
+    security = str(stream.get("security") or "").lower()
+    if security == "reality":
+        rs = stream.get("realitySettings") if isinstance(stream.get("realitySettings"), dict) else {}
+        if not str(rs.get("publicKey") or rs.get("password") or "").strip():
+            return f"{tag}: Reality — нет publicKey"
+    return None
 
 
 def node_inbound_inventory(store: dict, *, core_id: str | None = None) -> list[dict]:
@@ -2227,14 +2280,19 @@ def remove_node_from_store(store: dict, node_id: str) -> dict | None:
     tag = node_outbound_tag(node)
     nodes[:] = [n for n in nodes if n.get("id") != node_id]
 
-    # Drop this node's outbound stub(s)
-    store["outbounds_custom"] = [
-        o for o in (store.get("outbounds_custom") or [])
+    # Drop this node's outbound stub(s) — in-place (core-slice alias safe)
+    customs = store.get("outbounds_custom")
+    keep = [
+        o for o in (customs or [])
         if not (
             (o.get("kind") == "node" and o.get("node_id") == node_id)
             or str(o.get("tag") or "") == tag
         )
     ]
+    if isinstance(customs, list):
+        customs[:] = keep
+    else:
+        store["outbounds_custom"] = keep
     sync_all_node_outbounds(store)
 
     # Balancer members

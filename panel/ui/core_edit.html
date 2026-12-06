@@ -470,7 +470,7 @@
               {% if o.in_sub %}<span class="badge ok">sub</span>{% endif %}
               {% if o.kind == 'node' %}<span class="badge">нода</span>{% endif %}
             </td>
-            <td>{% if o.enabled is not defined or o.enabled %}<span class="badge ok">on</span>{% else %}<span class="badge">off</span>{% endif %}</td>
+            <td>{% if o.enabled %}<span class="badge ok">on</span>{% else %}<span class="badge">off</span>{% endif %}</td>
             <td>
               <div class="actions" style="justify-content:flex-end">
                 <button type="button" class="btn ghost icon js-ob-cfg" title="Полный конфиг JSON"

@@ -1460,6 +1460,28 @@ def go(path: str) -> RedirectResponse:
     return RedirectResponse(base_path() + path, status_code=303)
 
 
+def _is_ajax(request: Request) -> bool:
+    """True for fetch()/XHR that prefers a JSON result over 303+reload."""
+    xhr = (request.headers.get("x-requested-with") or "").lower()
+    if xhr in ("fetch", "xmlhttprequest"):
+        return True
+    accept = (request.headers.get("accept") or "").lower()
+    return "application/json" in accept and "text/html" not in accept
+
+
+def _flash_go(request: Request, path: str, message: str, level: str = "info"):
+    """Flash+redirect, or JSON for AJAX toggles (flash survives; toast in-page)."""
+    if _is_ajax(request):
+        return JSONResponse({
+            "ok": level != "error",
+            "message": message,
+            "level": level,
+            "redirect": path,
+        })
+    flash(request, message, level)
+    return go(path)
+
+
 def _user(request: Request):
     return request.session.get("user")
 
@@ -6642,16 +6664,40 @@ def outbound_action(tag: str, action: str, request: Request):
             if not o:
                 clone_error = "Outbound не найден"
             elif action == "toggle":
-                o["enabled"] = not o.get("enabled", True)
-                if o.get("kind") == "node" and o.get("node_id"):
-                    n = next(
-                        (x for x in (store.get("nodes") or []) if x.get("id") == o.get("node_id")),
-                        None,
-                    )
-                    if n is not None:
-                        if o["enabled"]:
-                            n["as_outbound"] = True
-                        nodes_mod.upsert_node_outbound(store, n)
+                want = not bool(o.get("enabled"))
+                if want:
+                    err = nodes_mod.outbound_enable_error(o)
+                    if err:
+                        clone_error = err
+                    else:
+                        o["enabled"] = True
+                        if o.get("kind") == "node" and o.get("node_id"):
+                            n = next(
+                                (
+                                    x for x in (store.get("nodes") or [])
+                                    if str(x.get("id") or "") == str(o.get("node_id") or "")
+                                ),
+                                None,
+                            )
+                            if n is not None:
+                                n["as_outbound"] = True
+                                nodes_mod.upsert_node_outbound(store, n, force_enabled=True)
+                        err2 = nodes_mod.outbound_enable_error(o)
+                        if err2:
+                            o["enabled"] = False
+                            clone_error = err2
+                else:
+                    o["enabled"] = False
+                    if o.get("kind") == "node" and o.get("node_id"):
+                        n = next(
+                            (
+                                x for x in (store.get("nodes") or [])
+                                if str(x.get("id") or "") == str(o.get("node_id") or "")
+                            ),
+                            None,
+                        )
+                        if n is not None:
+                            nodes_mod.upsert_node_outbound(store, n, force_enabled=False)
             elif action == "sub":
                 o["in_sub"] = not o.get("in_sub", True)
                 # Subscription flag only — Xray dial set unchanged
@@ -6677,23 +6723,24 @@ def outbound_action(tag: str, action: str, request: Request):
                 clone_error = "Неизвестное действие"
     ob_back = _core_editor_back(request, "outbounds") or "/outbounds"
     if clone_error:
-        flash(request, clone_error if action != "clone" else f"Копирование {tag}: {clone_error}", "error")
-        return go(ob_back)
+        msg = clone_error if action != "clone" else f"Копирование {tag}: {clone_error}"
+        return _flash_go(request, ob_back, msg, "error")
     if action == "reset":
-        flash(request, *_ok_msg(f"{tag}: reset", {"ok": True}))
         _tg_change(f"📤 Outbound <b>{tgbot.escape(tag)}</b>: сброс трафика")
-        return go(ob_back)
+        msg, level = _ok_msg(f"{tag}: reset", {"ok": True})
+        return _flash_go(request, ob_back, msg, level)
     if action == "clone":
         _tg_change(
             f"📤 Outbound <b>{tgbot.escape(tag)}</b>: скопирован → "
             f"<b>{tgbot.escape(new_tag)}</b> (выкл.)"
         )
-        flash(request, f"Outbound {tag} скопирован → {new_tag} (выключен, не в подписке)", "info")
-        return go(ob_back)
+        return _flash_go(
+            request, ob_back,
+            f"Outbound {tag} скопирован → {new_tag} (выключен, не в подписке)", "info",
+        )
     if action == "sub":
         _tg_change(f"📤 Outbound <b>{tgbot.escape(tag)}</b>: в подписке вкл/выкл")
-        flash(request, f"{tag}: sub", "info")
-        return go(ob_back)
+        return _flash_go(request, ob_back, f"{tag}: sub", "info")
     if need_xray:
         if _editing_core():
             xr = {"ok": True, "skipped_core_edit": True}
@@ -6707,10 +6754,10 @@ def outbound_action(tag: str, action: str, request: Request):
     if action in labels:
         _tg_change(f"📤 Outbound <b>{tgbot.escape(tag)}</b>: {labels[action]}")
     if xr.get("skipped_core_edit"):
-        flash(request, f"{tag}: {action} (в ядре)", "info")
+        msg, level = f"{tag}: {action} (в ядре)", "info"
     else:
-        flash(request, *_ok_msg(f"{tag}: {action}", xr))
-    return go(ob_back)
+        msg, level = _ok_msg(f"{tag}: {action}", xr)
+    return _flash_go(request, ob_back, msg, level)
 
 
 # ================================================================ balancers
@@ -10263,30 +10310,49 @@ async def cores_panel_action(core_id: str, tab: str, action: str, request: Reque
             if action in ("toggle", "delete", "sub"):
                 o = next((x for x in outs if str(x.get("tag") or "") == tag), None)
                 if not o:
-                    flash(request, f"Outbound «{tag or '?'}» не найден", "error")
-                    return go(back)
+                    return _flash_go(request, back, f"Outbound «{tag or '?'}» не найден", "error")
                 if action == "toggle":
+                    # Missing enabled → off (same as new mesh stubs / UI).
                     want = not bool(o.get("enabled"))
-                    o["enabled"] = want
+                    n = None
                     if o.get("kind") == "node" and o.get("node_id"):
                         n = next(
-                            (x for x in (store.get("nodes") or []) if x.get("id") == o.get("node_id")),
+                            (
+                                x for x in (store.get("nodes") or [])
+                                if str(x.get("id") or "") == str(o.get("node_id") or "")
+                            ),
                             None,
                         )
-                        if n is not None:
-                            if want:
-                                n["as_outbound"] = True
-                            nodes_mod.upsert_node_outbound(store, n, force_enabled=want)
+                    if want:
+                        err = nodes_mod.outbound_enable_error(o)
+                        if err:
+                            return _flash_go(request, back, err, "error")
+                    o["enabled"] = want
+                    if n is not None:
+                        if want:
+                            n["as_outbound"] = True
+                        nodes_mod.upsert_node_outbound(store, n, force_enabled=want)
                     o2 = next((x for x in outs if str(x.get("tag") or "") == tag), None)
                     if o2 is not None:
                         o2["enabled"] = want
+                    if want:
+                        err2 = nodes_mod.outbound_enable_error(o2 or o)
+                        if err2:
+                            o["enabled"] = False
+                            if o2 is not None:
+                                o2["enabled"] = False
+                            if n is not None:
+                                nodes_mod.upsert_node_outbound(store, n, force_enabled=False)
+                            return _flash_go(request, back, err2, "error")
                     flash(request, f"{tag}: {'вкл' if want else 'выкл'}", "info")
                 elif action == "delete":
                     # On live master, node stubs are fleet-wide — disable instead of delete.
                     # On an independent core they are embedded copies — removable.
                     if o.get("kind") == "node" and inherit:
-                        flash(request, "Outbound ноды нельзя удалить — выключите ноду", "error")
-                        return go(back)
+                        return _flash_go(
+                            request, back,
+                            "Outbound ноды нельзя удалить — выключите ноду", "error",
+                        )
                     # In-place mutate — reassignment would lose the core slice alias
                     outs[:] = [x for x in outs if str(x.get("tag") or "") != tag]
                     flash(request, f"{tag} удалён", "info")
@@ -10534,6 +10600,15 @@ async def cores_panel_action(core_id: str, tab: str, action: str, request: Reque
     # Do not block the browser on xray -test / restart (that froze login and toggles).
     if apply_live:
         ops.start_job("xray-live", lambda: _apply_xray(_load_store(), xray_only=True))
+    # fetch() + redirect:manual loses Set-Cookie flash — return JSON toast payload instead.
+    if _is_ajax(request):
+        fl = pop_flash(request) or {}
+        return JSONResponse({
+            "ok": (fl.get("level") or "info") != "error",
+            "message": fl.get("message") or "",
+            "level": fl.get("level") or "info",
+            "redirect": back,
+        })
     return go(back)
 
 

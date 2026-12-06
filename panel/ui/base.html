@@ -463,10 +463,41 @@
     if (btn) btn.disabled = true;
     var fd = new FormData(form, submitter || undefined);
     var url = action || window.location.href;
-    fetch(url, { method: 'POST', body: fd, credentials: 'same-origin', redirect: 'manual' })
+    fetch(url, {
+      method: 'POST',
+      body: fd,
+      credentials: 'same-origin',
+      redirect: 'manual',
+      headers: { 'Accept': 'application/json', 'X-Requested-With': 'fetch' }
+    })
       .then(function (r) {
         if (r.status === 403 || r.status === 401) {
           window.location.href = (window.BP || '') + '/login';
+          return null;
+        }
+        var ct = (r.headers.get('content-type') || '');
+        if (r.status === 200 && ct.indexOf('application/json') >= 0) {
+          return r.json();
+        }
+        return null;
+      })
+      .then(function (data) {
+        if (data && data.message) {
+          try {
+            var old = document.getElementById('toast');
+            if (old) old.remove();
+            var t = document.createElement('div');
+            t.id = 'toast';
+            t.className = 'toast ' + (data.level || 'info');
+            t.innerHTML = '<span></span><button class="btn ghost sm" type="button">✕</button>';
+            t.querySelector('span').textContent = data.message;
+            t.querySelector('button').onclick = function () { t.remove(); };
+            document.body.appendChild(t);
+            setTimeout(function () { if (t.parentNode) t.remove(); }, 7000);
+          } catch (e1) {}
+        }
+        if (data && data.ok === false) {
+          if (btn) btn.disabled = false;
           return;
         }
         /* Stay on current list URL — ignore Location from 303 (wrong tab / missing bp). */
