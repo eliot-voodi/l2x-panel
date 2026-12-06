@@ -194,7 +194,7 @@ MANAGE_WRITE = frozenset({
     "save_panel", "enable_agent", "node_diag", "ensure_network_perf",
     "iperf3_ensure", "iperf3_client", "iperf3_serve",
     "console_connect",
-    "doh_save", "doh_install", "doh_stop", "doh_update", "doh_pihole_link",
+    "doh_save", "doh_install", "doh_stop", "doh_update", "doh_pihole_link", "doh_import_bundle",
     "bbr_set",
 })
 # High-impact: need confirm + blocked on master by default.

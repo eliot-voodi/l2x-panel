@@ -11983,8 +11983,6 @@ def _node_push_job(
         node_snap = dict(node)
         name = node.get("name") or node_id
         prev_ok = bool(node.get("last_ok"))
-        doh_on = bool((store.get("settings") or {}).get("doh", {}).get("enabled"))
-        is_mirror = bool(node.get("mirror"))
     # Network I/O must not hold mutate()/STORE_LOCK
     push_timeout = int(timeout) if timeout is not None else 120
     # User changes → dedicated /agent/clients API (no full sync)
@@ -12010,16 +12008,11 @@ def _node_push_job(
             prev_ok=prev_ok,
         )
         return {"ok": ok, "log": log, "error": "" if ok else str(res.get("error") or ""), "warnings": []}
+    # Slim DoH bundle + docker recreate needs headroom beyond default Xray-only sync
+    if (payload.get("doh_bundle") or []) and push_timeout < 180:
+        push_timeout = 180
     res = nodes_mod.push(node_snap, payload, master_host=host, timeout=push_timeout)
     warns = list(res.get("warnings") or [])
-    # Master-side hint when DoH is on but this was a non-mirror push (settings not sent)
-    if doh_on and not is_mirror and res.get("ok") and not node_snap.get("nat"):
-        warns.append(
-            "DoH включён на master, но нода без зеркала — настройки DoH/Pi-hole в sync не передаются. "
-            "Включите «зеркало» или установите Pi-hole на ноде перед promote."
-        )
-        if not node_snap.get("last_warning"):
-            node_snap["last_warning"] = "; ".join(warns)[:600]
     # Reachability from successful sync (skip for NAT — online = recent /agent/pull)
     reach_events: list[dict] = []
     if res.get("ok") and not res.get("queued") and not node_snap.get("nat"):
@@ -13340,6 +13333,28 @@ def _manage_action(action: str, payload: dict) -> dict:
         res = doh_mod.stop_pihole()
         return {"ok": bool(res.get("ok")), "error": "" if res.get("ok") else (res.get("error") or "stop failed")}
 
+    if action == "doh_import_bundle":
+        files = body.get("files") if isinstance(body.get("files"), list) else []
+        if not files:
+            return {"ok": False, "error": "files required"}
+        try:
+            res = ops.import_doh_bundle(files, recreate=True, gravity=True)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": str(exc)}
+        try:
+            pwd = str((((_load_store().get("settings") or {}).get("doh") or {}).get("pihole_password") or "")).strip()
+            if pwd:
+                doh_mod.set_pihole_password(pwd)
+        except Exception:
+            pass
+        return {
+            "ok": True,
+            "error": "",
+            "files": int(res.get("files") or 0),
+            "pihole": res.get("pihole") or "",
+            "gravity": res.get("gravity") or "",
+        }
+
     if action == "doh_update":
         store = _load_store()
         pwd = str((store["settings"].get("doh") or {}).get("pihole_password") or "")
@@ -13675,7 +13690,7 @@ def _agent_apply_payload(payload: dict, *, hold_front_commit: bool = False) -> d
             nodes_mod.apply_promoted_settings(st, payload.get("settings"))
         if mirror and payload.get("nodes") is not None:
             st["nodes"] = list(payload["nodes"] or [])
-        # Pi-hole / DoH from master (settings + slim backup) on every sync
+        # Pi-hole / DoH settings from master (files applied after mutate — no store lock)
         if isinstance(payload.get("doh_settings"), dict):
             doh_dst = st.setdefault("settings", {}).setdefault("doh", {})
             for k, v in payload["doh_settings"].items():
@@ -13684,26 +13699,8 @@ def _agent_apply_payload(payload: dict, *, hold_front_commit: bool = False) -> d
                 if k == "pihole_password" and not str(v).strip():
                     continue
                 doh_dst[k] = v
-        if payload.get("doh_bundle"):
-            try:
-                ops.import_doh_bundle(payload.get("doh_bundle") or [], recreate=bool(
-                    ((st.get("settings") or {}).get("doh") or {}).get("enabled")
-                ))
-            except Exception:
-                pass
-            # Apply password after files land
-            try:
-                pw = str((((st.get("settings") or {}).get("doh") or {}).get("pihole_password") or "")).strip()
-                if pw:
-                    doh_mod.set_pihole_password(pw)
-            except Exception:
-                pass
         if isinstance(payload.get("hardening"), dict):
             st.setdefault("settings", {})["hardening"] = payload["hardening"]
-            try:
-                hardening_mod.apply_fail2ban(st)
-            except Exception:
-                pass
         ns = st.setdefault("settings", {}).setdefault("nodes", {})
         if not ns.get("agent_manual_off"):
             ns["agent_enabled"] = True
@@ -13748,6 +13745,47 @@ def _agent_apply_payload(payload: dict, *, hold_front_commit: bool = False) -> d
             elif rb is None or payload.get("nat") is False:
                 ns.pop("reverse_bridge", None)
                 ns.pop("nat", None)
+    # DoH/Pi-hole files outside mutate — compose recreate can take ~1–2 min;
+    # gravity rebuild runs in a daemon thread so /agent/apply can return in time.
+    if payload.get("doh_bundle"):
+        try:
+            # Always recreate when files arrive — enabled=False used to skip recreate
+            # and left the live Pi-hole container on stale toml/lists.
+            doh_imp = ops.import_doh_bundle(
+                payload.get("doh_bundle") or [],
+                recreate=True,
+                gravity=False,
+            )
+            grav_note = "skipped"
+            if int(doh_imp.get("files") or 0) > 0:
+
+                def _gravity_bg() -> None:
+                    try:
+                        time.sleep(2)
+                        ops._pihole_rebuild_gravity()
+                    except Exception:
+                        pass
+
+                threading.Thread(target=_gravity_bg, name="pihole-gravity", daemon=True).start()
+                grav_note = "started"
+            payload["_doh_sync_note"] = (
+                f"DoH/Pi-hole sync: {int(doh_imp.get('files') or 0)} files, "
+                f"container={doh_imp.get('pihole') or '?'}, "
+                f"gravity={grav_note}"
+            )
+        except Exception as exc:  # noqa: BLE001
+            payload["_doh_sync_note"] = f"DoH/Pi-hole sync error: {exc}"
+        try:
+            pw = str((((_load_store().get("settings") or {}).get("doh") or {}).get("pihole_password") or "")).strip()
+            if pw:
+                doh_mod.set_pihole_password(pw)
+        except Exception:
+            pass
+    if isinstance(payload.get("hardening"), dict):
+        try:
+            hardening_mod.apply_fail2ban(_load_store())
+        except Exception:
+            pass
     tunnel_agent_res = None
     if "tunnel_agent" in payload:
         tac = payload.get("tunnel_agent")
@@ -13769,6 +13807,9 @@ def _agent_apply_payload(payload: dict, *, hold_front_commit: bool = False) -> d
     except Exception:
         pass
     warnings: list[str] = []
+    note = str(payload.get("_doh_sync_note") or "").strip()
+    if note:
+        warnings.append(note)
     try:
         doh_cfg = (_load_store().get("settings") or {}).get("doh") or {}
         if doh_cfg.get("enabled"):
@@ -13779,6 +13820,9 @@ def _agent_apply_payload(payload: dict, *, hold_front_commit: bool = False) -> d
                     f"{ready.get('reason') or 'не установлен'}. "
                     "Установите Pi-hole на этой ноде (DoH / Pi-hole → Установить), иначе DNS-over-HTTPS здесь не заработает."
                 )
+        elif payload.get("doh_bundle") and not note:
+            # Bundle applied but DoH flag off on master — still OK if Pi-hole runs for local DNS
+            warnings.append("DoH на мастере выключен — на ноду ушли файлы Pi-hole; флаг DoH=выкл")
     except Exception:
         pass
     out = {"ok": bool(res.get("ok")), "error": err, "mirror": mirror, "warnings": warnings}

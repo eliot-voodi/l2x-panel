@@ -1729,20 +1729,14 @@ def export_doh_bundle(
 ) -> list[dict]:
     """DoH/Pi-hole files for promote/sync (compose, .env, etc-pihole, dnsmasq).
 
-    ``slim=True`` skips gravity / FTL databases (regular agent sync) — settings & lists only.
+    ``slim=True`` (regular Sync): skip regenerable gravity/list caches (100MB+).
+    Ships pihole.toml / custom.list / compose — agent recreates container + ``pihole -g``.
     """
     import base64
     root = doh_dir()
     out: list[dict] = []
     if not root.is_dir():
         return out
-    skip_suffix = (
-        ".db", ".db-journal", ".db-wal", ".db-shm",
-        ".log", ".tmp", ".bak",
-    ) if slim else ()
-    skip_names = {
-        "gravity.db", "gravity_old.db", "pihole-FTL.db", "macvendor.db",
-    } if slim else set()
     total = 0
     for p in sorted(root.rglob("*")):
         if not p.is_file():
@@ -1750,8 +1744,7 @@ def export_doh_bundle(
         rel = p.relative_to(root).as_posix()
         if not _safe_zip_name(rel):
             continue
-        name = p.name.lower()
-        if slim and (name in skip_names or any(name.endswith(suf) for suf in skip_suffix)):
+        if slim and _skip_doh_heavy(rel, p.name):
             continue
         try:
             sz = p.stat().st_size
@@ -1769,7 +1762,29 @@ def export_doh_bundle(
     return out
 
 
-def import_doh_bundle(items: list | None, *, recreate: bool = True) -> dict:
+def _pihole_container_running() -> bool:
+    st = _run(["docker", "inspect", "-f", "{{.State.Running}}", "l2x-pihole"], timeout=15)
+    return bool(st.get("ok") and "true" in (st.get("stdout") or "").lower())
+
+
+def _pihole_rebuild_gravity() -> dict:
+    """Refresh blocklists from adlists in pihole.toml (no need to ship gravity.db)."""
+    if not _pihole_container_running():
+        return {"ok": False, "error": "pihole not running"}
+    # Pi-hole v5/v6: ``pihole -g`` rebuilds gravity from configured lists
+    for args in (
+        ["docker", "exec", "-u", "0", "l2x-pihole", "pihole", "-g"],
+        ["docker", "exec", "l2x-pihole", "pihole", "-g"],
+    ):
+        r = _run(args, timeout=600)
+        if r.get("ok"):
+            return {"ok": True, "log": (r.get("stdout") or "")[-400:]}
+        last = r
+    return {"ok": False, "error": (last.get("stderr") or last.get("stdout") or "gravity failed")[:300]}
+
+
+def import_doh_bundle(items: list | None, *, recreate: bool = True, gravity: bool = True) -> dict:
+    """Write DoH/Pi-hole files; recreate container when needed; optionally rebuild gravity."""
     import base64
     root = doh_dir()
     n = 0
@@ -1792,16 +1807,32 @@ def import_doh_bundle(items: list | None, *, recreate: bool = True) -> dict:
         except OSError:
             pass
         n += 1
-    if recreate and n and (root / "docker-compose.yml").is_file():
+    out: dict = {"ok": True, "files": n, "pihole": "skipped", "gravity": "skipped"}
+    if not n:
+        return out
+    # Recreate whenever compose exists — otherwise live container keeps old toml/lists.
+    # Also recreate if Pi-hole is already running (settings must hot-apply).
+    want_recreate = bool(recreate) or _pihole_container_running()
+    if want_recreate and (root / "docker-compose.yml").is_file():
+        recreated = False
         for base in (
             ["docker", "compose", "-f", str(root / "docker-compose.yml")],
             ["docker-compose", "-f", str(root / "docker-compose.yml")],
         ):
             up = _run([*base, "up", "-d", "--force-recreate"], timeout=180, cwd=str(root))
             if up.get("ok"):
-                return {"ok": True, "files": n, "pihole": "recreated"}
-        return {"ok": True, "files": n, "pihole": "files_only"}
-    return {"ok": True, "files": n}
+                out["pihole"] = "recreated"
+                recreated = True
+                break
+        if not recreated:
+            out["pihole"] = "files_only"
+            out["pihole_error"] = "compose up failed"
+    if gravity and n and _pihole_container_running():
+        # Give FTL a moment after recreate
+        time.sleep(2)
+        g = _pihole_rebuild_gravity()
+        out["gravity"] = "ok" if g.get("ok") else f"fail:{g.get('error') or '?'}"
+    return out
 
 
 # ---------------------------------------------------------------- WARP / NordVPN
