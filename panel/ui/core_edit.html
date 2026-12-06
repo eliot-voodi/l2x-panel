@@ -251,12 +251,11 @@
     {% set meta = preset_meta[key] %}
     {% set f = pp[key] if pp[key] is mapping else {} %}
     {% set on = key in pp_en %}
-    <details class="preset-fold"{% if on %} open{% endif %}>
+    <details class="preset-fold">
       <summary>
         <span style="display:flex;align-items:center;flex-wrap:wrap;gap:.35rem;min-width:0">
           <label class="check" style="font-weight:600" onclick="event.stopPropagation()">
-            <input type="checkbox" name="preset_enabled" value="{{ key }}" {% if on %}checked{% endif %}
-                   onchange="var d=this.closest('details'); if(d) d.open=this.checked">
+            <input type="checkbox" name="preset_enabled" value="{{ key }}" {% if on %}checked{% endif %}>
             {{ meta.title }}
           </label>
           <span class="badge">{{ meta.front }}{% if f.direct %}→direct{% endif %}</span>
@@ -1423,8 +1422,6 @@ function openCoreRouteEdit(r) {
           (d.results || []).forEach(function (x) {
             var el = document.getElementById('preset-st-' + x.key);
             if (!el) return;
-            var fold = el.closest('details');
-            if (fold) fold.open = true;
             if (x.ok) {
               el.className = 'preset-st ok';
               el.textContent = '✓ TCP ' + x.tcp_ms + ' мс · TLS ' + x.tls_ms + ' мс'
