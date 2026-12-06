@@ -84,6 +84,28 @@ def clear(client: dict) -> int:
     return n
 
 
+def remove_fp(client: dict, fp: str) -> bool:
+    """Remove one device by short ``fp`` (or hash prefix). Returns True if removed."""
+    ensure(client)
+    want = str(fp or "").strip().lower()
+    if not want:
+        return False
+    kept: list[dict] = []
+    removed = False
+    for d in client.get("hwids") or []:
+        if not isinstance(d, dict):
+            continue
+        cur_fp = str(d.get("fp") or (d.get("hash") or "")[:12] or "").strip().lower()
+        cur_hash = str(d.get("hash") or "").strip().lower()
+        if not removed and want and (cur_fp == want or cur_hash.startswith(want) or cur_fp.startswith(want)):
+            removed = True
+            continue
+        kept.append(d)
+    if removed:
+        client["hwids"] = kept
+    return removed
+
+
 def status(client: dict) -> dict:
     ensure(client)
     limit = int(client.get("limit_hwid") or 0)

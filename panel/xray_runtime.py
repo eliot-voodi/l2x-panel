@@ -1960,8 +1960,54 @@ def get_group(store: dict, group_id: str | None) -> dict | None:
     return None
 
 
+def client_group_ids(client: dict) -> list[str]:
+    """Normalized list of group ids (``group_ids`` + legacy ``group_id``)."""
+    ensure_client(client)
+    ids: list[str] = []
+    raw = client.get("group_ids")
+    if isinstance(raw, list):
+        for x in raw:
+            gid = str(x or "").strip()
+            if gid and gid not in ids:
+                ids.append(gid)
+    elif isinstance(raw, (str, int)) and str(raw).strip():
+        ids.append(str(raw).strip())
+    primary = str(client.get("group_id") or "").strip()
+    if primary and primary not in ids:
+        ids.insert(0, primary)
+    client["group_ids"] = ids
+    client["group_id"] = ids[0] if ids else ""
+    return ids
+
+
+def set_client_group_ids(client: dict, group_ids) -> list[str]:
+    """Replace client groups; keeps ``group_id`` = first for backward compatibility."""
+    ensure_client(client)
+    ids: list[str] = []
+    if isinstance(group_ids, (str, int)):
+        group_ids = [group_ids]
+    for x in (group_ids or []):
+        gid = str(x or "").strip()
+        if gid and gid not in ids:
+            ids.append(gid)
+    client["group_ids"] = ids
+    client["group_id"] = ids[0] if ids else ""
+    return ids
+
+
+def client_groups(store: dict, client: dict) -> list[dict]:
+    out: list[dict] = []
+    for gid in client_group_ids(client):
+        g = get_group(store, gid)
+        if g is not None:
+            out.append(g)
+    return out
+
+
 def client_group(store: dict, client: dict) -> dict | None:
-    return get_group(store, client.get("group_id"))
+    """Primary (first) group — legacy single-group callers."""
+    groups = client_groups(store, client)
+    return groups[0] if groups else None
 
 
 # Client outbound "none" = no main link; allowed_tags ["none"] = no extra connections.
@@ -1985,51 +2031,76 @@ def _merge_tag_lists(base: list[str], extra: list[str]) -> list[str]:
 def client_effective_allowed_tags(store: dict, client: dict) -> list[str]:
     """Outbound tags allowed in subscription. Empty list = all.
 
-    With a group: group list is the base; personal tags may add extras.
-    Without a group: personal list only.
+    With groups: union of group lists is the base; personal tags may add extras.
+    Without groups: personal list only. Any group in ``all`` mode → all tags.
     """
     personal = list(client.get("allowed_tags") or [])
-    g = client_group(store, client)
-    if g is not None:
-        return _merge_tag_lists(list(g.get("allowed_tags") or []), personal)
-    return personal
+    groups = client_groups(store, client)
+    if not groups:
+        return personal
+    base: list[str] = []
+    for g in groups:
+        if list_mode(g, list_key="allowed_tags", mode_key="select_mode") == "all":
+            return []
+        for tag in (g.get("allowed_tags") or []):
+            t = str(tag or "").strip()
+            if t and t not in base:
+                base.append(t)
+    return _merge_tag_lists(base, personal)
 
 
 def client_effective_inbounds(store: dict, client: dict) -> list[str]:
     """Inbound tags for the client. Empty list = all capable — except empty select-group.
 
-    With a group: cores (→ inbound tags) are the base; personal inbounds may add extras.
-    Group with ``core_mode=select`` and no cores yet → no inbounds (admin assigns cores later).
+    With groups: union of group inbound tags; personal inbounds may add extras.
     """
     personal = list(client.get("inbounds") or [])
-    g = client_group(store, client)
-    if g is not None:
-        base = group_inbound_tags(store, g)
+    groups = client_groups(store, client)
+    if not groups:
+        return personal
+    base: list[str] = []
+    empty_select_only = True
+    for g in groups:
+        tags = group_inbound_tags(store, g)
         if (
-            not base
+            not tags
             and list_mode(g, list_key="cores", mode_key="core_mode") == "select"
             and not (g.get("cores") or [])
         ):
-            # Empty select-group: only personal extras (usually none)
-            return list(personal)
-        return _merge_tag_lists(base, personal)
-    return personal
+            continue
+        empty_select_only = False
+        for t in tags:
+            ts = str(t or "").strip()
+            if ts and ts not in base:
+                base.append(ts)
+        # core/inbound mode all → all inbounds
+        if list_mode(g, list_key="cores", mode_key="core_mode") == "all" and list_mode(g, list_key="inbounds", mode_key="ib_mode") == "all":
+            return []
+    if empty_select_only and not base:
+        return list(personal)
+    return _merge_tag_lists(base, personal)
 
 
 def client_inbounds(store: dict, client: dict) -> list[dict]:
     """Inbounds that appear in this client's subscription / identities.
 
-    When the group selects **cores**, pull every inbound from those cores directly
-    (same tag on Finland + Germany + Polsha → three entries). Tag-only filtering
-    is kept for personal lists and legacy groups.
+    When any group selects **cores**, pull every inbound from those cores directly
+    (same tag on Finland + Germany + Polsha → three entries). Multiple groups union
+    their cores. Tag-only filtering is kept for personal lists and legacy groups.
     """
-    g = client_group(store, client)
+    groups = client_groups(store, client)
     personal = [str(t).strip() for t in (client.get("inbounds") or []) if str(t).strip()]
-    if (
-        g is not None
-        and list_mode(g, list_key="cores", mode_key="core_mode") == "select"
-    ):
-        cores = [str(x).strip() for x in (g.get("cores") or []) if str(x).strip()]
+    select_groups = [
+        g for g in groups
+        if list_mode(g, list_key="cores", mode_key="core_mode") == "select"
+    ]
+    if select_groups:
+        cores: list[str] = []
+        for g in select_groups:
+            for x in (g.get("cores") or []):
+                cid = str(x or "").strip()
+                if cid and cid not in cores:
+                    cores.append(cid)
         if not cores and not personal:
             return []
         out = _inbounds_for_core_ids(store, cores) if cores else []
@@ -2059,9 +2130,8 @@ def client_inbounds(store: dict, client: dict) -> list[dict]:
 
 
 def client_default_outbound(store: dict, client: dict) -> str:
-    """Main subscription link. Group (if any) always owns this; else personal."""
-    g = client_group(store, client)
-    if g is not None:
+    """Main subscription link. First group with outbound wins; else personal."""
+    for g in client_groups(store, client):
         ob = str(g.get("outbound") or "").strip()
         if ob:
             return ob
@@ -2140,6 +2210,19 @@ def ensure_client(client: dict) -> dict:
     client.setdefault("tg_fio", "")
     client.setdefault("allowed_tags", [])
     client.setdefault("group_id", "")
+    # Sync group_ids ↔ group_id (no recurse into client_group_ids)
+    ids: list[str] = []
+    raw_gids = client.get("group_ids")
+    if isinstance(raw_gids, list):
+        for x in raw_gids:
+            gid = str(x or "").strip()
+            if gid and gid not in ids:
+                ids.append(gid)
+    primary = str(client.get("group_id") or "").strip()
+    if primary and primary not in ids:
+        ids.insert(0, primary)
+    client["group_ids"] = ids
+    client["group_id"] = ids[0] if ids else ""
     if client.get("ib_mode") not in ("all", "select"):
         client["ib_mode"] = "select" if client.get("inbounds") else "all"
     if client.get("select_mode") not in ("all", "select"):

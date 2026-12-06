@@ -137,6 +137,8 @@ _API_SCOPE_RULES: list[tuple[tuple[str, ...], str]] = [
     (("inbounds",), "inbounds"),
     (("outbounds",), "read"),
     (("server",), "read"),
+    (("nodes",), "read"),
+    (("hosts",), "read"),
 ]
 
 

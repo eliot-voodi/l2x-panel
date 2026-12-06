@@ -5,13 +5,14 @@
 {% block content %}
 <div class="card">
   <h3>Аутентификация</h3>
-  <div class="small">Заголовок <code>Authorization: Bearer l2x_…</code> или <code>X-API-Key: l2x_…</code> (также работает сессия панели). База: <code>http://{{ public_host }}/panel/api/</code> — не зависит от секретного пути панели.</div>
+  <div class="small">Обязателен заголовок <code>Authorization: Bearer l2x_…</code> или <code>X-API-Key: l2x_…</code> (сессия панели <b>не</b> принимается). Без токена — <code>401</code>.</div>
+  <div class="small mt">База: <code>https://{{ public_host }}/panel/api/</code> (без секретного пути панели).</div>
   <div class="small mt">Ответ: <code>{"success": true, "msg": "", "obj": …}</code>; ошибка — <code>{"success": false, "msg": "…"}</code> с кодом 4xx.</div>
-<pre class="mt">curl -s -H "Authorization: Bearer $TOKEN" http://{{ public_host }}/panel/api/clients/list
+<pre class="mt">curl -s -H "Authorization: Bearer $TOKEN" https://{{ public_host }}/panel/api/clients/list
 
 curl -s -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
-  -d '{"email":"alice","limit_gb":50,"expire_at":"2026-12-31","outbound":"lb_least_ping","limit_ip":2}' \
-  http://{{ public_host }}/panel/api/clients/add</pre>
+  -d '{"email":"alice","limit_gb":50,"expire_at":"2026-12-31","group_ids":["g_xxx"]}' \
+  https://{{ public_host }}/panel/api/clients/add</pre>
 </div>
 <div class="card" style="padding:0">
   <table>
@@ -22,17 +23,24 @@ curl -s -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/
       ('GET', 'inbounds/list', 'Все inbounds с трафиком'),
       ('GET', 'inbounds/get/{id}', 'Один inbound'),
       ('GET', 'inbounds/onlines', 'Онлайн-клиенты: {email: [ip, …]}'),
-      ('GET', 'clients/list', 'Все клиенты (статус, трафик, лимиты, ссылка подписки)'),
+      ('GET', 'clients/list', 'Все клиенты (статус, трафик, лимиты, group_ids, ссылка подписки)'),
       ('GET', 'clients/get/{email}', 'Один клиент'),
-      ('POST', 'clients/add', 'Создать: email (обязательно), uuid, outbound, enabled, limit_gb, daily_limit_gb, expire_at, limit_ip, limit_hwid, comment, tg_id, inbounds[], reset_period, renew_on_reset, on_expire, on_quota, start_on_first_use, duration_days, allowed_tags[], outbound_limits{tag: gb}, daily_outbound_limits{tag: gb}, sub_enabled'),
-      ('POST', 'clients/bulkAdd', 'Пакетно создать: count, prefix (loadtest), start, плюс те же поля что у add — один apply'),
-      ('POST', 'clients/bulkDelete', 'Пакетно удалить по prefix (один apply)'),
-      ('POST', 'clients/update/{email}', 'Изменить любые из полей выше'),
+      ('POST', 'clients/add', 'Создать: email, uuid, outbound, limits…, group_id или group_ids[]'),
+      ('POST', 'clients/bulkAdd', 'Пакетно создать: count, prefix, start + поля add'),
+      ('POST', 'clients/bulkDelete', 'Пакетно удалить по prefix'),
+      ('POST', 'clients/update/{email}', 'Изменить поля (в т.ч. group_ids[])'),
+      ('POST', 'clients/regen_sub/{email}', 'Новый sub_token без сброса трафика/UUID/HWID'),
       ('POST|DELETE', 'clients/delete/{email}', 'Удалить клиента'),
       ('POST', 'clients/reset/{email}', 'Сбросить трафик клиента'),
       ('POST', 'clients/resetAll', 'Сбросить трафик всех'),
       ('GET', 'clients/{email}/hwids', 'HWID-устройства клиента'),
-      ('DELETE', 'clients/{email}/hwids', 'Сбросить HWID-устройства клиента'),
+      ('DELETE', 'clients/{email}/hwids', 'Сбросить все HWID'),
+      ('DELETE', 'clients/{email}/hwids/{fp}', 'Удалить один HWID по fp'),
+      ('GET', 'nodes', 'Список нод (online, версии, core_id, domain…)'),
+      ('GET', 'nodes/list', 'То же, что nodes'),
+      ('GET', 'nodes/onlines', 'Ноды + онлайн-клиенты по ноде'),
+      ('GET', 'nodes/{id}', 'Одна нода (id / name / domain)'),
+      ('GET', 'hosts', 'Хосты: мастер + домены нод'),
       ('GET', 'outbounds/list', 'Теги outbounds и их трафик'),
       ('POST', 'xray/restart', 'Перезапустить Xray'),
       ('GET', 'xray/config', 'Итоговый config.json'),

@@ -1049,8 +1049,8 @@ class LoadShedMiddleware:
 class BasePathMiddleware:
     """Serve the panel under a secret prefix; public sub/API paths stay reachable."""
 
-    # /panel/api/ is intentionally NOT public — only reachable under secret base_path
-    PUBLIC = ("/sub/", "/api/sub/", "/health", "/static/")
+    # /panel/api/ is public path (no secret base_path) but always requires API token.
+    PUBLIC = ("/sub/", "/api/sub/", "/panel/api/", "/health", "/static/")
 
     def __init__(self, inner):
         self.inner = inner
@@ -8626,6 +8626,18 @@ def settings_totp(action: str, request: Request, code: str = Form("")):
     return go("/settings?tab=security")
 
 
+def _api_token_scopes_from_form(form) -> list[str]:
+    scopes = []
+    for key, _label in sec.API_SCOPE_CHOICES:
+        if form.get(f"scope_{key}") == "1":
+            scopes.append(key)
+    if not scopes:
+        scopes = ["read", "clients"]
+    if "admin" in scopes:
+        scopes = ["admin"]
+    return scopes
+
+
 @app.post("/settings/api-token/{action}")
 async def settings_api_token(action: str, request: Request):
     if redir := _require(request):
@@ -8634,16 +8646,12 @@ async def settings_api_token(action: str, request: Request):
     name = str(form.get("name") or "")
     token_id = str(form.get("token_id") or "")
     with mutate() as store:
-        tokens = store["settings"]["api_tokens"]
+        tokens = store["settings"].setdefault("api_tokens", [])
+        if not isinstance(tokens, list):
+            tokens = []
+            store["settings"]["api_tokens"] = tokens
         if action == "create":
-            scopes = []
-            for key, _label in sec.API_SCOPE_CHOICES:
-                if form.get(f"scope_{key}") == "1":
-                    scopes.append(key)
-            if not scopes:
-                scopes = ["read", "clients"]
-            if "admin" in scopes:
-                scopes = ["admin"]
+            scopes = _api_token_scopes_from_form(form)
             raw = "l2x_" + secrets.token_urlsafe(32)
             tokens.append({
                 "id": secrets.token_hex(4), "name": name.strip() or "token",
@@ -8652,8 +8660,36 @@ async def settings_api_token(action: str, request: Request):
                 "scopes": scopes,
             })
             request.session["new_api_token"] = raw
+            flash(request, "API-токен создан — скопируйте сейчас", "info")
+        elif action == "update":
+            row = next((x for x in tokens if str(x.get("id") or "") == token_id), None)
+            if not row:
+                flash(request, "Токен не найден", "error")
+            else:
+                if name.strip():
+                    row["name"] = name.strip()
+                row["scopes"] = _api_token_scopes_from_form(form)
+                flash(request, f"Токен «{row.get('name')}» обновлён", "info")
+        elif action == "regen":
+            row = next((x for x in tokens if str(x.get("id") or "") == token_id), None)
+            if not row:
+                flash(request, "Токен не найден", "error")
+            else:
+                raw = "l2x_" + secrets.token_urlsafe(32)
+                row["hash"] = _hash_token(raw)
+                row["last4"] = raw[-4:]
+                row["created"] = xray.now_utc().isoformat()
+                if name.strip():
+                    row["name"] = name.strip()
+                if any(form.get(f"scope_{k}") == "1" for k, _ in sec.API_SCOPE_CHOICES):
+                    row["scopes"] = _api_token_scopes_from_form(form)
+                request.session["new_api_token"] = raw
+                flash(request, "Новый секрет токена — скопируйте сейчас (старый больше не действует)", "info")
         elif action == "delete":
-            store["settings"]["api_tokens"] = [x for x in tokens if x["id"] != token_id]
+            store["settings"]["api_tokens"] = [x for x in tokens if str(x.get("id") or "") != token_id]
+            flash(request, "Токен отозван", "info")
+        else:
+            flash(request, "Неизвестное действие", "error")
     _refresh_settings_cache()
     return go("/settings?tab=api")
 
@@ -8764,16 +8800,17 @@ def job_status(job_id: str, request: Request):
 # ================================================================ REST API (/panel/api)
 
 def _api_auth(request: Request) -> dict | None:
-    """Return token record (or session stub) on success, else None."""
-    if _user(request):
-        return {"id": "session", "name": "session", "scopes": ["admin"]}
+    """Return API token record on success. Session alone is NOT enough — Bearer/X-API-Key required."""
     auth = request.headers.get("authorization") or ""
     token = auth[7:].strip() if auth.lower().startswith("bearer ") else (request.headers.get("x-api-key") or "")
+    if not token:
+        # Also accept ?token= for simple GET tools
+        token = str(request.query_params.get("token") or "").strip()
     if not token:
         return None
     h = _hash_token(token)
     for x in (SETTINGS_CACHE.get("api_tokens") or []):
-        if sec.token_eq(h, x.get("hash") or ""):
+        if isinstance(x, dict) and sec.token_eq(h, x.get("hash") or ""):
             return x
     return None
 
@@ -8787,6 +8824,8 @@ def _api_ok(obj: Any = None, msg: str = "") -> dict:
 
 
 def _public_client(store: dict, c: dict) -> dict:
+    xray.ensure_client(c)
+    gids = list(c.get("group_ids") or [])
     return {
         "email": c["email"], "uuid": c["uuid"], "enabled": c.get("enabled", True), "status": xray.client_status(c),
         "outbound": c.get("outbound"), "inbounds": [i["tag"] for i in xray.client_inbounds(store, c)],
@@ -8796,6 +8835,7 @@ def _public_client(store: dict, c: dict) -> dict:
         "up": c["traffic"].get("up"), "down": c["traffic"].get("down"),
         "daily_used": xray.client_daily_used_bytes(c),
         "online": c["email"] in ONLINE,
+        "online_ips": list(ONLINE.get(c["email"]) or []),
         "last_online": c.get("last_online"), "comment": c.get("comment"), "tg_id": c.get("tg_id"),
         "tg_username": c.get("tg_username"), "tg_fio": c.get("tg_fio"),
         "tg_first_name": c.get("tg_first_name"), "tg_last_name": c.get("tg_last_name"),
@@ -8804,14 +8844,40 @@ def _public_client(store: dict, c: dict) -> dict:
         "daily_outbound_limits": c.get("daily_outbound_limits"),
         "on_expire": c.get("on_expire"), "on_quota": c.get("on_quota"),
         "allowed_tags": c.get("allowed_tags"),
-        "group_id": c.get("group_id") or "",
+        "group_id": c.get("group_id") or (gids[0] if gids else ""),
+        "group_ids": gids,
+    }
+
+
+def _public_node(n: dict) -> dict:
+    return {
+        "id": n.get("id"),
+        "name": n.get("name") or "",
+        "user_title": n.get("user_title") or "",
+        "domain": n.get("domain") or "",
+        "url": n.get("url") or "",
+        "enabled": bool(n.get("enabled", True)),
+        "online": n.get("online"),
+        "last_seen": n.get("last_seen") or "",
+        "last_ok": n.get("last_ok"),
+        "last_error": n.get("last_error") or "",
+        "last_probe": n.get("last_probe") or "",
+        "panel_version": n.get("panel_version") or "",
+        "xray_version": n.get("xray_version") or "",
+        "xray_active": n.get("xray_active"),
+        "core_id": n.get("core_id") or "",
+        "nat": bool(n.get("nat")),
+        "direct_connect": bool(n.get("direct_connect")),
+        "rv_mode": bool(n.get("rv_mode")),
+        "tunnel_mode": n.get("tunnel_mode") or "",
+        "outbound_tag": nodes_mod.node_outbound_tag(n) if hasattr(nodes_mod, "node_outbound_tag") else "",
     }
 
 
 API_CLIENT_FIELDS = (
     "outbound", "enabled", "limit_gb", "daily_limit_gb", "expire_at", "limit_ip", "limit_hwid", "comment", "tg_id",
     "inbounds", "reset_period", "renew_on_reset", "start_on_first_use", "duration_days", "allowed_tags",
-    "outbound_limits", "daily_outbound_limits", "on_expire", "on_quota", "sub_enabled", "group_id",
+    "outbound_limits", "daily_outbound_limits", "on_expire", "on_quota", "sub_enabled",
 )
 
 
@@ -8819,10 +8885,18 @@ def _api_apply_client(store: dict, c: dict, data: dict) -> str | None:
     for key in API_CLIENT_FIELDS:
         if key in data:
             c[key] = data[key]
+    # Groups: prefer group_ids[]; group_id alone still works (sets single-item list)
+    if "group_ids" in data:
+        raw = data.get("group_ids")
+        xray.set_client_group_ids(c, raw)
+    elif "group_id" in data:
+        gid = str(data.get("group_id") or "").strip()
+        xray.set_client_group_ids(c, [gid] if gid else [])
     if c.get("outbound") not in _allowed_outbounds(store):
         return f"unknown outbound {c.get('outbound')}"
-    if c.get("group_id") and not xray.get_group(store, c.get("group_id")):
-        return f"unknown group_id {c.get('group_id')}"
+    for gid in xray.client_group_ids(c):
+        if not xray.get_group(store, gid):
+            return f"unknown group_id {gid}"
     if c.get("expire_at") and not xray.parse_expire_at(c["expire_at"]):
         return "bad expire_at"
     if c.get("on_expire") not in xray.LIMIT_ACTIONS:
@@ -9036,6 +9110,31 @@ async def rest_api(path: str, request: Request):
     if parts == ["backup"]:
         name, blob = _tg_backup()
         return Response(blob, media_type="application/zip", headers={"content-disposition": f'attachment; filename="{name}"'})
+    if len(parts) == 3 and parts[:2] == ["clients", "regen_sub"] and request.method == "POST":
+        email = parts[2]
+        with mutate() as st:
+            c = next((x for x in st["clients"] if x["email"] == email), None)
+            if not c:
+                return _api_err("not found", 404)
+            c["sub_token"] = secrets.token_urlsafe(18)
+            # traffic / uuid / hwids preserved
+        store2 = _load_store()
+        c2 = next((x for x in store2["clients"] if x["email"] == email), None)
+        return _api_ok(_public_client(store2, c2) if c2 else None, "sub token regenerated")
+    if len(parts) == 4 and parts[0] == "clients" and parts[2] == "hwids":
+        # DELETE clients/{email}/hwids/{fp}
+        email, fp = parts[1], parts[3]
+        if request.method != "DELETE":
+            return _api_err("use DELETE", 405)
+        with mutate() as st:
+            cc = next((x for x in st["clients"] if x["email"] == email), None)
+            if not cc:
+                return _api_err("not found", 404)
+            ok = hwid.remove_fp(cc, fp)
+            if not ok:
+                return _api_err("hwid not found", 404)
+            left = hwid.public_list(cc)
+        return _api_ok({"removed": fp, "hwids": left})
     if len(parts) == 3 and parts[0] == "clients" and parts[2] == "hwids":
         c = next((x for x in store["clients"] if x["email"] == parts[1]), None)
         if not c:
@@ -9046,6 +9145,82 @@ async def rest_api(path: str, request: Request):
                 n = hwid.clear(cc) if cc else 0
             return _api_ok({"cleared": n})
         return _api_ok(hwid.public_list(c))
+    # ---- nodes / hosts ----
+    if parts in (["nodes"], ["nodes", "list"]):
+        nodes = nodes_mod.ensure_list(store)
+        return _api_ok([_public_node(n) for n in nodes if isinstance(n, dict)])
+    if len(parts) == 2 and parts[0] == "nodes" and parts[1] == "onlines":
+        # Per-node status + online clients attributed by outbound/node tag
+        nodes_out = []
+        for n in nodes_mod.ensure_list(store):
+            if not isinstance(n, dict):
+                continue
+            tag = ""
+            try:
+                tag = str(nodes_mod.node_outbound_tag(n) or "")
+            except Exception:
+                tag = ""
+            clients_map: dict[str, list[str]] = {}
+            for email, ips in (ONLINE or {}).items():
+                c = next((x for x in (store.get("clients") or []) if x.get("email") == email), None)
+                if not c:
+                    continue
+                allowed = xray.client_effective_allowed_tags(store, c) or []
+                ob = str(c.get("outbound") or "")
+                if tag and (ob == tag or tag in allowed or (not allowed and n.get("direct_connect"))):
+                    clients_map[email] = list(ips or [])
+            row = _public_node(n)
+            row["online_clients"] = len(clients_map)
+            row["clients"] = clients_map
+            nodes_out.append(row)
+        return _api_ok({"nodes": nodes_out, "total_online": len(ONLINE or {})})
+    if len(parts) == 2 and parts[0] == "nodes":
+        nid = parts[1]
+        n = next((x for x in nodes_mod.ensure_list(store) if str(x.get("id") or "") == nid), None)
+        if not n:
+            # also allow lookup by name / domain
+            key = nid.lower()
+            n = next(
+                (
+                    x for x in nodes_mod.ensure_list(store)
+                    if str(x.get("name") or "").lower() == key
+                    or str(x.get("domain") or "").lower() == key
+                ),
+                None,
+            )
+        return _api_ok(_public_node(n)) if n else _api_err("not found", 404)
+    if parts in (["hosts"], ["hosts", "list"]):
+        hosts = []
+        # Master
+        ph = public_host()
+        if ph:
+            hosts.append({
+                "host": ph,
+                "kind": "master",
+                "node_id": "",
+                "name": "мастер",
+                "online": True,
+            })
+        for n in nodes_mod.ensure_list(store):
+            if not isinstance(n, dict) or not n.get("enabled", True):
+                continue
+            domain = str(n.get("domain") or "").strip()
+            if not domain:
+                try:
+                    domain = nodes_mod.node_public_domain(n) if hasattr(nodes_mod, "node_public_domain") else ""
+                except Exception:
+                    domain = ""
+            if not domain:
+                continue
+            hosts.append({
+                "host": domain,
+                "kind": "node",
+                "node_id": n.get("id") or "",
+                "name": n.get("user_title") or n.get("name") or domain,
+                "online": n.get("online"),
+                "core_id": n.get("core_id") or "",
+            })
+        return _api_ok(hosts)
     return _api_err("unknown endpoint", 404)
 
 
