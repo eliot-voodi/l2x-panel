@@ -5309,11 +5309,18 @@ async def clients_migrate_run(request: Request):
                 hint += f" · порт PasarGuard {meta['port']} ({'HTTPS' if meta.get('tls') else 'HTTP'})"
             gn = len(meta.get("groups") or [])
             ugn = len(meta.get("user_groups") or {})
-            if gn:
-                hint += f" · групп PasarGuard: {gn} (создадутся пустыми, без ядер)"
+            if selected_group_id:
+                g_fb = next(
+                    (g for g in (xray.ensure_groups(store) or []) if str(g.get("id") or "") == selected_group_id),
+                    None,
+                )
+                g_fb_name = (g_fb or {}).get("name") or selected_group_id
+                hint += f" · Fallback «{g_fb_name}» → всем клиентам (группы из бэкапа не создаём)"
+            elif gn:
+                hint += f" · групп PasarGuard: {gn} (только совпадения с уже существующими на панели)"
             if ugn:
                 hint += f" · связей user↔group: {ugn}"
-            elif gn:
+            elif gn and not selected_group_id:
                 hint += " · ⚠ связей user↔group: 0 — в бэкапе нет users_groups_association?"
             hd = int(meta.get("hwid_devices") or 0)
             hl = int(meta.get("hwid_limited") or 0)

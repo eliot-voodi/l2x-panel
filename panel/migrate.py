@@ -468,15 +468,16 @@ def apply(
 ) -> dict[str, Any]:
     """Mutate store clients in-place. Caller holds mutate() lock.
 
-    PasarGuard order (mandatory):
-      1) restore / create groups
-      2) create / update users
-      3) assign groups to users
-      4) caller applies Xray / node sync
+    Group rules (PasarGuard / UI):
+      • Fallback-группа выбрана → она у всех импортируемых; группы из бэкапа
+        **не создаются** в панели.
+      • Fallback не выбран → клиентам назначаются только уже существующие
+        L2X-группы с теми же именами, что в бэкапе (новые не создаём).
 
-    Prefer assigning an L2X ``group_id`` (from PasarGuard groups or UI fallback).
     ``inbound_tags`` kept for legacy X-UI imports without groups.
+    ``create_source_groups`` is ignored for creation (kept for API compat).
     """
+    del create_source_groups  # no longer auto-create groups from backup
     capable = {i["tag"] for i in xray.client_capable_inbounds(store)}
     tags = [t for t in (inbound_tags or []) if t in capable]
     by_email = {str(c.get("email") or ""): c for c in store.get("clients") or []}
@@ -487,12 +488,16 @@ def apply(
     groups_mapped = 0
     name_to_gid: dict[str, str] = {}
     meta = LAST_SOURCE_META or {}
-    is_pg = create_source_groups and str(meta.get("source") or "").lower() == "pasarguard"
+    is_pg = str(meta.get("source") or "").lower() == "pasarguard"
 
     groups_cores_mapped = 0
     templates_created = 0
 
-    # ── 1) Groups first ──────────────────────────────────────────────
+    fallback_gid = str(group_id or "").strip()
+    if fallback_gid and not xray.get_group(store, fallback_gid):
+        fallback_gid = ""
+
+    # ── 1) Groups / metadata ─────────────────────────────────────────
     if is_pg:
         # Re-hydrate group_names / hwids / extras (preview cache may have dropped them)
         _attach_pasarguard_groups_to_users(
@@ -506,55 +511,27 @@ def apply(
             admins=dict(meta.get("admins") or {}),
             next_plans=dict(meta.get("next_plans") or {}),
         )
-        before = {str(g.get("id") or "") for g in (store.get("groups") or []) if isinstance(g, dict)}
-        name_to_gid = ensure_pasarguard_groups(store, meta.get("groups") or [])
-        # Names discovered only on users
-        extra_names = []
-        for u in users:
-            for n in (u.extra or {}).get("group_names") or []:
-                name = str(n).strip()
-                if name and name not in name_to_gid:
-                    extra_names.append({"id": f"name:{name}", "name": name})
-        if extra_names:
-            name_to_gid.update(ensure_pasarguard_groups(store, extra_names))
-        # Map PG inbound tags → L2X cores on groups
-        groups_cores_mapped = apply_pasarguard_group_cores(
-            store,
-            groups=list(meta.get("groups") or []),
-            group_inbound_tags=dict(meta.get("group_inbound_tags") or {}),
-            name_to_gid=name_to_gid,
-        )
-        # Templates → preset groups
-        templates_created = ensure_pasarguard_templates(
-            store,
-            list(meta.get("templates") or []),
-            groups=list(meta.get("groups") or []),
-            group_inbound_tags=dict(meta.get("group_inbound_tags") or {}),
-            name_to_gid=name_to_gid,
-        )
-        after = {str(g.get("id") or "") for g in (store.get("groups") or []) if isinstance(g, dict)}
-        groups_created = len(after - before)
-
-    fallback_gid = str(group_id or "").strip()
-    if fallback_gid and not xray.get_group(store, fallback_gid):
-        fallback_gid = ""
-
-    # Cache of synthetic multi-group unions: frozenset(names) → l2x group_id
-    multi_cache: dict[frozenset, str] = {}
-    git_by_name: dict[str, list[str]] = {}
-    if is_pg:
-        by_id_name = {
-            str(g.get("id")): str(g.get("name") or "").strip()
-            for g in (meta.get("groups") or [])
-            if isinstance(g, dict) and g.get("id") is not None
-        }
-        for gid, tags in (meta.get("group_inbound_tags") or {}).items():
-            n = by_id_name.get(str(gid)) or by_id_name.get(str(_safe_int(gid, 0))) or ""
-            if n:
-                git_by_name.setdefault(n.lower(), [])
-                for t in tags or []:
-                    if t and t not in git_by_name[n.lower()]:
-                        git_by_name[n.lower()].append(t)
+        if fallback_gid:
+            # Fallback wins for everyone — do not create / map backup groups.
+            name_to_gid = {}
+        else:
+            # Match backup group names to groups already present on the panel.
+            name_to_gid = map_existing_pasarguard_groups(store, meta.get("groups") or [])
+            extra_names = []
+            for u in users:
+                for n in (u.extra or {}).get("group_names") or []:
+                    name = str(n).strip()
+                    if name and name not in name_to_gid:
+                        extra_names.append({"id": f"name:{name}", "name": name})
+            if extra_names:
+                name_to_gid.update(map_existing_pasarguard_groups(store, extra_names))
+            # Optionally wire PG inbound tags → cores on those existing groups
+            groups_cores_mapped = apply_pasarguard_group_cores(
+                store,
+                groups=list(meta.get("groups") or []),
+                group_inbound_tags=dict(meta.get("group_inbound_tags") or {}),
+                name_to_gid=name_to_gid,
+            )
 
     def _lookup_gid(name: str) -> str:
         gid = name_to_gid.get(name) or ""
@@ -565,65 +542,32 @@ def apply(
                 return kv
         return ""
 
-    def _resolve_group_id(u: NormalizedUser) -> str:
+    def _resolve_group_ids(u: NormalizedUser) -> list[str]:
+        """L2X group ids for this user (never creates groups)."""
+        if fallback_gid:
+            return [fallback_gid]
         names = [str(n).strip() for n in ((u.extra or {}).get("group_names") or []) if str(n).strip()]
-        if not names:
-            return fallback_gid
-        if len(names) == 1:
-            return _lookup_gid(names[0]) or fallback_gid
-        # Multiple PG groups → union group (cores = union of inbound tags)
-        key = frozenset(n.lower() for n in names)
-        if key in multi_cache:
-            return multi_cache[key]
-        synth = " + ".join(names[:3])
-        if len(names) > 3:
-            synth += " +…"
-        existing_gid = _lookup_gid(synth)
-        tags: list[str] = []
+        gids: list[str] = []
         for n in names:
-            for t in git_by_name.get(n.lower()) or []:
-                if t not in tags:
-                    tags.append(t)
-        cores = xray._core_ids_covering_inbound_tags(store, tags) if tags else []
-        if existing_gid:
-            g = xray.get_group(store, existing_gid)
-            if g and cores:
-                have = list(g.get("cores") or [])
-                for c in cores:
-                    if c not in have:
-                        have.append(c)
-                g["core_mode"] = "select"
-                g["cores"] = have
-                g["inbounds"] = xray._inbound_tags_for_core_ids(store, have)
-                g["ib_mode"] = "select"
-            multi_cache[key] = existing_gid
-            return existing_gid
-        ng = xray.new_group(
-            name=synth,
-            comment=f"импорт PasarGuard (объединение: {', '.join(names)})",
-        )
-        ng["core_mode"] = "select"
-        ng["cores"] = cores
-        ng["inbounds"] = xray._inbound_tags_for_core_ids(store, cores) if cores else list(tags)
-        ng["ib_mode"] = "select"
-        store.setdefault("groups", []).append(ng)
-        gid = str(ng.get("id") or "")
-        name_to_gid[synth] = gid
-        multi_cache[key] = gid
-        return gid
+            gid = _lookup_gid(n)
+            if gid and gid not in gids:
+                gids.append(gid)
+        return gids
 
-    def _assign_group(c: dict, gid: str, *, force: bool = False) -> bool:
-        """Pin client to group; clear personal inbounds (avoids all-inbound email~node_* dups)."""
-        if not gid:
+    def _assign_groups(c: dict, gids: list[str], *, force: bool = False) -> bool:
+        """Pin client to group(s); clear personal inbounds."""
+        gids = [str(g).strip() for g in (gids or []) if str(g).strip()]
+        if not gids:
             return False
-        if not force and str(c.get("group_id") or "").strip() == gid:
-            # Still ensure personal list is empty so group owns inbounds
+        cur = xray.client_group_ids(c)
+        same = cur == gids
+        if not force and same:
             if c.get("inbounds"):
                 c["inbounds"] = []
                 c["ib_mode"] = "all"
                 return True
             return False
-        c["group_id"] = gid
+        xray.set_client_group_ids(c, gids)
         c["inbounds"] = []
         c["ib_mode"] = "all"
         return True
@@ -707,13 +651,13 @@ def apply(
             stats["admin"] = 1
         return stats
 
-    # Planned group per email (phase 3 applies even if user upsert skipped)
-    planned_gid: dict[str, str] = {}
+    # Planned groups per email (phase 3 applies even if user upsert skipped)
+    planned_gids: dict[str, list[str]] = {}
     for u in users:
         email = _norm_email(u.email)
         if not email:
             continue
-        planned_gid[email] = _resolve_group_id(u)
+        planned_gids[email] = _resolve_group_ids(u)
 
     hwid_limits_n = hwid_devices_n = dates_n = hold_n = admin_n = 0
 
@@ -726,7 +670,8 @@ def apply(
         # Prefer inbound tags recorded from x-ui inbound.settings.clients (legacy)
         user_tags = [t for t in ((u.extra or {}).get("inbounds") or []) if t in capable]
         use_tags = user_tags or tags
-        gid = planned_gid.get(email) or ""
+        gids = list(planned_gids.get(email) or [])
+        gid = gids[0] if gids else ""
         existing = by_email.get(email)
         up_i, down_i = int(u.up or 0), int(u.down or 0)
         if existing and not update_existing:
@@ -851,14 +796,18 @@ def apply(
             errors.append(f"{email}: {exc}")
 
     # ── 3) Assign groups to users ────────────────────────────────────
-    for email, gid in planned_gid.items():
-        if not gid:
+    for email, gids in planned_gids.items():
+        if not gids:
             continue
         c = by_email.get(email)
         if not c:
             continue
         force = bool(update_existing)
-        if _assign_group(c, gid, force=force or not str(c.get("group_id") or "").strip()):
+        if _assign_groups(
+            c,
+            gids,
+            force=force or not xray.client_group_ids(c),
+        ):
             groups_mapped += 1
 
     return {
@@ -874,6 +823,7 @@ def apply(
         "groups_mapped": groups_mapped,
         "groups_cores_mapped": groups_cores_mapped,
         "templates_created": templates_created,
+        "fallback_group": bool(fallback_gid),
         "hwid_limits": hwid_limits_n,
         "hwid_devices": hwid_devices_n,
         "dates_set": dates_n,
@@ -3361,10 +3311,30 @@ def _attach_pasarguard_groups_to_users(
             u.extra["group_names"] = names
 
 
+def map_existing_pasarguard_groups(store: dict, groups: list[dict[str, Any]] | None) -> dict[str, str]:
+    """Match PasarGuard group names to existing L2X groups. Does not create."""
+    xray.ensure_groups(store)
+    by_name = {
+        str(g.get("name") or "").strip().lower(): g
+        for g in (store.get("groups") or [])
+        if isinstance(g, dict) and str(g.get("name") or "").strip()
+    }
+    mapping: dict[str, str] = {}
+    for g in groups or []:
+        name = str(g.get("name") or "").strip()
+        if not name:
+            continue
+        existing = by_name.get(name.lower())
+        if existing:
+            mapping[name] = str(existing.get("id") or "")
+    return mapping
+
+
 def ensure_pasarguard_groups(store: dict, groups: list[dict[str, Any]] | None) -> dict[str, str]:
     """Create empty L2X groups for PasarGuard group names. Returns name → group_id.
 
-    Groups are created with ``core_mode=select`` and no cores — admin assigns cores later.
+    Prefer ``map_existing_pasarguard_groups`` during migrate — import no longer
+    auto-creates groups (Fallback or name-match only). Kept for manual/tools use.
     """
     xray.ensure_groups(store)
     by_name = {

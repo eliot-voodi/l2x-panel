@@ -96,15 +96,15 @@
   <h3 style="margin-top:1.4rem">Группа</h3>
   <div class="hint">
     Клиенты назначаются в <b>группы</b> (ядра внутри группы настраиваются отдельно).
-    <b>PasarGuard:</b> порядок — группы (+ inbounds→ядра) → шаблоны → пользователи → назначение групп.
-    Если у группы в PG есть <code>inbounds_groups_association</code>, L2X подставит ядра, покрывающие эти tag’и
-    (если такие inbound’ы уже есть на панели). Несколько групп на пользователя → объединённая группа.
+    <b>Fallback-группа:</b> если выбрана — <b>всем</b> импортируемым пользователям; группы из бэкапа
+    <b>не создаются</b> в панели.
+    <b>Без fallback:</b> назначаются только уже существующие на панели группы с теми же именами, что в бэкапе
+    (новые из БД не создаём). Несколько групп у пользователя → все совпавшие L2X-группы.
     В preview должно быть «связей user↔group» &gt; 0 — иначе перезалийте полный SQL/zip бэкап.
-    Ниже — fallback-группа, если у клиента в источнике группы нет.
   </div>
   <label class="f" style="margin-top:.5rem">Fallback-группа L2X</label>
   <select name="group_id" style="max-width:360px">
-    <option value="">— без группы —</option>
+    <option value="">— не выбрана (маппинг по имени) —</option>
     {% for g in groups or [] %}
     <option value="{{ g.id }}" {% if selected_group_id == g.id %}selected{% endif %}>{{ g.name }}</option>
     {% endfor %}
