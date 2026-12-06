@@ -379,12 +379,19 @@ ensure_slot_layout() {
   if [ ! -f "$PANEL_UPSTREAM_STATE" ]; then
     write_panel_upstream "$PANEL_LIVE_ADDR"
   fi
+  # Quiet default for hosts that never wrote the flag (avoids bash redirect noise).
+  if [ ! -f "$ETC_DIR/hot_standby" ]; then
+    printf '0\n' >"$ETC_DIR/hot_standby"
+  fi
 }
 
 hot_standby_wanted() {
   # Dual uvicorn ≈ 1GB; default OFF on small VPS. Flag /etc/l2xpanel/hot_standby=1 forces ON.
-  local flag avail
-  flag=$(tr -d '[:space:]' </etc/l2xpanel/hot_standby 2>/dev/null || true)
+  # Do not redirect stdin from a missing file — bash prints «No such file» even with || true.
+  local flag="" avail
+  if [ -f /etc/l2xpanel/hot_standby ]; then
+    flag=$(tr -d '[:space:]' </etc/l2xpanel/hot_standby 2>/dev/null || true)
+  fi
   case "$flag" in
     1|true|yes|on) return 0 ;;
     0|false|no|off) return 1 ;;
