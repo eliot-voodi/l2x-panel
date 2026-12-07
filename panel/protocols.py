@@ -425,13 +425,14 @@ def resolve_reality_sni_conflicts(
     *,
     forbidden_hosts: list[str] | set[str] | None = None,
 ) -> list[str]:
-    """Deduplicate Reality front SNIs so nginx can publish every inbound on :443.
+    """Fix only broken Reality SNI/dest (= panel/node domain). Keep manual values otherwise.
 
-    Also replaces SNI/dest that equal panel/node domains (``forbidden_hosts``): those
-    collide with the HTTPS site on :443 → health stays green, Happ shows n/a.
+    Panel-domain SNI collides with the HTTPS site on :443 → health green, Happ n/a —
+    those are rewritten to a free camouflage host.
 
-    Mutates conflicting inbounds (later ones get the next free camouflage host).
-    Returns human-readable notes (empty if nothing changed).
+    Duplicate SNIs across non-direct presets are reported but **not** rewritten: the
+    admin chose them manually; nginx can only publish one port per SNI, so the UI/audit
+    must warn instead of silently swapping mimic hosts.
     """
     notes: list[str] = []
     used: dict[str, str] = {}
@@ -457,17 +458,23 @@ def resolve_reality_sni_conflicts(
         dest_host = str(r.get("dest") or "").split(":")[0].strip().lower().rstrip(".")
         share = str(ib.get("share_host") or "").strip().lower().rstrip(".")
         bad_panel = primary in forbidden or dest_host in forbidden or (share and primary == share)
-        if primary not in used and not bad_panel:
-            used[primary] = str(ib.get("tag") or "?")
+        if bad_panel:
+            old = primary
+            new_name, new_dest = _pick_reality_camouflage(set(used) | forbidden)
+            r["server_names"] = [new_name]
+            r["dest"] = new_dest
+            used[new_name.lower()] = str(ib.get("tag") or "?")
+            notes.append(
+                f"{ib.get('tag')}: Reality SNI «{old}» = панель/нода → «{new_name}»"
+            )
             continue
-        # Conflict with an earlier inbound or panel domain — pick next free camouflage
-        old = primary
-        reason = "панель/нода" if bad_panel and primary not in used else f"занят ({used.get(primary, '?')})"
-        new_name, new_dest = _pick_reality_camouflage(set(used) | forbidden)
-        r["server_names"] = [new_name]
-        r["dest"] = new_dest
-        used[new_name.lower()] = str(ib.get("tag") or "?")
-        notes.append(f"{ib.get('tag')}: Reality SNI «{old}» → «{new_name}» ({reason})")
+        if primary in used:
+            notes.append(
+                f"{ib.get('tag')}: SNI «{primary}» уже у {used[primary]} — "
+                f"смените вручную или включите Direct (автоматически не трогаем)"
+            )
+            continue
+        used[primary] = str(ib.get("tag") or "?")
     return notes
 
 

@@ -374,42 +374,41 @@ def sync_core_inbounds_from_presets(
         if mismatch:
             ib["_front_warn"] = mismatch
         generated.append(ib)
-        # Write back any generated keys (reality) into presets store
+        # Write back generated secrets only — never overwrite manual SNI/dest from form.
         if key.startswith("reality"):
             r = (ib.get("stream") or {}).get("reality") or {}
             fields = dict(fields)
             fields["private_key"] = r.get("private_key") or fields.get("private_key") or ""
             fields["public_key"] = r.get("public_key") or fields.get("public_key") or ""
             fields["short_id"] = (r.get("short_ids") or [fields.get("short_id")])[0]
-            names = r.get("server_names") or []
-            if names:
-                fields["sni"] = names[0]
-            if r.get("dest"):
-                fields["dest"] = r.get("dest")
+            # sni/dest: keep whatever the admin typed (sanitize already fixed panel-domain)
             pp[key] = fields
-            for n in names:
-                s = str(n).strip().lower().rstrip(".")
-                if s:
-                    used_snis.add(s)
+            sni = str(fields.get("sni") or "").strip().lower().rstrip(".")
+            if sni:
+                used_snis.add(sni)
 
     core["protocol_presets"] = pp
     core["inbounds"] = generated + legacy
     if forbidden:
-        P.resolve_reality_sni_conflicts(core["inbounds"], forbidden_hosts=forbidden)
-        # Keep preset fields aligned after conflict resolution
-        for ib in core["inbounds"]:
-            key = ib.get("_preset")
-            if not key or not str(key).startswith("reality"):
-                continue
-            if not isinstance(pp.get(key), dict):
-                continue
-            r = ((ib.get("stream") or {}).get("reality") or {})
-            names = r.get("server_names") or []
-            if names:
-                pp[key]["sni"] = names[0]
-            if r.get("dest"):
-                pp[key]["dest"] = r.get("dest")
-        core["protocol_presets"] = pp
+        notes = P.resolve_reality_sni_conflicts(core["inbounds"], forbidden_hosts=forbidden)
+        # Only sync sni/dest back when we had to replace a panel-domain value.
+        if notes:
+            for ib in core["inbounds"]:
+                key = ib.get("_preset")
+                if not key or not str(key).startswith("reality"):
+                    continue
+                if not isinstance(pp.get(key), dict):
+                    continue
+                tag = str(ib.get("tag") or "")
+                if not any(tag and tag in n and "панель/нода" in n for n in notes):
+                    continue
+                r = ((ib.get("stream") or {}).get("reality") or {})
+                names = r.get("server_names") or []
+                if names:
+                    pp[key]["sni"] = names[0]
+                if r.get("dest"):
+                    pp[key]["dest"] = r.get("dest")
+            core["protocol_presets"] = pp
     return core["inbounds"]
 
 
