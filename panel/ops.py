@@ -1803,13 +1803,43 @@ def _gravity_policy_to_sql(policy: dict) -> str:
     return "\n".join(parts) + "\n"
 
 
+def _local_gravity_adlist_count() -> int:
+    """How many adlists the local gravity.db currently has (0 if missing)."""
+    import sqlite3
+    db = doh_dir() / "etc-pihole" / "gravity.db"
+    if not db.is_file():
+        return 0
+    try:
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        try:
+            row = con.execute('SELECT COUNT(*) FROM "adlist"').fetchone()
+            return int(row[0] or 0) if row else 0
+        finally:
+            con.close()
+    except Exception:
+        return 0
+
+
 def import_doh_gravity_policy(policy: dict | None) -> dict:
     """Replace Pi-hole list/domain/group policy tables, then caller runs ``pihole -g``."""
     if not isinstance(policy, dict) or not policy:
         return {"ok": False, "error": "empty policy"}
-    sql = _gravity_policy_to_sql(policy)
     n_lists = len(((policy.get("adlist") or {}).get("rows")) or [])
     n_dom = len(((policy.get("domainlist") or {}).get("rows")) or [])
+    # Guard: never DELETE local adlists when master sends an empty policy
+    # (happened after update when master's gravity was empty/recreated).
+    if n_lists <= 0 and n_dom <= 0:
+        return {"ok": False, "error": "refusing empty policy (would wipe lists)", "lists": 0, "domains": 0}
+    local_n = _local_gravity_adlist_count()
+    if local_n > 0 and n_lists > 0 and n_lists < max(1, local_n // 3) and local_n >= 6:
+        return {
+            "ok": False,
+            "error": f"refusing shrink {local_n}→{n_lists} adlists (likely bad master export)",
+            "lists": n_lists,
+            "domains": n_dom,
+            "local_lists": local_n,
+        }
+    sql = _gravity_policy_to_sql(policy)
     root = doh_dir() / "etc-pihole"
     root.mkdir(parents=True, exist_ok=True)
     last_err = ""

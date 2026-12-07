@@ -2881,9 +2881,11 @@ def build_payload(store: dict, node: dict, build_config) -> dict:
             settings_out["panel"].pop("extra_hosts", None)
             settings_out["panel"].pop("base_path", None)
 
-    # Always ship DoH/Pi-hole settings + slim backup (lists/config, not gravity.db)
-    # so agents get master Pi-hole policy on every Sync — not only mirror nodes.
-    # Adlists live in gravity.db → separate doh_gravity_policy (~KB) for slim sync.
+    # Ship DoH/Pi-hole settings + slim backup (lists/config, not gravity.db)
+    # so agents get master Pi-hole policy on Sync — not only mirror nodes.
+    # Never push enabled=False: master boot used to auto-disable DoH for /sub
+    # perf, and Sync then turned DoH off on every node. Agents keep their own
+    # enabled bit unless master explicitly enables (True).
     doh_settings_out = None
     doh_bundle_out: list = []
     doh_gravity_policy_out = None
@@ -2894,12 +2896,20 @@ def build_payload(store: dict, node: dict, build_config) -> dict:
             doh_settings_out = {
                 k: doh_src.get(k)
                 for k in (
-                    "enabled", "path_prefix", "upstream", "upstream_port",
+                    "path_prefix", "upstream", "upstream_port",
                     "pihole_web", "pihole_password", "timeout_sec",
                 )
             }
+            # Only propagate enable, never disable
+            if doh_src.get("enabled"):
+                doh_settings_out["enabled"] = True
             doh_bundle_out = ops_mod.export_doh_bundle(slim=True)
             doh_gravity_policy_out = ops_mod.export_doh_gravity_policy()
+            # Empty / incomplete policy must not DELETE agent adlists
+            if isinstance(doh_gravity_policy_out, dict):
+                n_ad = len(((doh_gravity_policy_out.get("adlist") or {}).get("rows")) or [])
+                if n_ad <= 0:
+                    doh_gravity_policy_out = None
     except Exception:
         doh_settings_out = None
         doh_bundle_out = []
@@ -4611,6 +4621,8 @@ def apply_promoted_settings(store: dict, incoming: dict | None) -> None:
     keep_bp = local_panel.get("base_path")
     keep_host = local_panel.get("public_host")
     keep_extras = local_panel.get("extra_hosts")
+    # Preserve local DoH enable — mirror sync used to copy master's enabled=False
+    keep_doh_on = bool(((local.get("doh") or {}).get("enabled")))
     merged = json.loads(json.dumps(incoming))
     merged.pop("nodes", None)  # role forced by caller
     # Incoming panel must never clobber this host's identity (mirror sync / promote)
@@ -4632,6 +4644,8 @@ def apply_promoted_settings(store: dict, incoming: dict | None) -> None:
         panel["public_host"] = keep_host
     if isinstance(keep_extras, list):
         panel["extra_hosts"] = list(keep_extras)
+    if keep_doh_on:
+        local.setdefault("doh", {})["enabled"] = True
 
 
 def node_public_domain(node: dict) -> str:

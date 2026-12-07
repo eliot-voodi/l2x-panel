@@ -3254,15 +3254,33 @@ def _ensure_agent_sticky() -> None:
 
 
 def _disable_doh_if_on() -> None:
-    """DoH storms GIL-starve /sub on small master VPS — never force-off on agent/mirror nodes."""
+    """Boot DoH hygiene (name kept for call-site compatibility).
+
+    Previously forced ``settings.doh.enabled=False`` on every master start for
+    /sub performance — Sync then turned DoH off on all agents. That auto-disable
+    is removed.
+
+    On agents: if Pi-hole container is running but ``doh.enabled`` was cleared
+    by an old Sync, turn it back on so DoH survives panel updates.
+    """
     try:
         store = _load_store()
-        if not nodes_mod.is_master(store):
+        ns = (store.get("settings") or {}).get("nodes") or {}
+        is_agent = bool(ns.get("agent_enabled") and (ns.get("role") or "") == "agent")
+        if not is_agent:
             return
-        with mutate(history_section="settings", history_note="disable DoH (sub perf)") as st:
-            doh = st.setdefault("settings", {}).setdefault("doh", {})
-            if doh.get("enabled"):
-                doh["enabled"] = False
+        doh = (store.get("settings") or {}).get("doh") or {}
+        if doh.get("enabled"):
+            return
+        try:
+            if not ops._pihole_container_running():
+                return
+        except Exception:
+            return
+        with mutate(history_section="settings", history_note="restore DoH enabled (pihole running)") as st:
+            d = st.setdefault("settings", {}).setdefault("doh", {})
+            if not d.get("enabled"):
+                d["enabled"] = True
         _refresh_settings_cache()
     except Exception:
         pass
@@ -13737,11 +13755,25 @@ def _agent_apply_payload(payload: dict, *, hold_front_commit: bool = False) -> d
         # Pi-hole / DoH settings from master (files applied after mutate — no store lock)
         if isinstance(payload.get("doh_settings"), dict):
             doh_dst = st.setdefault("settings", {}).setdefault("doh", {})
+            local_doh_on = bool(doh_dst.get("enabled"))
             for k, v in payload["doh_settings"].items():
                 if v is None:
                     continue
                 if k == "pihole_password" and not str(v).strip():
                     continue
+                # Never let master Sync turn DoH off on the agent (master may have
+                # enabled=False after update while Pi-hole on the node must stay on).
+                if k == "enabled" and not v and local_doh_on:
+                    continue
+                if k == "enabled" and not v:
+                    # Also skip False when local was already off — no-op; avoid
+                    # clobbering concurrent local enable mid-apply.
+                    try:
+                        import ops as _ops_doh
+                        if _ops_doh._pihole_container_running():
+                            continue
+                    except Exception:
+                        pass
                 doh_dst[k] = v
         if isinstance(payload.get("hardening"), dict):
             st.setdefault("settings", {})["hardening"] = payload["hardening"]
@@ -13794,11 +13826,12 @@ def _agent_apply_payload(payload: dict, *, hold_front_commit: bool = False) -> d
     if payload.get("doh_bundle") or payload.get("doh_gravity_policy"):
         try:
             doh_imp = {"files": 0, "pihole": "skipped"}
-            if payload.get("doh_bundle"):
-                # Always recreate when files arrive — enabled=False used to skip recreate
-                # and left the live Pi-hole container on stale toml/lists.
+            bundle = payload.get("doh_bundle") or []
+            # Only recreate when we actually received Pi-hole files. Empty bundle
+            # after master update must not force-recreate and wipe the node.
+            if isinstance(bundle, list) and bundle:
                 doh_imp = ops.import_doh_bundle(
-                    payload.get("doh_bundle") or [],
+                    bundle,
                     recreate=True,
                     gravity=False,
                 )
