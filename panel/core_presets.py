@@ -204,6 +204,7 @@ def build_inbound_from_preset(key: str, fields: dict, *, ib_id: int = 0) -> dict
     ib["remark"] = str(fields.get("remark") or PRESET_META[key]["title"])[:80]
     ib["enabled"] = fields.get("enabled", True) is not False
     ib["direct"] = direct
+    ib["listen"] = P.inbound_listen(ib)
     ib["_preset"] = key
     st = ib["stream"]
     st["fingerprint"] = fp

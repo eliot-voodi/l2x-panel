@@ -5094,6 +5094,9 @@ def apply_config(store: dict, *, xray_only: bool = False, clients_only: bool = F
                 except OSError:
                     pass
                 if routing_same and hot.get("ok"):
+                    if not xray_only:
+                        ban_inbound_ports(store)
+                        enforce_conn_limits(store)
                     return {
                         "ok": True, "error": "", "config": cfg, "verified": True,
                         "hot_clients": True, "added": hot.get("added", 0), "removed": hot.get("removed", 0),
@@ -5109,6 +5112,9 @@ def apply_config(store: dict, *, xray_only: bool = False, clients_only: bool = F
                 # Config already replaced; just restart (skip second replace below).
                 restart = _restart_xray()
                 if _xray_active():
+                    if not xray_only:
+                        ban_inbound_ports(store)
+                        enforce_conn_limits(store)
                     note = ""
                     if not hot.get("ok") and hot.get("errors"):
                         note = "; hot-api: " + "; ".join(hot["errors"][:3])
@@ -5178,18 +5184,31 @@ def ban_inbound_ports(store: dict) -> None:
     Direct inbounds (ib.direct) listen publicly on their own port and must stay reachable.
     Ports listed in settings.sub.legacy_ports (e.g. 2096 for old subscription links)
     stay open so nginx can serve plain-HTTP subscription aliases there.
+
+    Always resolve the same inbound list Xray uses on this host (default core view on
+    master). Flat store.inbounds alone misses core Direct presets → stale PORTBAN
+    DROP on public Direct ports (clients timeout while TCP/TLS health from lo/hairpin
+    can still look green).
     """
     import front as front_mod
     keep = set(front_mod.legacy_sub_ports(store))
-    # Public direct inbounds (Reality Vision etc.) are not behind nginx — do not DROP them.
+    ibs: list[dict]
+    try:
+        import cores as cores_mod
+        import nodes as nodes_mod
+        view = cores_mod.store_view_for_master(store) if nodes_mod.is_master(store) else store
+        ibs = list(ensure_inbounds(view))
+    except Exception:
+        ibs = list(ensure_inbounds(store))
+    # Public direct inbounds on *this* host's view — do not DROP them.
     keep |= {
         int(ib["port"])
-        for ib in ensure_inbounds(store)
+        for ib in ibs
         if ib.get("enabled", True) and P.is_direct(ib) and int(ib.get("port") or 0) > 0
     }
-    # 2053 always banned; 2096 banned only when not declared as a legacy sub port
+    # 2053 always banned unless kept as Direct; 2096 banned only when not legacy sub
     forced = {2053} | ({2096} - keep)
-    ports = sorted(({int(ib["port"]) for ib in ensure_inbounds(store)} | forced) - P.RESERVED_PORTS - keep)
+    ports = sorted(({int(ib["port"]) for ib in ibs} | forced) - P.RESERVED_PORTS - keep)
     for tool in ("iptables", "ip6tables"):
         if not shutil.which(tool):
             continue
