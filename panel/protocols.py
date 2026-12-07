@@ -411,14 +411,35 @@ REALITY_CAMOUFLAGE: list[tuple[str, str]] = [
 ]
 
 
-def resolve_reality_sni_conflicts(inbounds: list | None) -> list[str]:
+def _pick_reality_camouflage(used: set[str]) -> tuple[str, str]:
+    for cand_name, cand_dest in REALITY_CAMOUFLAGE:
+        if cand_name.lower() not in used:
+            return cand_name, cand_dest
+    # Exhausted pool — synthesize a distinct host
+    new_name = f"www.msftconnecttest-{secrets.token_hex(2)}.com"
+    return new_name, f"{new_name}:443"
+
+
+def resolve_reality_sni_conflicts(
+    inbounds: list | None,
+    *,
+    forbidden_hosts: list[str] | set[str] | None = None,
+) -> list[str]:
     """Deduplicate Reality front SNIs so nginx can publish every inbound on :443.
+
+    Also replaces SNI/dest that equal panel/node domains (``forbidden_hosts``): those
+    collide with the HTTPS site on :443 → health stays green, Happ shows n/a.
 
     Mutates conflicting inbounds (later ones get the next free camouflage host).
     Returns human-readable notes (empty if nothing changed).
     """
     notes: list[str] = []
     used: dict[str, str] = {}
+    forbidden = {
+        str(h).strip().lower().rstrip(".")
+        for h in (forbidden_hosts or [])
+        if str(h or "").strip()
+    }
     for ib in inbounds or []:
         if not isinstance(ib, dict) or not ib.get("enabled", True):
             continue
@@ -433,27 +454,20 @@ def resolve_reality_sni_conflicts(inbounds: list | None) -> list[str]:
         if not names:
             continue
         primary = names[0]
-        if primary not in used:
+        dest_host = str(r.get("dest") or "").split(":")[0].strip().lower().rstrip(".")
+        share = str(ib.get("share_host") or "").strip().lower().rstrip(".")
+        bad_panel = primary in forbidden or dest_host in forbidden or (share and primary == share)
+        if primary not in used and not bad_panel:
             used[primary] = str(ib.get("tag") or "?")
             continue
-        # Conflict with an earlier inbound — pick next free camouflage
-        new_name = ""
-        new_dest = ""
-        for cand_name, cand_dest in REALITY_CAMOUFLAGE:
-            if cand_name.lower() not in used:
-                new_name, new_dest = cand_name, cand_dest
-                break
-        if not new_name:
-            # Exhausted pool — synthesize a distinct microsoft subdomain-style name
-            new_name = f"www.msftconnecttest-{secrets.token_hex(2)}.com"
-            new_dest = f"{new_name}:443"
+        # Conflict with an earlier inbound or panel domain — pick next free camouflage
         old = primary
+        reason = "панель/нода" if bad_panel and primary not in used else f"занят ({used.get(primary, '?')})"
+        new_name, new_dest = _pick_reality_camouflage(set(used) | forbidden)
         r["server_names"] = [new_name]
         r["dest"] = new_dest
         used[new_name.lower()] = str(ib.get("tag") or "?")
-        notes.append(
-            f"{ib.get('tag')}: Reality SNI «{old}» занят ({used.get(old, '?')}) → «{new_name}»"
-        )
+        notes.append(f"{ib.get('tag')}: Reality SNI «{old}» → «{new_name}» ({reason})")
     return notes
 
 
@@ -1187,11 +1201,19 @@ def endpoint_for(ib: dict, ident: dict, host: str, remark: str) -> dict | None:
         dest_host = str(r.get("dest") or "").split(":")[0].strip()
         sni = names[0] if names else dest_host
         dial = str(ep.get("address") or ib.get("share_host") or host or "").strip().lower().rstrip(".")
-        # Reality SNI must be the camouflage host (dest), never the dial address.
-        # SNI==node domain → nginx sends traffic to panel TLS → Happ n/a.
-        if sni and dial and sni.lower().rstrip(".") == dial:
-            sni = dest_host or "www.cloudflare.com"
+        dest_l = dest_host.lower().rstrip(".") if dest_host else ""
+        sni_l = sni.lower().rstrip(".") if sni else ""
+        # Reality SNI must be the camouflage host, never the dial/panel address.
+        # SNI==dial (or dest==dial) → nginx keeps the connection on the panel cert → Happ n/a.
+        if dial and sni_l == dial:
+            sni = ""
+            sni_l = ""
+        if dial and dest_l == dial:
+            dest_host = ""
+            dest_l = ""
         ep["sni"] = sni or dest_host or "www.cloudflare.com"
+        if dial and str(ep["sni"]).lower().rstrip(".") == dial:
+            ep["sni"] = "www.cloudflare.com"
         ep["fp"] = fp
         ep["pbk"] = r.get("public_key") or ""
         sids = r.get("short_ids") or []

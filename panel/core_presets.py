@@ -303,19 +303,60 @@ def build_inbound_from_preset(key: str, fields: dict, *, ib_id: int = 0) -> dict
     return ib
 
 
-def sync_core_inbounds_from_presets(core: dict) -> list[dict]:
+def sanitize_reality_preset_fields(
+    fields: dict,
+    *,
+    forbidden_hosts: set[str] | None = None,
+    used_snis: set[str] | None = None,
+) -> str | None:
+    """Reset Reality SNI/dest away from panel/node domains. Returns note or None."""
+    if not isinstance(fields, dict):
+        return None
+    forbidden = {str(h).strip().lower().rstrip(".") for h in (forbidden_hosts or set()) if str(h or "").strip()}
+    used = {str(s).strip().lower().rstrip(".") for s in (used_snis or set()) if str(s or "").strip()}
+    sni = str(fields.get("sni") or "").strip().lower().rstrip(".")
+    dest_host = str(fields.get("dest") or "").split(":")[0].strip().lower().rstrip(".")
+    bad = (sni and sni in forbidden) or (dest_host and dest_host in forbidden)
+    if not bad:
+        if sni:
+            used.add(sni)
+            if used_snis is not None:
+                used_snis.add(sni)
+        return None
+    name, dest = P._pick_reality_camouflage(used | forbidden)
+    fields["sni"] = name
+    fields["dest"] = dest
+    if used_snis is not None:
+        used_snis.add(name.lower())
+    return f"SNI {sni or dest_host} → {name}"
+
+
+def sync_core_inbounds_from_presets(
+    core: dict,
+    *,
+    forbidden_hosts: set[str] | list[str] | None = None,
+) -> list[dict]:
     """Replace ``_preset`` inbounds from protocol_presets; keep legacy inbounds."""
     pp = ensure_protocol_presets(core)
     enabled = [k for k in (pp.get("enabled") or []) if k in PRESET_KEYS]
     existing = [i for i in (core.get("inbounds") or []) if isinstance(i, dict)]
     legacy = [i for i in existing if not i.get("_preset")]
     by_preset = {str(i.get("_preset")): i for i in existing if i.get("_preset")}
+    forbidden = {
+        str(h).strip().lower().rstrip(".")
+        for h in (forbidden_hosts or [])
+        if str(h or "").strip()
+    }
+    used_snis: set[str] = set()
 
     generated: list[dict] = []
     next_id = 1
     used_ids = {int(i.get("id") or 0) for i in legacy}
     for key in enabled:
         fields = pp.get(key) if isinstance(pp.get(key), dict) else default_preset_fields(key)
+        fields = dict(fields)
+        if key.startswith("reality") and forbidden:
+            sanitize_reality_preset_fields(fields, forbidden_hosts=forbidden, used_snis=used_snis)
         prev = by_preset.get(key)
         ib_id = int(prev.get("id") or 0) if prev else 0
         if ib_id <= 0 or ib_id in used_ids:
@@ -340,10 +381,35 @@ def sync_core_inbounds_from_presets(core: dict) -> list[dict]:
             fields["private_key"] = r.get("private_key") or fields.get("private_key") or ""
             fields["public_key"] = r.get("public_key") or fields.get("public_key") or ""
             fields["short_id"] = (r.get("short_ids") or [fields.get("short_id")])[0]
+            names = r.get("server_names") or []
+            if names:
+                fields["sni"] = names[0]
+            if r.get("dest"):
+                fields["dest"] = r.get("dest")
             pp[key] = fields
+            for n in names:
+                s = str(n).strip().lower().rstrip(".")
+                if s:
+                    used_snis.add(s)
 
     core["protocol_presets"] = pp
     core["inbounds"] = generated + legacy
+    if forbidden:
+        P.resolve_reality_sni_conflicts(core["inbounds"], forbidden_hosts=forbidden)
+        # Keep preset fields aligned after conflict resolution
+        for ib in core["inbounds"]:
+            key = ib.get("_preset")
+            if not key or not str(key).startswith("reality"):
+                continue
+            if not isinstance(pp.get(key), dict):
+                continue
+            r = ((ib.get("stream") or {}).get("reality") or {})
+            names = r.get("server_names") or []
+            if names:
+                pp[key]["sni"] = names[0]
+            if r.get("dest"):
+                pp[key]["dest"] = r.get("dest")
+        core["protocol_presets"] = pp
     return core["inbounds"]
 
 
@@ -411,11 +477,13 @@ def audit_core_presets(core: dict) -> list[str]:
                 s = str(sni or "").strip().lower().rstrip(".")
                 if not s:
                     continue
-                # Reality SNI == node domain → false-green health, Happ n/a
-                if share and s == share:
+                # Reality SNI == node/share domain, or SNI not in camouflage pool while
+                # dest points at the same host → false-green health, Happ n/a.
+                camouflage = {n.lower() for n, _ in P.REALITY_CAMOUFLAGE}
+                if (share and s == share) or (s and s == dest_host and s not in camouflage):
                     problems.append(
-                        f"{ib.get('tag') or ib.get('_preset')}: Reality SNI={s} совпадает с доменом ноды — "
-                        f"нужен mimic (например {dest_host or 'www.cloudflare.com'})"
+                        f"{ib.get('tag') or ib.get('_preset')}: Reality SNI={s} совпадает с доменом "
+                        f"панели/ноды — нужен mimic (например www.cloudflare.com)"
                     )
                 if P.front_mode(ib) != "sni":
                     continue

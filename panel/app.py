@@ -820,8 +820,9 @@ def _apply_xray(
                     xray.ensure_master_backhaul_front_inbound(store)
                 except Exception:
                     pass
-            # Front/certs use the real store (domains, base_path); Xray uses runtime
-            staged = front.stage(store)
+            # Front must see the same inbounds Xray runs (default-core view on master).
+            # Staging the flat store drops core preset Path/SNI locations → Happ n/a / nginx 404.
+            staged = front.stage(runtime)
             if not staged["ok"]:
                 return {"ok": False, "error": staged["error"], "verified": False}
     # xray -test / restart must NOT hold STORE_LOCK — login and toggles froze on it.
@@ -3221,11 +3222,15 @@ def _sync_xray_config() -> None:
         # Xray unchanged, but the nginx front may be missing or stale (fresh update, renewed certificate)
         with STORE_LOCK:
             store = _load_store()
-            staged = front.stage(store)
+            try:
+                front_view = cores_mod.store_view_for_master(store) if nodes_mod.is_master(store) else store
+            except Exception:
+                front_view = store
+            staged = front.stage(front_view)
             if staged["ok"]:
                 front.commit(staged)
             # iptables rules do not survive a reboot
-            xray.ban_inbound_ports(store)
+            xray.ban_inbound_ports(front_view)
             xray.enforce_conn_limits(store)
         _issue_front_certs(store)
     except Exception:
@@ -10409,18 +10414,25 @@ async def cores_panel_action(core_id: str, tab: str, action: str, request: Reque
                     "protocol_presets": pp,
                     "inbounds": list(ibs),
                 }
-                core_presets_mod.sync_core_inbounds_from_presets(holder)
+                try:
+                    forbidden = set(front.panel_domains(store))
+                    pub = front.public_domain(store)
+                    if pub:
+                        forbidden.add(pub)
+                except Exception:
+                    forbidden = set()
+                core_presets_mod.sync_core_inbounds_from_presets(holder, forbidden_hosts=forbidden)
+                sni_notes = P.resolve_reality_sni_conflicts(holder["inbounds"], forbidden_hosts=forbidden)
                 ibs[:] = holder["inbounds"]
                 core["protocol_presets"] = holder["protocol_presets"]
                 if not inherit:
                     core["inbounds"] = list(ibs)
                 core["updated_at"] = cores_mod.now_iso()
                 enabled = core_presets_mod.presets_summary(core)
-                flash(
-                    request,
-                    f"Пресеты: {', '.join(enabled) if enabled else 'нет'} → inbounds обновлены",
-                    "info",
-                )
+                msg = f"Пресеты: {', '.join(enabled) if enabled else 'нет'} → inbounds обновлены"
+                if sni_notes:
+                    msg += " · " + "; ".join(sni_notes[:2])
+                flash(request, msg, "info")
             elif action == "toggle":
                 ib_id = _int(form.get("id"))
                 ib = next((i for i in ibs if i.get("id") == ib_id), None)
@@ -10478,8 +10490,16 @@ async def cores_panel_action(core_id: str, tab: str, action: str, request: Reque
                 ib.pop("_preset", None)
                 if is_new:
                     ibs.append(ib)
-                # Unique Reality SNI per inbound (nginx :443 can only map one port per SNI)
-                sni_fix = P.resolve_reality_sni_conflicts(ibs)
+                # Unique Reality SNI per inbound (nginx :443 can only map one port per SNI);
+                # never keep panel/public domain as Reality camouflage.
+                try:
+                    _forbid = set(front.panel_domains(store))
+                    _pub = front.public_domain(store)
+                    if _pub:
+                        _forbid.add(_pub)
+                except Exception:
+                    _forbid = set()
+                sni_fix = P.resolve_reality_sni_conflicts(ibs, forbidden_hosts=_forbid)
                 if is_new:
                     msg = f"Inbound {ib.get('tag')} добавлен (legacy)"
                 else:
@@ -10783,8 +10803,13 @@ async def cores_panel_action(core_id: str, tab: str, action: str, request: Reque
             return go(back)
 
     # Do not block the browser on xray -test / restart (that froze login and toggles).
+    # Inbounds/presets change nginx Path+SNI maps — must not use xray_only (skips front).
     if apply_live:
-        ops.start_job("xray-live", lambda: _apply_xray(_load_store(), xray_only=True))
+        need_front = tab == "inbounds"
+        ops.start_job(
+            "xray-live",
+            lambda front=need_front: _apply_xray(_load_store(), xray_only=not front),
+        )
     # fetch() + redirect:manual loses Set-Cookie flash — return JSON toast payload instead.
     if _is_ajax(request):
         fl = pop_flash(request) or {}
@@ -10886,7 +10911,8 @@ async def cores_apply(core_id: str, request: Request):
             except Exception:
                 pass
             if inherit or c0.get("is_default"):
-                xr = _apply_xray(_load_store(), xray_only=True)
+                # Full apply: presets/inbounds need nginx Path+SNI refresh, not xray_only.
+                xr = _apply_xray(_load_store(), xray_only=False)
                 if not xr.get("ok"):
                     return {"ok": False, "error": xr.get("error") or "xray", "log": f"nodes={ok_n}"}
             return {"ok": True, "log": f"nodes_synced={ok_n}"}
