@@ -1183,8 +1183,15 @@ def endpoint_for(ib: dict, ident: dict, host: str, remark: str) -> dict | None:
         ep["allow_insecure"] = bool(t.get("allow_insecure"))
     elif sec == "reality":
         r = st.get("reality") or {}
-        names = r.get("server_names") or []
-        ep["sni"] = names[0] if names else str(r.get("dest") or "").split(":")[0]
+        names = [str(n).strip() for n in (r.get("server_names") or []) if str(n).strip()]
+        dest_host = str(r.get("dest") or "").split(":")[0].strip()
+        sni = names[0] if names else dest_host
+        dial = str(ep.get("address") or ib.get("share_host") or host or "").strip().lower().rstrip(".")
+        # Reality SNI must be the camouflage host (dest), never the dial address.
+        # SNI==node domain → nginx sends traffic to panel TLS → Happ n/a.
+        if sni and dial and sni.lower().rstrip(".") == dial:
+            sni = dest_host or "www.cloudflare.com"
+        ep["sni"] = sni or dest_host or "www.cloudflare.com"
         ep["fp"] = fp
         ep["pbk"] = r.get("public_key") or ""
         sids = r.get("short_ids") or []

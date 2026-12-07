@@ -402,23 +402,47 @@ def audit_core_presets(core: dict) -> list[str]:
     for ib in core.get("inbounds") or []:
         if not isinstance(ib, dict) or not ib.get("_preset"):
             continue
-        if P.front_mode(ib) != "sni":
+        share = str(ib.get("share_host") or "").strip().lower().rstrip(".")
+        if P.front_mode(ib) == "sni" or str(((ib.get("stream") or {}).get("security") or "")) == "reality":
+            r = ((ib.get("stream") or {}).get("reality") or {})
+            dest_host = str(r.get("dest") or "").split(":")[0].strip().lower().rstrip(".")
+            for sni in r.get("server_names") or []:
+                s = str(sni or "").strip().lower().rstrip(".")
+                if not s:
+                    continue
+                # Reality SNI == node domain → false-green health, Happ n/a
+                if share and s == share:
+                    problems.append(
+                        f"{ib.get('tag') or ib.get('_preset')}: Reality SNI={s} совпадает с доменом ноды — "
+                        f"нужен mimic (например {dest_host or 'www.cloudflare.com'})"
+                    )
+                if P.front_mode(ib) != "sni":
+                    continue
+                prev = snis.get(s)
+                tag = str(ib.get("tag") or ib.get("_preset") or "")
+                if prev and prev != tag:
+                    problems.append(f"SNI {s} занят и {prev}, и {tag}")
+                else:
+                    snis[s] = tag
+        if P.front_mode(ib) == "sni":
+            warn = verify_preset_front(ib)
+            if warn:
+                problems.append(warn)
+            if ib.get("_front_warn"):
+                problems.append(str(ib.get("_front_warn")))
+    # Also scan preset fields (UI) before inbounds exist
+    pp = core.get("protocol_presets") if isinstance(core.get("protocol_presets"), dict) else {}
+    for key in enabled_preset_keys(core):
+        if not key.startswith("reality"):
             continue
-        for sni in ((ib.get("stream") or {}).get("reality") or {}).get("server_names") or []:
-            s = str(sni or "").strip().lower().rstrip(".")
-            if not s:
-                continue
-            prev = snis.get(s)
-            tag = str(ib.get("tag") or ib.get("_preset") or "")
-            if prev and prev != tag:
-                problems.append(f"SNI {s} занят и {prev}, и {tag}")
-            else:
-                snis[s] = tag
-        warn = verify_preset_front(ib)
-        if warn:
-            problems.append(warn)
-        if ib.get("_front_warn"):
-            problems.append(str(ib.get("_front_warn")))
+        f = pp.get(key) if isinstance(pp.get(key), dict) else {}
+        sni = str(f.get("sni") or "").strip().lower().rstrip(".")
+        dest_host = str(f.get("dest") or "").split(":")[0].strip().lower().rstrip(".")
+        # Heuristic: SNI looks like the panel node hostname (has no common CDN mimic)
+        if sni and dest_host and sni == dest_host and not f.get("direct"):
+            # dest==sni is OK for Reality (both cloudflare). Only warn when it is NOT a CDN mimic
+            # and matches typical node naming — handled via inbound share_host check above.
+            pass
     return problems
 
 

@@ -3145,9 +3145,12 @@ def _fill_inbound_share_host(store: dict, ib: dict, host: str) -> dict:
         elif sec == "reality":
             reality = dict(st.get("reality") or {})
             names = list(reality.get("server_names") or [])
-            # Keep camouflage names; only seed when the list is completely empty
+            # Camouflage SNI only — NEVER seed with share_host/node domain.
+            # Using dc.example as Reality SNI makes health TCP+TLS look green
+            # (panel cert) while Happ Reality handshake fails → n/a.
             if not any(str(n or "").strip() for n in names):
-                reality["server_names"] = [str(out.get("share_host") or host)]
+                dest_host = str(reality.get("dest") or "").split(":")[0].strip()
+                reality["server_names"] = [dest_host or "www.cloudflare.com"]
                 st["reality"] = reality
     return out
 

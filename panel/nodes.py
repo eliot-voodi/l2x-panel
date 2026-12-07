@@ -4795,18 +4795,9 @@ def remap_inbounds_for_host(
                 tls[ckey] = new_path
             if not tls.get("cert_file"):
                 tls["key_file"] = ""
-        reality = stream.get("reality")
-        if isinstance(reality, dict):
-            names = reality.get("server_names")
-            if isinstance(names, list) and names:
-                reality["server_names"] = [
-                    _swap(str(n)) if _normalize_domain(str(n)) in old else n for n in names
-                ]
-            dest = str(reality.get("dest") or "")
-            if dest:
-                host_part, _, port = dest.partition(":")
-                if _normalize_domain(host_part) in old:
-                    reality["dest"] = f"{new_host}:{port or '443'}"
+        # Reality dest/serverNames are CDN camouflage — never rewrite to the node
+        # domain on push (that made subscription SNI=dc.qteam.me → Happ n/a while
+        # shallow health still looked green against the panel certificate).
         for key in ("ws", "httpupgrade", "xhttp", "splithttp"):
             cfg = stream.get(key)
             if isinstance(cfg, dict):
