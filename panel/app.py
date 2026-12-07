@@ -10411,8 +10411,11 @@ async def cores_panel_action(core_id: str, tab: str, action: str, request: Reque
         if tab == "inbounds":
             ibs = store.setdefault("inbounds", [])
             if action == "presets":
-                # Protocol presets (vpn-panel style) → generate _preset inbounds; keep legacy
-                pp = core_presets_mod.parse_presets_from_form(form)
+                # Protocol presets → generate _preset inbounds; keep legacy.
+                # Form/manual SNI·dest·keys win — no auto-swap to random camouflage.
+                pp = core_presets_mod.parse_presets_from_form(
+                    form, existing=core.get("protocol_presets") if isinstance(core.get("protocol_presets"), dict) else None,
+                )
                 holder = {
                     "protocol_presets": pp,
                     "inbounds": list(ibs),
@@ -10424,7 +10427,7 @@ async def cores_panel_action(core_id: str, tab: str, action: str, request: Reque
                         forbidden.add(pub)
                 except Exception:
                     forbidden = set()
-                core_presets_mod.sync_core_inbounds_from_presets(holder, forbidden_hosts=forbidden)
+                core_presets_mod.sync_core_inbounds_from_presets(holder)
                 sni_notes = P.resolve_reality_sni_conflicts(holder["inbounds"], forbidden_hosts=forbidden)
                 ibs[:] = holder["inbounds"]
                 core["protocol_presets"] = holder["protocol_presets"]
@@ -10434,8 +10437,8 @@ async def cores_panel_action(core_id: str, tab: str, action: str, request: Reque
                 enabled = core_presets_mod.presets_summary(core)
                 msg = f"Пресеты: {', '.join(enabled) if enabled else 'нет'} → inbounds обновлены"
                 if sni_notes:
-                    msg += " · " + "; ".join(sni_notes[:2])
-                flash(request, msg, "info")
+                    msg += " · ⚠ " + "; ".join(sni_notes[:2])
+                flash(request, msg, "warn" if sni_notes else "info")
             elif action == "toggle":
                 ib_id = _int(form.get("id"))
                 ib = next((i for i in ibs if i.get("id") == ib_id), None)

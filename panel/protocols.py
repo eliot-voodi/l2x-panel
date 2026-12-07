@@ -425,14 +425,10 @@ def resolve_reality_sni_conflicts(
     *,
     forbidden_hosts: list[str] | set[str] | None = None,
 ) -> list[str]:
-    """Fix only broken Reality SNI/dest (= panel/node domain). Keep manual values otherwise.
+    """Report Reality SNI problems — never rewrite admin-entered SNI/dest.
 
-    Panel-domain SNI collides with the HTTPS site on :443 → health green, Happ n/a —
-    those are rewritten to a free camouflage host.
-
-    Duplicate SNIs across non-direct presets are reported but **not** rewritten: the
-    admin chose them manually; nginx can only publish one port per SNI, so the UI/audit
-    must warn instead of silently swapping mimic hosts.
+    Manual values always win. Panel-domain / duplicate SNIs are warnings only
+    (nginx may not publish them); the operator must change fields themselves.
     """
     notes: list[str] = []
     used: dict[str, str] = {}
@@ -450,31 +446,26 @@ def resolve_reality_sni_conflicts(
         if (st.get("security") or "") != "reality":
             continue
         ensure_inbound_shape(ib)
-        r = (ib.get("stream") or {}).setdefault("reality", {})
+        r = (ib.get("stream") or {}).get("reality") or {}
         names = [str(n).strip().lower() for n in (r.get("server_names") or []) if str(n).strip()]
         if not names:
             continue
         primary = names[0]
         dest_host = str(r.get("dest") or "").split(":")[0].strip().lower().rstrip(".")
         share = str(ib.get("share_host") or "").strip().lower().rstrip(".")
-        bad_panel = primary in forbidden or dest_host in forbidden or (share and primary == share)
-        if bad_panel:
-            old = primary
-            new_name, new_dest = _pick_reality_camouflage(set(used) | forbidden)
-            r["server_names"] = [new_name]
-            r["dest"] = new_dest
-            used[new_name.lower()] = str(ib.get("tag") or "?")
+        tag = str(ib.get("tag") or "?")
+        if primary in forbidden or dest_host in forbidden or (share and primary == share):
             notes.append(
-                f"{ib.get('tag')}: Reality SNI «{old}» = панель/нода → «{new_name}»"
+                f"{tag}: Reality SNI/dest = домен панели — nginx не пустит этот SNI; "
+                f"смените вручную (например www.cloudflare.com)"
             )
-            continue
         if primary in used:
             notes.append(
-                f"{ib.get('tag')}: SNI «{primary}» уже у {used[primary]} — "
-                f"смените вручную или включите Direct (автоматически не трогаем)"
+                f"{tag}: SNI «{primary}» уже у {used[primary]} — "
+                f"смените вручную или Direct (автоматически не меняем)"
             )
-            continue
-        used[primary] = str(ib.get("tag") or "?")
+        else:
+            used[primary] = tag
     return notes
 
 

@@ -117,16 +117,20 @@ def ensure_protocol_presets(core: dict) -> dict:
     return core["protocol_presets"]
 
 
-def parse_presets_from_form(form) -> dict[str, Any]:
-    """Build protocol_presets from HTML form fields (core panel)."""
+def parse_presets_from_form(form, existing: dict | None = None) -> dict[str, Any]:
+    """Build protocol_presets from HTML form fields (core panel).
+
+    Already-saved SNI/dest/keys/short_id/paths are kept when the form omits them —
+    never re-roll random defaults over manual values on every save.
+    """
+    existing = existing if isinstance(existing, dict) else {}
     enabled = [k for k in form.getlist("preset_enabled") if k in PRESET_KEYS]
     if not enabled:
         # checkbox omitted → keep at least one if any ports posted
         for k in PRESET_KEYS:
             if str(form.get(f"preset_{k}_on") or "") in ("1", "true", "on"):
                 enabled.append(k)
-    out = default_protocol_presets()
-    out["enabled"] = enabled or ["reality-tcp"]
+    out: dict[str, Any] = {"enabled": enabled or ["reality-tcp"]}
 
     def _int(name: str, default: int) -> int:
         try:
@@ -134,44 +138,79 @@ def parse_presets_from_form(form) -> dict[str, Any]:
         except (TypeError, ValueError):
             return default
 
+    def _prev(key: str) -> dict:
+        cur = existing.get(key)
+        return dict(cur) if isinstance(cur, dict) else {}
+
     for key in PRESET_KEYS:
+        prev = _prev(key)
+        # Prefer last saved fields; fill holes from defaults (random only when missing).
         fields = default_preset_fields(key)
+        for k, v in prev.items():
+            if v is not None and v != "":
+                fields[k] = v
         prefix = f"preset_{key}_"
-        fields["port"] = _int(prefix + "port", fields["port"])
+        fields["port"] = _int(prefix + "port", int(fields.get("port") or PRESET_META[key]["default_port"]))
         fields["direct"] = str(form.get(prefix + "direct") or "") in ("1", "true", "on")
-        fp = str(form.get(prefix + "fp") or fields["fp"]).strip()
+        fp = str(form.get(prefix + "fp") or fields.get("fp") or "firefox").strip()
         fields["fp"] = fp if fp in FP_OPTIONS else "firefox"
-        fields["remark"] = str(form.get(prefix + "remark") or fields["remark"]).strip()[:80]
+        remark_raw = form.get(prefix + "remark")
+        if remark_raw is not None and str(remark_raw).strip():
+            fields["remark"] = str(remark_raw).strip()[:80]
         if key.startswith("reality"):
-            fields["sni"] = str(form.get(prefix + "sni") or fields["sni"]).strip().lower().rstrip(".")
-            dest = str(form.get(prefix + "dest") or "").strip()
-            if not dest:
-                dest = f"{fields['sni']}:443"
-            fields["dest"] = dest
-            sid = str(form.get(prefix + "short_id") or fields["short_id"]).strip().lower()
+            # Form values always win when present (including panel domain — no auto-swap).
+            sni_raw = form.get(prefix + "sni")
+            if sni_raw is not None and str(sni_raw).strip():
+                fields["sni"] = str(sni_raw).strip().lower().rstrip(".")
+                fields["sni_manual"] = True
+            dest_raw = form.get(prefix + "dest")
+            if dest_raw is not None and str(dest_raw).strip():
+                fields["dest"] = str(dest_raw).strip()
+                fields["dest_manual"] = True
+            elif fields.get("sni") and not fields.get("dest"):
+                fields["dest"] = f"{fields['sni']}:443"
+            sid = str(form.get(prefix + "short_id") or "").strip().lower()
             if sid and len(sid) % 2 == 0 and all(c in "0123456789abcdef" for c in sid):
                 fields["short_id"] = sid
-            fields["private_key"] = str(form.get(prefix + "private_key") or "").strip()
-            fields["public_key"] = str(form.get(prefix + "public_key") or "").strip()
+            # else keep prev/default already in fields — do not re-roll
+            pk = str(form.get(prefix + "private_key") or "").strip()
+            pub = str(form.get(prefix + "public_key") or "").strip()
+            if pk:
+                fields["private_key"] = pk
+            if pub:
+                fields["public_key"] = pub
+            # Keep manual flags from previous save
+            if prev.get("sni_manual"):
+                fields["sni_manual"] = True
+            if prev.get("dest_manual"):
+                fields["dest_manual"] = True
         if key in ("reality-grpc", "grpc"):
-            svc = str(form.get(prefix + "grpc_service") or fields.get("grpc_service") or "grpc").strip()
-            fields["grpc_service"] = svc or "grpc"
+            svc_raw = form.get(prefix + "grpc_service")
+            if svc_raw is not None and str(svc_raw).strip():
+                fields["grpc_service"] = str(svc_raw).strip()
+            elif not fields.get("grpc_service"):
+                fields["grpc_service"] = "grpc"
         if key == "ws":
-            path = str(form.get(prefix + "ws_path") or fields.get("ws_path") or "/ws").strip()
-            if not path.startswith("/"):
-                path = "/" + path
-            fields["ws_path"] = path
+            path_raw = form.get(prefix + "ws_path")
+            if path_raw is not None and str(path_raw).strip():
+                path = str(path_raw).strip()
+                if not path.startswith("/"):
+                    path = "/" + path
+                fields["ws_path"] = path
         if key in ("xhttp", "reality-xhttp"):
-            path = str(form.get(prefix + "xhttp_path") or fields.get("xhttp_path") or "/xh").strip()
-            if not path.startswith("/"):
-                path = "/" + path
-            fields["xhttp_path"] = path
+            path_raw = form.get(prefix + "xhttp_path")
+            if path_raw is not None and str(path_raw).strip():
+                path = str(path_raw).strip()
+                if not path.startswith("/"):
+                    path = "/" + path
+                fields["xhttp_path"] = path
             mode = str(form.get(prefix + "xhttp_mode") or fields.get("xhttp_mode") or "auto").strip().lower()
             if mode not in ("auto", "packet-up", "stream-up", "stream-one"):
                 mode = "auto"
             fields["xhttp_mode"] = mode
         if key in ("grpc", "ws", "xhttp"):
-            fields["sni_tls"] = str(form.get(prefix + "sni_tls") or fields.get("sni_tls") or "").strip().lower().rstrip(".")
+            if form.get(prefix + "sni_tls") is not None:
+                fields["sni_tls"] = str(form.get(prefix + "sni_tls") or "").strip().lower().rstrip(".")
         out[key] = fields
     return out
 
@@ -336,18 +375,17 @@ def sync_core_inbounds_from_presets(
     *,
     forbidden_hosts: set[str] | list[str] | None = None,
 ) -> list[dict]:
-    """Replace ``_preset`` inbounds from protocol_presets; keep legacy inbounds."""
+    """Replace ``_preset`` inbounds from protocol_presets; keep legacy inbounds.
+
+    Never auto-rewrites Reality SNI/dest/keys — manual form values are authoritative.
+    ``forbidden_hosts`` is unused (kept for call-site compatibility).
+    """
+    del forbidden_hosts  # warnings only via resolve_reality_sni_conflicts at call sites
     pp = ensure_protocol_presets(core)
     enabled = [k for k in (pp.get("enabled") or []) if k in PRESET_KEYS]
     existing = [i for i in (core.get("inbounds") or []) if isinstance(i, dict)]
     legacy = [i for i in existing if not i.get("_preset")]
     by_preset = {str(i.get("_preset")): i for i in existing if i.get("_preset")}
-    forbidden = {
-        str(h).strip().lower().rstrip(".")
-        for h in (forbidden_hosts or [])
-        if str(h or "").strip()
-    }
-    used_snis: set[str] = set()
 
     generated: list[dict] = []
     next_id = 1
@@ -355,9 +393,25 @@ def sync_core_inbounds_from_presets(
     for key in enabled:
         fields = pp.get(key) if isinstance(pp.get(key), dict) else default_preset_fields(key)
         fields = dict(fields)
-        if key.startswith("reality") and forbidden:
-            sanitize_reality_preset_fields(fields, forbidden_hosts=forbidden, used_snis=used_snis)
         prev = by_preset.get(key)
+        # Prefer stable secrets already on the inbound when form/store left them empty
+        if prev and key.startswith("reality"):
+            pr = ((prev.get("stream") or {}).get("reality") or {})
+            if not fields.get("private_key") and pr.get("private_key"):
+                fields["private_key"] = pr.get("private_key")
+            if not fields.get("public_key") and pr.get("public_key"):
+                fields["public_key"] = pr.get("public_key")
+            if not fields.get("short_id"):
+                sids = pr.get("short_ids") or []
+                if sids:
+                    fields["short_id"] = sids[0]
+            # Keep prior SNI/dest if somehow blank (never invent a new mimic)
+            if not fields.get("sni"):
+                names = pr.get("server_names") or []
+                if names:
+                    fields["sni"] = names[0]
+            if not fields.get("dest") and pr.get("dest"):
+                fields["dest"] = pr.get("dest")
         ib_id = int(prev.get("id") or 0) if prev else 0
         if ib_id <= 0 or ib_id in used_ids:
             while next_id in used_ids:
@@ -365,50 +419,24 @@ def sync_core_inbounds_from_presets(
             ib_id = next_id
             next_id += 1
         used_ids.add(ib_id)
-        # Preserve traffic counters from previous generated inbound
         ib = build_inbound_from_preset(key, fields, ib_id=ib_id)
         if prev and isinstance(prev.get("traffic"), dict):
             ib["traffic"] = copy.deepcopy(prev["traffic"])
-        # Sanity: generated inbound must map to sni/http/direct via existing front.py
         mismatch = verify_preset_front(ib)
         if mismatch:
             ib["_front_warn"] = mismatch
         generated.append(ib)
-        # Write back generated secrets only — never overwrite manual SNI/dest from form.
         if key.startswith("reality"):
             r = (ib.get("stream") or {}).get("reality") or {}
             fields = dict(fields)
             fields["private_key"] = r.get("private_key") or fields.get("private_key") or ""
             fields["public_key"] = r.get("public_key") or fields.get("public_key") or ""
             fields["short_id"] = (r.get("short_ids") or [fields.get("short_id")])[0]
-            # sni/dest: keep whatever the admin typed (sanitize already fixed panel-domain)
+            # Do not copy inbound sni/dest back over manual fields
             pp[key] = fields
-            sni = str(fields.get("sni") or "").strip().lower().rstrip(".")
-            if sni:
-                used_snis.add(sni)
 
     core["protocol_presets"] = pp
     core["inbounds"] = generated + legacy
-    if forbidden:
-        notes = P.resolve_reality_sni_conflicts(core["inbounds"], forbidden_hosts=forbidden)
-        # Only sync sni/dest back when we had to replace a panel-domain value.
-        if notes:
-            for ib in core["inbounds"]:
-                key = ib.get("_preset")
-                if not key or not str(key).startswith("reality"):
-                    continue
-                if not isinstance(pp.get(key), dict):
-                    continue
-                tag = str(ib.get("tag") or "")
-                if not any(tag and tag in n and "панель/нода" in n for n in notes):
-                    continue
-                r = ((ib.get("stream") or {}).get("reality") or {})
-                names = r.get("server_names") or []
-                if names:
-                    pp[key]["sni"] = names[0]
-                if r.get("dest"):
-                    pp[key]["dest"] = r.get("dest")
-            core["protocol_presets"] = pp
     return core["inbounds"]
 
 
