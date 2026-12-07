@@ -2713,14 +2713,29 @@ def build_payload(store: dict, node: dict, build_config) -> dict:
     if mirror or dc:
         node["sync_clients"] = True
         node["sync_inbounds"] = True
-    # Resolve core view (inbounds/outbounds/routes/…) — master clients stay global
+    # Resolve core view (inbounds/outbounds/routes/…) — master clients stay global.
+    # Mirror used to force cfg_store=store and core=None, so a mirror+direct node
+    # (dc.qteam.me) never received its assigned core presets — only leftover
+    # master/legacy inbounds → Direct :8444 Connection refused while UI looked synced.
+    # fi.ro0t.dev works because mirror=False. Fix: when the node has a snapshot core,
+    # always ship that core's slices even if mirror=True (mirror still copies clients/peers).
+    core = None
+    use_core_slices = False
     try:
         import cores as cores_mod
         cores_mod.ensure_cores(store)
-        cfg_store = store if mirror else cores_mod.store_view_for_node(store, node)
-        core = None if mirror else cores_mod.core_for_node(store, node)
+        core = cores_mod.core_for_node(store, node)
+        use_core_slices = bool(
+            core
+            and not core.get("inherit_master")
+            and str(node.get("core_id") or "").strip()
+        )
+        if mirror and not use_core_slices:
+            cfg_store = store
+        else:
+            cfg_store = cores_mod.store_view_for_node(store, node)
         # Guard: materialize protocol_presets → inbounds before shipping to agent
-        if core and not core.get("inherit_master"):
+        if use_core_slices:
             try:
                 import core_presets as _cp
                 if _cp.ensure_core_inbounds_synced(core):
@@ -2730,6 +2745,7 @@ def build_payload(store: dict, node: dict, build_config) -> dict:
     except Exception:
         cfg_store = store
         core = None
+        use_core_slices = False
     # NAT/reverse/l2x tunnel: no bridge inbound — egress is reverse portal or SOCKS tunnel.
     # Public Direct/bridge nodes always get a bridge listener so peer mesh outbounds
     # (node_* on neighboring cores) can dial even while those outbounds stay disabled.
@@ -2747,7 +2763,7 @@ def build_payload(store: dict, node: dict, build_config) -> dict:
         and i.get("tag") not in (MASTER_BACKHAUL_TAG, "rv-in", "node-bridge")
     ]
     # PasarGuard exclude_inbound_tags (also applied in store_view; re-apply for safety)
-    if core and not mirror:
+    if core and use_core_slices:
         try:
             import cores as _cores
             inbounds = _cores.apply_exclude_inbounds(inbounds, core)
@@ -2943,7 +2959,7 @@ def build_payload(store: dict, node: dict, build_config) -> dict:
     cores_out: list = []
     try:
         import copy as _copy
-        if mirror:
+        if mirror and not use_core_slices:
             cores_out = _copy.deepcopy([
                 c for c in (store.get("cores") or []) if isinstance(c, dict)
             ])
@@ -2955,7 +2971,7 @@ def build_payload(store: dict, node: dict, build_config) -> dict:
     # Rewrite groups for this node: orphan / other-core refs → this node's core id
     # so clients land on the pushed inbounds (fixes empty Xray clients on agents).
     push_core_id = str((core or {}).get("id") or node.get("core_id") or "").strip()
-    if push_core_id and groups_out and not mirror:
+    if push_core_id and groups_out and use_core_slices:
         fixed_groups = []
         for g in groups_out:
             if not isinstance(g, dict):
