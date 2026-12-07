@@ -346,6 +346,82 @@ def sync_core_inbounds_from_presets(core: dict) -> list[dict]:
     return core["inbounds"]
 
 
+def enabled_preset_keys(core: dict) -> list[str]:
+    pp = ensure_protocol_presets(core)
+    return [k for k in (pp.get("enabled") or []) if k in PRESET_KEYS]
+
+
+def preset_keys_present(core: dict) -> set[str]:
+    """``_preset`` keys currently materialized as core inbounds."""
+    out: set[str] = set()
+    for ib in core.get("inbounds") or []:
+        if not isinstance(ib, dict):
+            continue
+        key = str(ib.get("_preset") or "").strip()
+        if key in PRESET_KEYS:
+            out.add(key)
+    return out
+
+
+def presets_out_of_sync(core: dict) -> list[str]:
+    """Enabled preset keys missing from core.inbounds (the dc/IN failure mode)."""
+    have = preset_keys_present(core)
+    return [k for k in enabled_preset_keys(core) if k not in have]
+
+
+def ensure_core_inbounds_synced(core: dict) -> bool:
+    """Materialize enabled presets into ``core.inbounds`` when out of sync.
+
+    Returns True when inbounds were rebuilt. Safe to call on every ensure/push:
+    no-op when already matched. Prevents shipping empty inbounds to agents while
+    protocol_presets.enabled is non-empty (health fails / nginx has no SNI map).
+    """
+    if not isinstance(core, dict):
+        return False
+    missing = presets_out_of_sync(core)
+    # Also rebuild when stale _preset inbounds exist for disabled keys only if
+    # enabled set is non-empty and any enabled key is missing.
+    if not missing:
+        return False
+    sync_core_inbounds_from_presets(core)
+    return True
+
+
+def audit_core_presets(core: dict) -> list[str]:
+    """Human-readable structural problems for a core's presets (no network)."""
+    problems: list[str] = []
+    if not isinstance(core, dict):
+        return ["ядро повреждено"]
+    missing = presets_out_of_sync(core)
+    if missing:
+        problems.append(
+            "пресеты включены, но inbounds не созданы: " + ", ".join(missing)
+        )
+    # Duplicate Reality SNI across non-direct presets → nginx map keeps one route
+    snis: dict[str, str] = {}
+    for ib in core.get("inbounds") or []:
+        if not isinstance(ib, dict) or not ib.get("_preset"):
+            continue
+        if P.front_mode(ib) != "sni":
+            continue
+        for sni in ((ib.get("stream") or {}).get("reality") or {}).get("server_names") or []:
+            s = str(sni or "").strip().lower().rstrip(".")
+            if not s:
+                continue
+            prev = snis.get(s)
+            tag = str(ib.get("tag") or ib.get("_preset") or "")
+            if prev and prev != tag:
+                problems.append(f"SNI {s} занят и {prev}, и {tag}")
+            else:
+                snis[s] = tag
+        warn = verify_preset_front(ib)
+        if warn:
+            problems.append(warn)
+        if ib.get("_front_warn"):
+            problems.append(str(ib.get("_front_warn")))
+    return problems
+
+
 def is_legacy_inbound(ib: dict) -> bool:
     return isinstance(ib, dict) and not ib.get("_preset")
 
@@ -421,7 +497,15 @@ def check_preset_health(store: dict, core: dict) -> dict[str, Any]:
     """Probe enabled presets from the panel (TCP + TLS), like vpn-panel ``/check``.
 
     Non-direct presets are published on :443 (nginx); direct presets use their own port.
+    Structural issues (presets not materialized, SNI collisions) are reported first so
+    operators see why probes would fail before the network check runs.
     """
+    # Auto-heal empty inbounds before probing — same path master uses on push.
+    try:
+        ensure_core_inbounds_synced(core)
+    except Exception:
+        pass
+    structural = audit_core_presets(core)
     pp = ensure_protocol_presets(core)
     enabled = [k for k in (pp.get("enabled") or []) if k in PRESET_KEYS]
     try:
@@ -456,6 +540,17 @@ def check_preset_health(store: dict, core: dict) -> dict[str, Any]:
             "error": "нет хоста для проверки (назначьте ноду ядру или задайте публичный домен)",
             "results": [],
             "xray": None,
+            "structural": structural,
+        }
+    if structural and any("inbounds не созданы" in p for p in structural):
+        return {
+            "ok": False,
+            "error": structural[0],
+            "results": [],
+            "xray": None,
+            "structural": structural,
+            "hosts": hosts,
+            "hint": "Пресеты включены, но inbounds пустые — сохраните ядро или дождитесь авто-синка, затем Sync ноды.",
         }
 
     results: list[dict[str, Any]] = []
@@ -504,10 +599,15 @@ def check_preset_health(store: dict, core: dict) -> dict[str, Any]:
         xray_info = None
 
     any_ok = any(r.get("ok") for r in results) if results else False
-    return {
+    out: dict[str, Any] = {
         "ok": any_ok if results else False,
         "results": results,
         "xray": xray_info,
         "hosts": hosts,
         "hint": "Проверка с панели: TCP и TLS-рукопожатие. Полный прогон через прокси не делается.",
     }
+    if structural:
+        out["structural"] = structural
+        if not out["ok"] and not out.get("error"):
+            out["error"] = structural[0]
+    return out

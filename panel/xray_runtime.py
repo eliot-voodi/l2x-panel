@@ -1835,6 +1835,68 @@ def _core_ids_covering_inbound_tags(store: dict, tags: list[str]) -> list[str]:
     return picked
 
 
+def heal_group_core_refs(store: dict, *, fallback_core_id: str = "") -> list[str]:
+    """Remap group.cores that point at missing core ids (agent after master push).
+
+    Without this, ``core_mode=select`` + foreign ``core_m…`` yields empty inbound
+    tags → Xray clients stay empty even when store.inbounds has presets.
+    Returns human-readable fix notes.
+    """
+    notes: list[str] = []
+    try:
+        import cores as cores_mod
+        cores = list(cores_mod.ensure_cores(store) or [])
+    except Exception:
+        cores = [c for c in (store.get("cores") or []) if isinstance(c, dict)]
+    known = {str(c.get("id") or "").strip() for c in cores if c.get("id")}
+    known.discard("")
+    fb = str(fallback_core_id or "").strip()
+    if not fb or fb not in known:
+        fb = ""
+        for c in cores:
+            if isinstance(c, dict) and c.get("is_default") and c.get("id"):
+                fb = str(c["id"])
+                break
+        if not fb and cores:
+            fb = str(cores[0].get("id") or "").strip()
+    if not fb:
+        return notes
+    for g in store.get("groups") or []:
+        if not isinstance(g, dict):
+            continue
+        cores_list = [str(x).strip() for x in (g.get("cores") or []) if str(x).strip()]
+        if not cores_list:
+            continue
+        new_cores: list[str] = []
+        changed = False
+        for cid in cores_list:
+            if cid in known:
+                if cid not in new_cores:
+                    new_cores.append(cid)
+            else:
+                changed = True
+                if fb not in new_cores:
+                    new_cores.append(fb)
+        if changed:
+            notes.append(
+                f"group {g.get('name') or g.get('id')}: orphan core → {fb}"
+            )
+            g["cores"] = new_cores
+            if g.get("core_mode") not in ("all", "select"):
+                g["core_mode"] = "select"
+        # Drop legacy inbound tags that do not exist on this node
+        have_tags = {
+            str(ib.get("tag") or "").strip()
+            for ib in (store.get("inbounds") or [])
+            if isinstance(ib, dict) and ib.get("tag")
+        }
+        if have_tags and isinstance(g.get("inbounds"), list) and g.get("inbounds"):
+            filtered = [t for t in g["inbounds"] if str(t).strip() in have_tags]
+            if filtered != list(g.get("inbounds") or []):
+                g["inbounds"] = filtered
+    return notes
+
+
 def ensure_groups(store: dict) -> list[dict]:
     groups = store.setdefault("groups", [])
     if not isinstance(groups, list):
@@ -1877,7 +1939,14 @@ def ensure_groups(store: dict) -> list[dict]:
         g.setdefault("outbound", "")
         cleaned.append(g)
     store["groups"] = cleaned
-    return cleaned
+    # Agent / stale mirror: foreign core ids must not zero-out client inbounds.
+    try:
+        ns = (store.get("settings") or {}).get("nodes") or {}
+        fb = str(ns.get("upstream_core_id") or "").strip()
+        heal_group_core_refs(store, fallback_core_id=fb)
+    except Exception:
+        pass
+    return store["groups"]
 
 
 def _inbound_tags_for_core_ids(store: dict, core_ids: list[str]) -> list[str]:
@@ -1933,20 +2002,43 @@ def group_inbound_tags(store: dict, group: dict | None) -> list[str]:
         return []
     core_mode = str(group.get("core_mode") or "").strip().lower()
     cores = [str(x).strip() for x in (group.get("cores") or []) if str(x).strip()]
+
+    def _legacy_select_tags() -> list[str]:
+        legacy = [str(t).strip() for t in (group.get("inbounds") or []) if str(t).strip()]
+        if not legacy:
+            return []
+        have = {
+            str(ib.get("tag") or "").strip()
+            for ib in (store.get("inbounds") or [])
+            if isinstance(ib, dict) and ib.get("tag")
+        }
+        if have:
+            hit = [t for t in legacy if t in have]
+            if hit:
+                return hit
+        return legacy
+
     if core_mode == "select":
         if cores:
-            return _inbound_tags_for_core_ids(store, cores)
+            tags = _inbound_tags_for_core_ids(store, cores)
+            if tags:
+                return tags
+            # Orphan core ids on agent: fall back to explicit inbound list / live tags
+            legacy = _legacy_select_tags()
+            if legacy:
+                return legacy
+            return []
         return []  # select with empty cores → none (form should prevent)
     if core_mode == "all":
         # If never migrated and still has explicit legacy inbound list, honor it
         if not cores and list_mode(group, list_key="inbounds", mode_key="ib_mode") == "select":
-            legacy = [str(t).strip() for t in (group.get("inbounds") or []) if str(t).strip()]
+            legacy = _legacy_select_tags()
             if legacy:
                 return legacy
         return []  # all
     # core_mode unset — legacy only
     if list_mode(group, list_key="inbounds", mode_key="ib_mode") == "select":
-        return [str(t).strip() for t in (group.get("inbounds") or []) if str(t).strip()]
+        return _legacy_select_tags()
     return []
 
 

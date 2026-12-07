@@ -168,10 +168,13 @@ def refresh_core_from_master(store: dict, core: dict) -> dict:
 
 
 def _ensure_core_presets(core: dict) -> None:
-    """Attach protocol_presets container (vpn-panel style) without wiping legacy inbounds."""
+    """Attach protocol_presets and materialize enabled presets into core.inbounds."""
     try:
         import core_presets as cp
         cp.ensure_protocol_presets(core)
+        # Snapshot cores only — inherit_master uses live store.inbounds.
+        if not core.get("inherit_master"):
+            cp.ensure_core_inbounds_synced(core)
     except Exception:
         core.setdefault("protocol_presets", {
             "enabled": ["reality-tcp"],
@@ -544,6 +547,13 @@ def store_view_for_node(store: dict, node: dict) -> dict:
     the live master list into a snapshot core.
     """
     core = core_for_node(store, node)
+    # Materialize presets before reading inbounds — otherwise agents get bridge-only.
+    if not core.get("inherit_master"):
+        try:
+            import core_presets as cp
+            cp.ensure_core_inbounds_synced(core)
+        except Exception:
+            pass
     out = dict(store)
     if core.get("inherit_master"):
         # Still apply exclude/fallback filters on live master slices

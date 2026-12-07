@@ -2719,6 +2719,14 @@ def build_payload(store: dict, node: dict, build_config) -> dict:
         cores_mod.ensure_cores(store)
         cfg_store = store if mirror else cores_mod.store_view_for_node(store, node)
         core = None if mirror else cores_mod.core_for_node(store, node)
+        # Guard: materialize protocol_presets → inbounds before shipping to agent
+        if core and not core.get("inherit_master"):
+            try:
+                import core_presets as _cp
+                if _cp.ensure_core_inbounds_synced(core):
+                    cfg_store = cores_mod.store_view_for_node(store, node)
+            except Exception:
+                pass
     except Exception:
         cfg_store = store
         core = None
@@ -2931,6 +2939,40 @@ def build_payload(store: dict, node: dict, build_config) -> dict:
     except Exception:
         groups_out = list(store.get("groups") or [])
 
+    # Ship core profile(s) so agent group.cores resolve and presets stay in sync.
+    cores_out: list = []
+    try:
+        import copy as _copy
+        if mirror:
+            cores_out = _copy.deepcopy([
+                c for c in (store.get("cores") or []) if isinstance(c, dict)
+            ])
+        elif core:
+            cores_out = [_copy.deepcopy(core)]
+    except Exception:
+        cores_out = []
+
+    # Rewrite groups for this node: orphan / other-core refs → this node's core id
+    # so clients land on the pushed inbounds (fixes empty Xray clients on agents).
+    push_core_id = str((core or {}).get("id") or node.get("core_id") or "").strip()
+    if push_core_id and groups_out and not mirror:
+        fixed_groups = []
+        for g in groups_out:
+            if not isinstance(g, dict):
+                continue
+            gg = dict(g)
+            gcores = [str(x).strip() for x in (gg.get("cores") or []) if str(x).strip()]
+            if gg.get("core_mode") == "select" and gcores:
+                # Keep this node's core if listed; otherwise if any core listed, map to push core
+                # when this node is the one receiving that group's traffic via its core.
+                if push_core_id in gcores:
+                    gg["cores"] = [push_core_id]
+                else:
+                    # Group targets another core — still ship as-is; agent heal remaps unknowns.
+                    pass
+            fixed_groups.append(gg)
+        groups_out = fixed_groups
+
     out = {
         "mirror": mirror,
         "nat": nat,
@@ -2942,6 +2984,7 @@ def build_payload(store: dict, node: dict, build_config) -> dict:
         "clients": (clients if (node.get("sync_clients", True) or dc) and not nat else []) + bridge_clients,
         "groups": groups_out if (node.get("sync_clients", True) or dc) and not nat else [],
         "inbounds": inbounds if node.get("sync_inbounds", True) or bridge_on or dc else [],
+        "cores": cores_out,
         "outbounds_custom": customs,
         "routes": routes,
         "balancers": balancers,
@@ -3881,6 +3924,37 @@ def apply_agent_payload(store: dict, payload: dict, apply_config) -> dict:
             old.discard(local_host)
             inbounds = remap_inbounds_for_host(inbounds, new_host=local_host, old_hosts=old)
         store["inbounds"] = inbounds
+    # Core profile(s) from master — keeps group.cores resolvable and presets aligned.
+    if payload.get("cores") is not None and isinstance(payload.get("cores"), list):
+        store["cores"] = [c for c in payload["cores"] if isinstance(c, dict)]
+    push_core_id = str(payload.get("core_id") or "").strip()
+    if push_core_id:
+        ns_pre = store.setdefault("settings", {}).setdefault("nodes", {})
+        ns_pre["upstream_core_id"] = push_core_id
+    # Safety net: if master sent enabled presets on a core but empty/_partial inbounds,
+    # materialize locally then merge missing _preset rows into store.inbounds.
+    try:
+        import core_presets as _cp
+        import copy as _copy
+        for c in store.get("cores") or []:
+            if not isinstance(c, dict) or c.get("inherit_master"):
+                continue
+            if not _cp.ensure_core_inbounds_synced(c):
+                continue
+            have = {
+                str(ib.get("tag") or "")
+                for ib in (store.get("inbounds") or [])
+                if isinstance(ib, dict)
+            }
+            for ib in c.get("inbounds") or []:
+                if not isinstance(ib, dict) or not ib.get("_preset"):
+                    continue
+                tag = str(ib.get("tag") or "")
+                if tag and tag not in have:
+                    store.setdefault("inbounds", []).append(_copy.deepcopy(ib))
+                    have.add(tag)
+    except Exception:
+        pass
     if payload.get("outbounds_custom") is not None:
         # Master/core is source of truth; flags are preserved there across Sync
         # (see cores.embed_node_outbound preserve_flags + upsert_node_outbound).
@@ -3905,6 +3979,13 @@ def apply_agent_payload(store: dict, payload: dict, apply_config) -> dict:
         elif rb is None or payload.get("nat") is False:
             ns.pop("reverse_bridge", None)
             ns.pop("nat", None)
+    # Heal group → core refs after cores/inbounds are in place
+    try:
+        import xray_runtime as _xr
+        _xr.heal_group_core_refs(store, fallback_core_id=push_core_id)
+        _xr.ensure_groups(store)
+    except Exception:
+        pass
     return apply_config(store)
 
 
