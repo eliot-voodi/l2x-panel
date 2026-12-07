@@ -8,6 +8,7 @@ import os
 import platform
 import re
 import shutil
+import socket
 import subprocess
 import threading
 import time
@@ -1301,6 +1302,8 @@ ACME_PRE_HOOK = (f"for s in {_PROXY_UNITS}; do systemctl is-active -q $s && syst
                  "&& touch /run/l2x-acme-$s; done; true")
 ACME_POST_HOOK = (f"for s in {_PROXY_UNITS}; do [ -f /run/l2x-acme-$s ] && rm -f /run/l2x-acme-$s "
                   "&& systemctl start $s; done; true")
+_ACME_HOME = Path("/root/.acme.sh")
+_ACME_LE_CA_CONF = _ACME_HOME / "ca/acme-v02.api.letsencrypt.org/directory/ca.conf"
 
 
 def _acme_webroot_ready() -> bool:
@@ -1314,6 +1317,104 @@ _ACME_EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
 def _safe_acme_email(email: str | None) -> str:
     e = str(email or "").strip()
     return e if _ACME_EMAIL_RE.fullmatch(e) else ""
+
+
+def _local_public_ips() -> set[str]:
+    """IPv4/IPv6 addresses assigned to this host (best-effort)."""
+    out: set[str] = set()
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None):
+            ip = str(info[4][0] or "")
+            if ip and not ip.startswith("127."):
+                out.add(ip)
+    except OSError:
+        pass
+    r = _run(["hostname", "-I"], 10)
+    for tok in (r.get("stdout") or "").split():
+        try:
+            addr = ipaddress.ip_address(tok.strip())
+            if not addr.is_loopback:
+                out.add(str(addr))
+        except ValueError:
+            pass
+    # Outbound IPv4 seen by the internet (common VPS case: only NAT/public on default route)
+    try:
+        pub = _http("https://ifconfig.me", 8).decode().strip()
+        if _is_ip(pub) and ipaddress.ip_address(pub).is_global:
+            out.add(pub)
+    except Exception:
+        pass
+    return out
+
+
+def _dns_a_aaaa(host: str) -> list[str]:
+    ips: list[str] = []
+    try:
+        for info in socket.getaddrinfo(host, None):
+            ip = str(info[4][0] or "")
+            if ip and ip not in ips:
+                ips.append(ip)
+    except OSError:
+        pass
+    return ips
+
+
+def _acme_dns_points_here(domain: str) -> tuple[bool, str]:
+    """HTTP-01 requires the domain A/AAAA to hit this machine."""
+    resolved = _dns_a_aaaa(domain)
+    if not resolved:
+        return False, f"DNS: {domain} не резолвится — пропишите A/AAAA на этот сервер"
+    local = _local_public_ips()
+    if not local:
+        return True, ""  # cannot verify — let LE decide
+    hit = [ip for ip in resolved if ip in local]
+    if hit:
+        return True, ""
+    return (
+        False,
+        f"DNS {domain} → {', '.join(resolved)}, этот сервер → {', '.join(sorted(local)[:4])}. "
+        f"Для HTTP-01 A-запись должна указывать на IP этой машины (где выпускаете сертификат).",
+    )
+
+
+def _acme_account_url_corrupt() -> bool:
+    """True when ca.conf ACCOUNT_URL is a challenge URL (broken KeyID → LE malformed)."""
+    try:
+        text = _ACME_LE_CA_CONF.read_text(encoding="utf-8", errors="replace") if _ACME_LE_CA_CONF.is_file() else ""
+    except OSError:
+        return False
+    for line in text.splitlines():
+        if "ACCOUNT_URL=" not in line:
+            continue
+        val = line.split("=", 1)[-1].strip().strip("'\"")
+        if "/acme/chall/" in val or "/acme/authz" in val or "/acme/finalize/" in val:
+            return True
+        if val and "/acme/acct/" not in val:
+            return True
+    return False
+
+
+def _acme_repair_account(env: dict, email: str, log: list[str]) -> None:
+    """Drop corrupted LE account binding so the next --issue re-registers cleanly."""
+    if _ACME_LE_CA_CONF.is_file():
+        try:
+            text = _ACME_LE_CA_CONF.read_text(encoding="utf-8", errors="replace")
+            lines = [
+                ln for ln in text.splitlines()
+                if not ln.strip().startswith("ACCOUNT_URL=") and not ln.strip().startswith("CA_KEY_HASH=")
+            ]
+            _ACME_LE_CA_CONF.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+            log.append("acme: cleared corrupted ACCOUNT_URL in ca.conf")
+        except OSError as exc:
+            log.append(f"acme: cannot repair ca.conf: {exc}")
+    acme = _ACME_HOME / "acme.sh"
+    if acme.is_file():
+        # Force re-register with existing account key
+        cmd = [str(acme), "--register-account", "--server", "letsencrypt"]
+        if email:
+            cmd += ["-m", email]
+        r = _run(cmd, 120, env=env)
+        log.append("acme: re-register account: " + ((r.get("stdout") or "") + (r.get("stderr") or ""))[-800:])
 
 
 def _install_acme_sh(email: str, env: dict) -> dict:
@@ -1353,6 +1454,17 @@ def issue_cert(domain: str, email: str) -> dict:
         log.append((r.get("stdout") or "")[-1500:] + (r.get("stderr") or "")[-1500:])
         if not acme.exists():
             return {"ok": False, "log": "\n".join(log), "error": "acme.sh install failed"}
+
+    # HTTP-01 only works if the name points at this host (common fail: node domain issued on master).
+    if not is_ip:
+        ok_dns, dns_msg = _acme_dns_points_here(domain)
+        if not ok_dns:
+            log.append(dns_msg)
+            return {"ok": False, "log": "\n".join(log), "error": dns_msg}
+
+    if _acme_account_url_corrupt():
+        _acme_repair_account(env, email, log)
+
     cmd = [str(acme), "--issue", "-d", domain, "--server", "letsencrypt", "--force"]
     if _acme_webroot_ready():
         cmd += ["--webroot", str(ACME_WEBROOT)]
@@ -1366,9 +1478,20 @@ def issue_cert(domain: str, email: str) -> dict:
         # Let's Encrypt issues IP certificates only with the 160-hour shortlived profile
         cmd += ["--cert-profile", "shortlived", "--days", "3"]
     r = _run(cmd, 300, env=env)
-    log.append(r["stdout"][-3000:] + r["stderr"][-1500:])
+    blob = (r.get("stdout") or "") + (r.get("stderr") or "")
+    log.append(blob[-3000:])
     if not r["ok"]:
-        return {"ok": False, "log": "\n".join(log), "error": "acme.sh issue failed"}
+        # Corrupt KeyID (challenge URL as account) → repair once and retry
+        if "invalid account URL" in blob or "/acme/chall/" in blob or "Le_OrderFinalize not found" in blob:
+            _acme_repair_account(env, email, log)
+            r = _run(cmd, 300, env=env)
+            blob2 = (r.get("stdout") or "") + (r.get("stderr") or "")
+            log.append("retry after account repair:\n" + blob2[-3000:])
+        if not r["ok"]:
+            err = "acme.sh issue failed"
+            if "invalid account URL" in (blob + (r.get("stdout") or "")):
+                err = "битый ACME-аккаунт (KeyID) — попробуйте ещё раз; при повторе переустановите acme.sh"
+            return {"ok": False, "log": "\n".join(log), "error": err}
     CERT_DIR.mkdir(parents=True, exist_ok=True)
     crt, key = CERT_DIR / f"{domain}.crt", CERT_DIR / f"{domain}.key"
     r2 = _run([str(acme), "--install-cert", "-d", domain, "--fullchain-file", str(crt), "--key-file", str(key),
