@@ -5019,7 +5019,9 @@ def _client_form(form, store: dict, client: dict) -> str | None:
         client["doh_token"] = doh_mod.new_token()
     if client["doh_in_tunnel"] and not client["doh_enabled"]:
         client["doh_enabled"] = True
-    client["group_id"] = gid
+    # UI is a single-group select: replace membership. Only setting group_id left
+    # stale entries in group_ids[] → list showed «123, root» after a switch.
+    xray.set_client_group_ids(client, [gid] if gid else [])
     # Map selected tags onto real inbound tags (preserve canonical casing).
     known_ib_map = {
         str(i["tag"]).strip().lower(): str(i["tag"])
@@ -5793,8 +5795,9 @@ def groups_delete(gid: str, request: Request):
         name = g.get("name") or gid
         store["groups"] = [x for x in store.get("groups") or [] if str(x.get("id")) != gid]
         for c in store.get("clients") or []:
-            if str(c.get("group_id") or "") == gid:
-                c["group_id"] = ""
+            cur = xray.client_group_ids(c)
+            if gid in cur or str(c.get("group_id") or "") == gid:
+                xray.set_client_group_ids(c, [x for x in cur if x != gid])
     result = _apply_xray_bg(
         clients_only=True, push_clients=True, push_reason="group-delete", name="group-delete",
     )
