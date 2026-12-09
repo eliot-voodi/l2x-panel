@@ -680,18 +680,18 @@ def check_preset_health(store: dict, core: dict) -> dict[str, Any]:
         listen_port = int(fields.get("port") or PRESET_META[key]["default_port"])
         if direct:
             port = listen_port
-            if key.startswith("reality"):
-                sni = str(fields.get("sni") or pub or "").strip()
-            else:
-                sni = str(fields.get("sni_tls") or pub or "").strip()
         else:
+            # Non-direct presets are published on nginx :443 (path or SNI front).
             port = int(getattr(P, "FRONT_PORT", 443) or 443)
-            if key.startswith("reality"):
-                sni = str(fields.get("sni") or "").strip()
-            else:
-                sni = str(fields.get("sni_tls") or pub or "").strip()
         for host in hosts:
-            use_sni = sni or host
+            # SNI must match the cert/vhost on *this* host.
+            # Bug: falling back to master ``pub`` (e.g. deploy.ro0t.dev) while probing a
+            # node (cz.brathe.cc:443) → TLSV1_UNRECOGNIZED_NAME even when the node is fine.
+            if key.startswith("reality"):
+                # Reality handshake uses the mimic SNI (CDN), not the node hostname.
+                use_sni = str(fields.get("sni") or "").strip() or host
+            else:
+                use_sni = str(fields.get("sni_tls") or "").strip() or host
             pr = _probe_host_port(host, port, use_sni)
             results.append({
                 "key": key,
