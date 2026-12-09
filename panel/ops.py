@@ -615,11 +615,28 @@ def install_tunnel_binaries_from_github(tag: str = "") -> dict:
             pass
 
     ok = any(x.startswith("l2x-tunnel-agent") for x in installed)
+    missing = [
+        name for kind, name in (
+            ("agent", "l2x-tunnel-agent"),
+            ("tunneld", "l2x-tunneld"),
+            ("dnsd", "l2x-dnsd"),
+        )
+        if not any(x.startswith(name) for x in installed)
+    ]
+    if ok:
+        err = f"partial: missing {', '.join(missing)}" if missing else ""
+    else:
+        err = (
+            f"assets missing on GitHub Release {tag} "
+            f"(need l2x-tunnel-agent; tried {len(tags_try)} tags). "
+            + ("; ".join(errors[-4:]) or "upload tunnel-binaries CI assets")
+        )
     return {
         "ok": ok,
         "tag": tag,
         "installed": installed,
-        "error": "" if ok else ("; ".join(errors[-4:]) or "assets missing on GitHub release"),
+        "missing": missing,
+        "error": err,
         "public": str(pub / "l2x-tunnel-agent"),
     }
 
