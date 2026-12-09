@@ -4368,7 +4368,7 @@ except Exception as exc:
             "cd /opt/l2xpanel; PYTHONPATH=/opt/l2xpanel .venv/bin/python /tmp/l2x_agent_setup.py; "
             "ec=$?; "
             "systemctl start $_unit; "
-            "for i in 1 2 3 4 5 6 7 8 9 10; do "
+            "for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do "
             "  sleep 1; curl -sf http://127.0.0.1:$_port/health >/dev/null && break; "
             "done; "
             # acme may schedule restart +5s — rewrite agent flags again after settle
@@ -4376,19 +4376,29 @@ except Exception as exc:
             "systemctl stop $_unit || true; "
             "PYTHONPATH=/opt/l2xpanel .venv/bin/python /tmp/l2x_agent_setup.py; "
             "systemctl start $_unit; "
-            "sleep 2; "
+            # CRITICAL: wait for listen after 2nd start (sleep 2 was too short → agent_probe 000)
+            "for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do "
+            "  sleep 1; curl -sf http://127.0.0.1:$_port/health >/dev/null && break; "
+            "done; "
             "curl -s http://127.0.0.1:$_port/health || true; echo; "
             # verify agent endpoint (wrong token → 401 means agent is ON; 403 = disabled)
             "bp=$(python3 -c \"import json;from pathlib import Path;s=json.loads(Path('/var/lib/l2xpanel/store.json').read_text());print((s.get('settings') or {}).get('panel',{}).get('base_path') or '')\"); "
-            "code=$(curl -s -o /tmp/l2x_agent_probe.json -w '%{http_code}' -X POST "
-            "  -H 'Content-Type: application/json' -H 'Authorization: Bearer probe' "
-            "  -d '{}' \"http://127.0.0.1:${_port}/${bp}/agent/apply\"); "
+            "bp=${bp#/}; bp=${bp%/}; "
+            "code=000; "
+            "for i in 1 2 3 4 5 6 7 8; do "
+            "  code=$(curl -s -o /tmp/l2x_agent_probe.json -w '%{http_code}' --connect-timeout 2 --max-time 8 -X POST "
+            "    -H 'Content-Type: application/json' -H 'Authorization: Bearer probe' "
+            "    -d '{}' \"http://127.0.0.1:${_port}/${bp}/agent/apply\" || true); "
+            "  echo agent_probe_try $i $code $(head -c 120 /tmp/l2x_agent_probe.json 2>/dev/null); "
+            "  if [ \"$code\" = \"401\" ] || [ \"$code\" = \"200\" ]; then break; fi; "
+            "  sleep 2; "
+            "done; "
             "echo agent_probe $code $(cat /tmp/l2x_agent_probe.json 2>/dev/null); "
             "rm -f /tmp/l2x_agent_setup.py /tmp/l2x_agent_probe.json; "
             "test \"$code\" = \"401\" || test \"$code\" = \"200\"; exit $?",
-            timeout=120,
+            timeout=180,
         )
-        log.append(r2["stdout"][-1500:])
+        log.append(r2["stdout"][-2000:])
         if "refuse_demote_master" in (r2["stdout"] or ""):
             return {
                 "ok": False,
@@ -4397,9 +4407,24 @@ except Exception as exc:
                 "node": node,
             }
         if "agent disabled" in (r2["stdout"] or "") or not r2.get("ok"):
+            probe_hint = ""
+            for line in reversed((r2["stdout"] or "").splitlines()):
+                if line.startswith("agent_probe "):
+                    probe_hint = line.strip()
+                    break
+            err = "agent не включился на ноде — повторите provision"
+            if "403" in probe_hint or "agent disabled" in (r2["stdout"] or ""):
+                err = "agent не включился на ноде (403 agent disabled) — повторите provision"
+            elif "agent_probe 000" in (r2["stdout"] or "") or " 000" in probe_hint:
+                err = (
+                    "agent_probe не достучался до панели на ноде (http 000) — "
+                    "панель не успела подняться после restart; повторите provision"
+                )
+            elif probe_hint:
+                err = f"agent probe failed ({probe_hint}) — повторите provision"
             return {
                 "ok": False,
-                "error": "agent не включился на ноде (403 agent disabled) — повторите provision",
+                "error": err,
                 "log": "\n".join(log),
                 "node": node,
             }
