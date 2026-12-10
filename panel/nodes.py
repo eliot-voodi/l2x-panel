@@ -2439,6 +2439,35 @@ def _email_tag_suffix(tag: str, *, index: int = 0) -> str:
     return safe[:48]
 
 
+def _dc_split_base_email(email: str) -> str:
+    """Strip prior split/uniquify suffixes so re-split never nests ``~preset-~preset-``.
+
+    Master ``build_clients_sync_payload`` already splits; agents that apply that
+    payload and rebuild must start from the real client email, not
+    ``user~preset-xhttp``.
+    """
+    em = str(email or "").strip() or "user"
+    # Walk off known synthetic tails: ~node_*, ~preset-*, ~dup, ~ibN, ~inbound-tag
+    while True:
+        if "~" not in em:
+            return em or "user"
+        base, _, rest = em.partition("~")
+        if not base:
+            return em
+        rl = rest.lower()
+        if (
+            rl.startswith("node_")
+            or rl.startswith("preset-")
+            or rl.startswith("ib")
+            or rl in ("dup", "copy")
+            or rl.startswith("dup")
+        ):
+            em = base
+            continue
+        # Unknown suffix — keep as-is (could be a real email local-part convention)
+        return em
+
+
 def split_dc_clients_per_inbound(
     store: dict,
     clients: list[dict],
@@ -2471,6 +2500,9 @@ def split_dc_clients_per_inbound(
 
     tag_by_l = {t.lower(): t for t in ordered}
     out: list[dict] = []
+    # Collapse already-split rows (email / email~preset-*) back to one seed per uuid/email
+    seeds: list[dict] = []
+    seed_keys: set[str] = set()
     try:
         import xray_runtime as xr
     except Exception:
@@ -2479,6 +2511,16 @@ def split_dc_clients_per_inbound(
     for c in clients or []:
         if not isinstance(c, dict):
             continue
+        base_email = _dc_split_base_email(str(c.get("email") or ""))
+        key = str(c.get("uuid") or "") + "\0" + base_email.lower()
+        if key in seed_keys:
+            continue
+        seed_keys.add(key)
+        seed = dict(c)
+        seed["email"] = base_email
+        seeds.append(seed)
+
+    for c in seeds:
         c_tags: list[str]
         if xr is not None:
             try:

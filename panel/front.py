@@ -439,6 +439,26 @@ def _panel_locations(store: dict | None = None) -> list[str]:
         "        alias /var/www/l2x-public/install-l2x-agent.sh;\n"
         "    }",
     ]
+    # Optional Direct-agent report relay: nodes that cannot reach the master IP
+    # (provider blackhole) POST here; we forward to settings.nodes.report_relay_url.
+    relay_to = str(
+        (((store or {}).get("settings") or {}).get("nodes") or {}).get("report_relay_url") or ""
+    ).rstrip("/")
+    if relay_to.startswith("https://") or relay_to.startswith("http://"):
+        out.append(
+            "    location ^~ /l2x-relay/ {\n"
+            f"        proxy_pass {relay_to}/;\n"
+            "        proxy_ssl_server_name on;\n"
+            "        proxy_ssl_name $proxy_host;\n"
+            "        proxy_set_header Host $proxy_host;\n"
+            "        proxy_set_header X-Real-IP $remote_addr;\n"
+            "        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n"
+            "        proxy_set_header X-Forwarded-Proto $scheme;\n"
+            "        proxy_connect_timeout 15s;\n"
+            "        proxy_read_timeout 60s;\n"
+            "        client_max_body_size 32m;\n"
+            "    }"
+        )
     if base:
         out.append(f"    location = /{base} {{\n        return 302 https://$host/{base}/;\n    }}")
         out.append(f"    location ^~ /{base}/ {{\n{proxy}    }}")

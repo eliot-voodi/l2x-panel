@@ -2509,6 +2509,7 @@ def _direct_agent_quota_cycle() -> None:
     events: list[dict] = []
     report_body: dict | None = None
     master_url = ""
+    master_fallback = ""
     token = ""
     with STORE_LOCK:
         store = _load_store()
@@ -2518,6 +2519,14 @@ def _direct_agent_quota_cycle() -> None:
             or str(ns.get("master_pull_url") or "").rstrip("/")
             or str((ns.get("pull") or {}).get("master_url") or "").rstrip("/")
         )
+        # Optional relay when the direct master IP is blackholed from this node.
+        master_fallback = str(
+            ns.get("upstream_master_url_fallback")
+            or ns.get("upstream_master_url_direct")
+            or ""
+        ).rstrip("/")
+        if master_fallback and master_fallback == master_url:
+            master_fallback = ""
         token = str(ns.get("agent_token") or "").strip()
         stats = nodes_mod.collect_direct_connect_stats(store)
         if stats:
@@ -2563,18 +2572,30 @@ def _direct_agent_quota_cycle() -> None:
         _notify_events(events)
     if not report_body or not master_url or not token:
         return
-    try:
-        resp = nodes_mod.report_request(master_url, token, report_body, timeout=15)
-    except Exception:
-        return
+    resp = None
+    for url in (master_url, master_fallback):
+        if not url:
+            continue
+        try:
+            resp = nodes_mod.report_request(url, token, report_body, timeout=15)
+        except Exception:
+            resp = None
+            continue
+        if isinstance(resp, dict) and resp.get("ok"):
+            break
+        resp = None
     if not isinstance(resp, dict) or not resp.get("ok"):
         return
     # Master asks outdated Direct agents to self-update (inbound manage/SSH often blocked).
+    # Cooldown: do not relaunch every report minute if the previous attempt is fresh/failed.
     if resp.get("update") or resp.get("panel_update"):
         try:
             running = PANEL_UPDATE_JOB.get("id")
             if not (running and ops.JOBS.get(running, {}).get("status") == "running"):
-                PANEL_UPDATE_JOB["id"] = ops.start_job("panel-update-report", ops.update_panel)
+                last = float(PANEL_UPDATE_JOB.get("started_at") or 0)
+                if (time.time() - last) >= 1800:
+                    PANEL_UPDATE_JOB["id"] = ops.start_job("panel-update-report", ops.update_panel)
+                    PANEL_UPDATE_JOB["started_at"] = time.time()
         except Exception:
             pass
     # Agent-initiated pull: master shipped fresh clients/groups → apply on the node.

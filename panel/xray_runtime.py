@@ -5970,8 +5970,51 @@ def enforce_conn_limits(store: dict) -> None:
             ])
         if not has_jump:
             _run([tool, "-I", "INPUT", "1", "-j", CONNLIMIT_CHAIN])
+    # Direct node agents must always reach /agent/report — never connlimit them.
+    try:
+        _whitelist_direct_node_sources(store)
+    except Exception:
+        pass
     if limit > 0:
         _prune_excess_443(limit)
+
+
+def _whitelist_direct_node_sources(store: dict) -> None:
+    """ACCEPT INPUT from Direct node public IPs before L2X_CONNLIMIT/PORTBAN."""
+    if not shutil.which("iptables"):
+        return
+    import socket
+    try:
+        import nodes as nodes_mod
+    except Exception:
+        return
+    ips: set[str] = set()
+    for n in nodes_mod.ensure_list(store):
+        if not (n.get("direct_connect") or n.get("nat")):
+            continue
+        for host in (
+            n.get("public_ip"),
+            n.get("host"),
+            n.get("domain"),
+            n.get("ssh_host"),
+            n.get("last_seen_ip"),
+            n.get("agent_ip"),
+        ):
+            h = str(host or "").strip()
+            if not h or h.startswith("["):
+                continue
+            # bare IPv4
+            if all(p.isdigit() for p in h.split(".")) and h.count(".") == 3:
+                ips.add(h)
+                continue
+            try:
+                for info in socket.getaddrinfo(h, None, socket.AF_INET):
+                    ips.add(info[4][0])
+            except Exception:
+                continue
+    for ip in sorted(ips):
+        if _run(["iptables", "-C", "INPUT", "-s", ip, "-j", "ACCEPT"])["exit_code"] != 0:
+            _run(["iptables", "-I", "INPUT", "1", "-s", ip, "-j", "ACCEPT"])
 
 
 def enforce_ip_limits(store: dict, online_by_client: dict[str, list[str]], ban_minutes: int = 30) -> list[dict]:
