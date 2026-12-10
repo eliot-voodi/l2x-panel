@@ -1666,6 +1666,31 @@ def apply_agent_traffic_report(
     return changed
 
 
+def _dc_report_base_email(email: str, *, self_suffix: str) -> str | None:
+    """Map a local Xray email to the client base email for Direct traffic reports.
+
+    Multi-inbound Direct cores ship ``email`` + ``email~preset-*`` copies
+    (see ``split_dc_clients_per_inbound``). Stats for those must roll up into
+    ``email~node_TAG`` or they never reach the master / subscription counters.
+    """
+    em = str(email or "").strip()
+    if not em or em.startswith("bridge@"):
+        return None
+    if em.endswith(self_suffix):
+        base = em[: -len(self_suffix)]
+        return base or None
+    if "~" not in em:
+        return em
+    base, _, rest = em.partition("~")
+    if not base:
+        return None
+    # Foreign node_* identity — not this agent's client copy
+    if rest.startswith("node_"):
+        return None
+    # email~preset-* / email~inbound-tag → base
+    return base
+
+
 def collect_direct_connect_stats(store: dict) -> tuple[dict, dict, str] | None:
     """On Direct agent: absolute user traffic/online for this node's tag.
 
@@ -1686,27 +1711,35 @@ def collect_direct_connect_stats(store: dict) -> tuple[dict, dict, str] | None:
     suffix = f"~{tag}"
     traffic: dict[str, dict[str, int]] = {}
     for email, cur in (users or {}).items():
-        em = str(email or "")
-        if not em or not isinstance(cur, dict):
+        if not isinstance(cur, dict):
             continue
-        if em.endswith(suffix):
-            traffic[em] = {"up": int(cur.get("up") or 0), "down": int(cur.get("down") or 0)}
-        elif "~" not in em:
-            key = f"{em}{suffix}"
-            prev = traffic.get(key) or {"up": 0, "down": 0}
-            traffic[key] = {
-                "up": int(prev["up"]) + int(cur.get("up") or 0),
-                "down": int(prev["down"]) + int(cur.get("down") or 0),
-            }
+        base = _dc_report_base_email(str(email or ""), self_suffix=suffix)
+        if not base:
+            continue
+        key = f"{base}{suffix}"
+        prev = traffic.get(key) or {"up": 0, "down": 0}
+        traffic[key] = {
+            "up": int(prev["up"]) + int(cur.get("up") or 0),
+            "down": int(prev["down"]) + int(cur.get("down") or 0),
+        }
     online: dict[str, dict[str, int]] = {}
     for email, ips in (online_raw or {}).items():
-        em = str(email or "")
-        if not em or not isinstance(ips, dict):
+        if not isinstance(ips, dict):
             continue
-        if em.endswith(suffix):
-            online[em] = {str(k): int(v or 0) for k, v in ips.items()}
-        elif "~" not in em:
-            online[f"{em}{suffix}"] = {str(k): int(v or 0) for k, v in ips.items()}
+        base = _dc_report_base_email(str(email or ""), self_suffix=suffix)
+        if not base:
+            continue
+        key = f"{base}{suffix}"
+        bucket = online.setdefault(key, {})
+        for ip, ts in ips.items():
+            ip_s = str(ip)
+            try:
+                ts_i = int(ts or 0)
+            except (TypeError, ValueError):
+                ts_i = 0
+            prev = int(bucket.get(ip_s) or 0)
+            if ts_i >= prev:
+                bucket[ip_s] = ts_i
     return traffic, online, tag
 
 

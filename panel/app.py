@@ -2569,6 +2569,14 @@ def _direct_agent_quota_cycle() -> None:
         return
     if not isinstance(resp, dict) or not resp.get("ok"):
         return
+    # Master asks outdated Direct agents to self-update (inbound manage/SSH often blocked).
+    if resp.get("update") or resp.get("panel_update"):
+        try:
+            running = PANEL_UPDATE_JOB.get("id")
+            if not (running and ops.JOBS.get(running, {}).get("status") == "running"):
+                PANEL_UPDATE_JOB["id"] = ops.start_job("panel-update-report", ops.update_panel)
+        except Exception:
+            pass
     # Agent-initiated pull: master shipped fresh clients/groups → apply on the node.
     # This converges all user data (limits, expiry, enable, block) with no admin action.
     rev = str(resp.get("clients_rev") or "").strip()
@@ -2580,6 +2588,8 @@ def _direct_agent_quota_cycle() -> None:
                 "direct_connect": resp.get("direct_connect"),
                 "direct_connect_tag": resp.get("direct_connect_tag"),
                 "mirror": resp.get("mirror"),
+                "master_url": resp.get("master_url"),
+                "node_id": resp.get("node_id"),
             })
             _PULLED_CLIENTS_REV = rev
         except Exception:
@@ -14111,6 +14121,17 @@ async def agent_report(request: Request):
             "access": {},
             "blocked": [],
         }
+        # Direct agents only dial out — tell outdated reporters to self-update via install.sh
+        # (master→node manage/SSH is often firewalled).
+        try:
+            mv = str(panel_version() or "").lstrip("vV")
+            nv = str(node.get("panel_version") or "").lstrip("vV")
+            if mv and (not nv or nv != mv):
+                out["update"] = True
+                out["panel_update"] = True
+                out["master_version"] = mv
+        except Exception:
+            pass
         cached = str(_AGENT_CLIENTS_REV.get(node_id) or "").strip()
         if sent_rev and cached and sent_rev == cached:
             out["clients_rev"] = cached
@@ -14136,6 +14157,10 @@ async def agent_report(request: Request):
                     out["direct_connect"] = cpayload.get("direct_connect")
                     out["direct_connect_tag"] = cpayload.get("direct_connect_tag")
                     out["mirror"] = cpayload.get("mirror")
+                    if cpayload.get("master_url"):
+                        out["master_url"] = cpayload.get("master_url")
+                    if cpayload.get("node_id"):
+                        out["node_id"] = cpayload.get("node_id")
         except Exception:
             pass
         return out
@@ -14205,7 +14230,23 @@ async def agent_pull(request: Request):
     if not _pre or not _pre.get("enabled", True):
         return JSONResponse({"ok": False, "error": "unknown node"}, status_code=404)
     if not _pre.get("nat"):
-        return JSONResponse({"ok": False, "error": "node is not NAT mode"}, status_code=400)
+        # Direct nodes use /agent/report for traffic, but many still poll /agent/pull.
+        # Returning 400 forever prevents them from seeing ``update: true``. Instead ACK
+        # and optionally ask outdated agents to self-update (inbound manage is often blocked).
+        outdated = bool(agent_ver) and (
+            nodes_mod.version_tuple(agent_ver) < nodes_mod.version_tuple(master_ver)
+        )
+        if not outdated and master_ver:
+            nv = str(_pre.get("panel_version") or "").lstrip("vV")
+            mv = str(master_ver or "").lstrip("vV")
+            outdated = bool(mv) and (not nv or nv != mv)
+        return {
+            "ok": True,
+            "unchanged": True,
+            "direct": True,
+            "version": master_ver,
+            **({"update": True, "panel_update": True} if outdated else {}),
+        }
     with mutate() as st:
         node = next((n for n in nodes_mod.ensure_list(st) if n.get("id") == node_id), None)
         if not node or not node.get("enabled", True):
