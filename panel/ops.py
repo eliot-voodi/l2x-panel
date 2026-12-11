@@ -379,7 +379,15 @@ def start_job(name: str, fn, *args) -> str:
         try:
             res = fn(*args)
             JOBS[job_id]["status"] = "done" if res.get("ok") else "failed"
-            JOBS[job_id]["log"] = res.get("log") or res.get("error") or json.dumps(res, ensure_ascii=False)[:4000]
+            # Prefer combining log + error: provision often returns a non-empty log
+            # line ("provision X @ Y") even when SSH fails — without this the UI
+            # hides the real error (e.g. "SSH: Authentication failed").
+            log = str(res.get("log") or "").strip()
+            err = str(res.get("error") or "").strip()
+            if log and err and err not in log:
+                JOBS[job_id]["log"] = f"{log}\n{err}"[:4000]
+            else:
+                JOBS[job_id]["log"] = (log or err or json.dumps(res, ensure_ascii=False))[:4000]
         except Exception as exc:  # noqa: BLE001
             JOBS[job_id]["status"] = "failed"
             JOBS[job_id]["log"] = str(exc)
