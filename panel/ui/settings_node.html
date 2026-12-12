@@ -350,28 +350,57 @@
 </div>
 
 <div class="card">
-  <h3>Система</h3>
+  {% set is_slim = slim_node if slim_node is defined else (node.slim_node or node.install_kind == 'node') %}
+  <h3>Система{% if is_slim %} · slim node{% endif %}</h3>
   <div class="actions" style="flex-wrap:wrap">
-    <form method="post" action="{{ bp }}/settings-node/{{ node.id }}/action" onsubmit="return confirm('Обновить панель на ноде до последнего релиза?')">
-      <input type="hidden" name="action" value="update_panel"><button class="btn">Обновить панель</button>
+    <form method="post" action="{{ bp }}/settings-node/{{ node.id }}/action"
+          onsubmit="return confirm('{% if is_slim %}Обновить slim-ноду до последнего node-v*?{% else %}Обновить панель на ноде до последнего релиза?{% endif %}')">
+      <input type="hidden" name="action" value="update_panel">
+      <button class="btn">{% if is_slim %}Обновить ноду{% else %}Обновить панель{% endif %}</button>
     </form>
+    {% if not is_slim %}
     <form method="post" action="{{ bp }}/settings-node/{{ node.id }}/action" onsubmit="return confirm('Принудительно сделать эту ноду MASTER?')">
       <input type="hidden" name="action" value="restore_master"><button class="btn ghost">Restore MASTER на ноде</button>
     </form>
+    {% endif %}
     <form method="post" action="{{ bp }}/settings-node/{{ node.id }}/action">
-      <input type="hidden" name="action" value="restart_panel"><button class="btn ghost">Restart l2xpanel</button>
+      <input type="hidden" name="action" value="restart_panel">
+      <button class="btn ghost">{% if is_slim %}Restart l2x-node{% else %}Restart l2xpanel{% endif %}</button>
     </form>
   </div>
-  <form method="post" action="{{ bp }}/settings-node/{{ node.id }}/action" class="mt" style="max-width:420px"
-        onsubmit="return confirm('Откатить панель на ноде {{ node.name }} на '+this.version.value+'?\nXray на ноде не меняется.')">
+  <form method="post" action="{{ bp }}/settings-node/{{ node.id }}/action" class="mt" style="max-width:480px"
+        onsubmit="return confirm('{% if is_slim %}Установить slim-ноду {{ node.name }} на '+this.version.value+'?\nXray не меняется.{% else %}Откатить панель на ноде {{ node.name }} на '+this.version.value+'?\nXray на ноде не меняется.{% endif %}')">
     <input type="hidden" name="action" value="rollback_panel">
-    <label class="f">Откат панели на тег</label>
+    <label class="f">{% if is_slim %}Версия ноды (только node-v*){% else %}Откат панели на тег{% endif %}</label>
     <div class="flex" style="gap:.5rem;align-items:end">
-      <input name="version" class="mono" placeholder="v1.9.72" required style="flex:1">
+      {% if is_slim %}
+      {% set nrels = node_releases if node_releases is defined else [] %}
+      <select name="version" required aria-required="true" style="flex:1;max-width:280px">
+        {% for r in nrels %}
+        <option value="{{ r.tag }}">{{ r.tag }}{% if r.prerelease %} (pre){% endif %}</option>
+        {% else %}<option value="">нет node-релизов — проверьте GitHub</option>{% endfor %}
+      </select>
+      <button class="btn danger" {% if not nrels %}disabled{% endif %}>Установить</button>
+      {% else %}
+      {% set prels = panel_releases if panel_releases is defined else [] %}
+      {% if prels %}
+      <select name="version" required aria-required="true" style="flex:1;max-width:280px">
+        {% for r in prels %}
+        <option value="{{ r.tag }}">{{ r.tag }}{% if r.prerelease %} (pre){% endif %}</option>
+        {% endfor %}
+      </select>
+      {% else %}
+      <input name="version" class="mono" placeholder="v2.8.31" required style="flex:1">
+      {% endif %}
       <button class="btn danger">Откатить панель</button>
+      {% endif %}
     </div>
   </form>
-  <div class="hint mt">Update ставит latest; откат панели — любой GitHub-тег (SKIP_XRAY). Restore MASTER — аварийный возврат роли.</div>
+  {% if is_slim %}
+  <div class="hint mt">Slim-нода: релизы только <code>node-v*</code> с ветки <code>node</code>. Веб-панели на сервере нет.</div>
+  {% else %}
+  <div class="hint mt">Update ставит latest panel; откат — тег <code>v*</code> (не <code>node-v*</code>). Restore MASTER — аварийный возврат роли.</div>
+  {% endif %}
 </div>
 
 {% elif tab == 'logs' and ok %}

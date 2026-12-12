@@ -7516,9 +7516,16 @@ def panel_update_rollback(request: Request, version: str = Form(...), confirm: s
     """Install a specific panel release tag (rollback or pin). Keeps data; does not touch Xray."""
     if redir := _require(request):
         return redir
-    tag = ops.normalize_tag(version)
+    raw = str(version or "").strip()
+    if ops._is_node_release_tag(raw):
+        flash(request, "Тег node-v* — только для slim-нод (Узлы → нода → Система), не для панели", "error")
+        return go("/settings?tab=system")
+    tag = ops.normalize_tag(raw)
     if confirm != "yes" or not tag:
         flash(request, "Откат панели не подтверждён", "error")
+        return go("/settings?tab=system")
+    if ops._is_node_release_tag(tag):
+        flash(request, "Тег node-v* нельзя ставить на master/panel", "error")
         return go("/settings?tab=system")
     cur = ops.normalize_tag(panel_version())
     if tag == cur:
@@ -11547,12 +11554,23 @@ def settings_node_page(request: Request):
         ens = rpanel.ensure_session(node, manage_request=nodes_mod.manage_request)
         panel_session_ok = bool(ens.get("ok"))
         panel_session_err = str(ens.get("error") or "")
+    slim_node = bool(
+        node
+        and (
+            node.get("slim_node")
+            or str(node.get("install_kind") or "") == "node"
+            or (isinstance(remote, dict) and (remote.get("slim_node") or remote.get("install_kind") == "node"))
+        )
+    )
     return page(
         request, "settings_node.html", active="settings_node",
         items=items, node=node, remote=remote, is_master=is_master,
         tab=tab, login_url=login_url,
         log_text=log_text, log_src=log_src or "xray", log_n=log_n, log_q=log_q,
         xray_releases=ops.xray_releases(12) if tab == "system" else [],
+        node_releases=ops.node_releases(15) if tab == "system" and slim_node else [],
+        panel_releases=ops.panel_releases(15) if tab == "system" and not slim_node else [],
+        slim_node=slim_node,
         master_xray=_cached_master_xray(),
         panel_mount=panel_mount,
         panel_session_ok=panel_session_ok,
@@ -11776,6 +11794,17 @@ async def settings_node_action(node_id: str, request: Request):
         else:
             flash(request, f"{node.get('name')}: в очереди обновления #{r.get('position')}", "info")
         return go(f"/settings-node?id={node_id}&tab={tab}")
+
+    slim_node = bool(node.get("slim_node")) or str(node.get("install_kind") or "") == "node"
+    if action == "rollback_panel":
+        ver_raw = str(params.get("version") or "").strip()
+        if slim_node:
+            if not ops._is_node_release_tag(ver_raw):
+                flash(request, "Для slim-ноды нужен тег node-v* (не panel v*)", "error")
+                return go(f"/settings-node?id={node_id}&tab={tab}")
+        elif ops._is_node_release_tag(ver_raw):
+            flash(request, "Тег node-v* только для slim-нод без панели", "error")
+            return go(f"/settings-node?id={node_id}&tab={tab}")
 
     # NAT has no inbound manage HTTP — queue Xray update / local check from last pull
     if action in ("check_xray", "update_xray") and node.get("nat"):
@@ -13306,7 +13335,20 @@ def _manage_action(action: str, payload: dict) -> dict:
         return {"ok": True, "started": True, "current": panel_version(), "slim": bool(SLIM_NODE)}
 
     if action == "rollback_panel":
-        tag = ops.normalize_tag(str(payload.get("version") or ""))
+        ver_raw = str(payload.get("version") or "").strip()
+        if SLIM_NODE:
+            if not ops._is_node_release_tag(ver_raw):
+                return {"ok": False, "error": "slim node: нужен тег node-v*"}
+            running = PANEL_UPDATE_JOB.get("id")
+            if running and ops.JOBS.get(running, {}).get("status") == "running":
+                return {"ok": True, "started": False, "already": True, "current": panel_version(), "version": ver_raw}
+            PANEL_UPDATE_JOB["id"] = ops.start_job(
+                "panel-rollback-remote", lambda: ops.update_node(ver_raw)
+            )
+            return {"ok": True, "started": True, "current": panel_version(), "version": ver_raw, "slim": True}
+        if ops._is_node_release_tag(ver_raw):
+            return {"ok": False, "error": "node-v* нельзя ставить на panel-агент"}
+        tag = ops.normalize_tag(ver_raw)
         if not tag:
             return {"ok": False, "error": "version required (e.g. v1.9.72)"}
         running = PANEL_UPDATE_JOB.get("id")

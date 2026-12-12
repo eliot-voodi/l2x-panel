@@ -449,25 +449,66 @@ def normalize_tag(version: str) -> str:
 PANEL_REPO = os.environ.get("L2X_REPO_API", "eliot-voodi/l2x-panel")
 
 
+def _is_node_release_tag(tag: str) -> bool:
+    """True for slim-node package tags (node / node-vX.Y.Z) — not panel releases."""
+    t = str(tag or "").strip().lower()
+    return t == "node" or t.startswith("node-")
+
+
 def panel_releases(limit: int = 20, *, include_prerelease: bool = False) -> list[dict]:
-    """GitHub panel releases newest-first: [{tag, url, published, prerelease, notes}]."""
+    """GitHub **panel** releases newest-first (excludes slim ``node-v*`` tags)."""
+    # Fetch extra so filtering node tags still fills the dropdown.
+    fetch_n = max(int(limit or 20) * 2, 30)
     try:
-        data = json.loads(_http(f"https://api.github.com/repos/{PANEL_REPO}/releases?per_page={limit}", 20))
+        data = json.loads(_http(f"https://api.github.com/repos/{PANEL_REPO}/releases?per_page={fetch_n}", 20))
     except Exception:
         return []
     out = []
     for r in data:
         if r.get("draft") or not r.get("tag_name"):
             continue
+        tag = str(r.get("tag_name") or "")
+        if _is_node_release_tag(tag):
+            continue
         if r.get("prerelease") and not include_prerelease:
             continue
         out.append({
-            "tag": r["tag_name"],
+            "tag": tag,
             "url": r.get("html_url") or "",
             "published": r.get("published_at") or "",
             "prerelease": bool(r.get("prerelease")),
             "notes": (r.get("body") or "")[:2000],
         })
+        if len(out) >= int(limit or 20):
+            break
+    return out
+
+
+def node_releases(limit: int = 20, *, include_prerelease: bool = False) -> list[dict]:
+    """GitHub slim-node releases (``node-v*``) newest-first — for Node installs only."""
+    fetch_n = max(int(limit or 20) * 2, 40)
+    try:
+        data = json.loads(_http(f"https://api.github.com/repos/{PANEL_REPO}/releases?per_page={fetch_n}", 20))
+    except Exception:
+        return []
+    out = []
+    for r in data:
+        if r.get("draft") or not r.get("tag_name"):
+            continue
+        tag = str(r.get("tag_name") or "")
+        if not _is_node_release_tag(tag):
+            continue
+        if r.get("prerelease") and not include_prerelease:
+            continue
+        out.append({
+            "tag": tag,
+            "url": r.get("html_url") or "",
+            "published": r.get("published_at") or "",
+            "prerelease": bool(r.get("prerelease")),
+            "notes": (r.get("body") or "")[:2000],
+        })
+        if len(out) >= int(limit or 20):
+            break
     return out
 
 
