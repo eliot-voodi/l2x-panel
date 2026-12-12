@@ -284,16 +284,37 @@ WRAP
 }
 
 write_upstream() {
+  # Name MUST match panel/front.py PANEL_UPSTREAM (= l2x_panel_backend).
+  # Writing "l2x_panel" breaks nginx -t when leftover /etc/nginx/l2x/*.conf still
+  # proxy_pass to l2x_panel_backend (typical on migrate from full panel).
   mkdir -p "$(dirname "$PANEL_UPSTREAM_CONF")"
   cat > "$PANEL_UPSTREAM_CONF" <<EOF
 # managed by l2x-node
-upstream l2x_panel {
+upstream l2x_panel_backend {
     server 127.0.0.1:${PORT};
     keepalive 32;
 }
 EOF
   printf '127.0.0.1:%s\n' "$PORT" >"$ETC_DIR/panel_upstream"
   printf 'node\n' >"$ETC_DIR/panel_slot"
+}
+
+_quarantine_broken_front() {
+  # Stale Reality/SNI/http front from a previous panel install often fails nginx -t
+  # (missing certs, duplicate listen, wrong upstream). Park it; agent apply regenerates.
+  local bak="/etc/nginx/l2x.bak-slim-$(date +%Y%m%d%H%M%S)"
+  mkdir -p /etc/nginx/l2x "$bak"
+  local moved=0
+  for f in /etc/nginx/l2x/*.conf /etc/nginx/conf.d/l2x-front.conf; do
+    [ -e "$f" ] || continue
+    mv "$f" "$bak/" && moved=1
+  done
+  # Drop duplicate/legacy upstream names that conflict
+  if [ -f "$PANEL_UPSTREAM_CONF" ] && grep -q 'upstream l2x_panel {' "$PANEL_UPSTREAM_CONF" 2>/dev/null; then
+    write_upstream
+  fi
+  [ "$moved" = 1 ] && warn "stale nginx front → $bak (will regenerate on sync)"
+  return 0
 }
 
 install_system() {
@@ -317,7 +338,20 @@ install_system() {
   [ -f "$SRC/deploy/nginx-nofile.conf" ] && \
     install -m 644 "$SRC/deploy/nginx-nofile.conf" /etc/systemd/system/nginx.service.d/l2x-nofile.conf
   systemctl daemon-reload
-  nginx -t -q 2>/dev/null || die "nginx -t failed"
+  local nerr
+  nerr=$(mktemp)
+  if ! nginx -t >"$nerr" 2>&1; then
+    warn "nginx -t failed — quarantine stale front and retry"
+    cat "$nerr" >&2 || true
+    _quarantine_broken_front
+    write_upstream
+    if ! nginx -t >"$nerr" 2>&1; then
+      cat "$nerr" >&2 || true
+      rm -f "$nerr"
+      die "nginx -t failed"
+    fi
+  fi
+  rm -f "$nerr"
   systemctl enable -q nginx
   systemctl restart nginx
   ok "systemd $UNIT + nginx"
