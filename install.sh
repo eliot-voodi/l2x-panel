@@ -475,6 +475,10 @@ install_code_into() {
   if [ -f "$SRC/VERSION" ]; then
     install -m 644 "$SRC/VERSION" "$dest/VERSION"
   fi
+  # Recommended slim-node package version (master compares agents against this).
+  if [ -f "$SRC/NODE_VERSION" ]; then
+    install -m 644 "$SRC/NODE_VERSION" "$dest/NODE_VERSION"
+  fi
   find "$dest" -name '__pycache__' -prune -exec rm -rf {} +
   # Prefer cloning venv from the other (running) slot to skip cold pip when possible.
   if [ -x "$(active_dir)/.venv/bin/uvicorn" ]; then

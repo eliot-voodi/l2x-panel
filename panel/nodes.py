@@ -1406,11 +1406,27 @@ def apply_pull_seen(
 
 
 def pull_wants_update(node: dict, agent_version: str, master_version: str) -> bool:
-    """NAT agent should self-update via pull: manual queue, or while behind master."""
+    """NAT agent should self-update via pull: manual queue, or while behind target version.
+
+    Slim nodes compare against master's ``NODE_VERSION`` (recommended node package),
+    not the panel semver.
+    """
     manual = bool(node.pop("update_requested", None))
-    if not agent_version or not master_version:
+    target = master_version
+    slim = bool(node.get("slim_node")) or str(node.get("install_kind") or "") == "node"
+    if slim:
+        # Prefer explicit node target; fall back to NODE_VERSION shipped on master.
+        target = str(node.get("node_update_target") or "").strip() or str(master_version or "").strip()
+        try:
+            from pathlib import Path
+            nv = Path(__file__).resolve().parent.joinpath("NODE_VERSION")
+            if not target and nv.is_file():
+                target = nv.read_text(encoding="utf-8").strip().splitlines()[0].strip()
+        except Exception:
+            pass
+    if not agent_version or not target:
         return manual
-    if version_tuple(agent_version) < version_tuple(master_version):
+    if version_tuple(agent_version) < version_tuple(target):
         return True
     return manual
 
@@ -3733,7 +3749,7 @@ def trigger_update(node: dict, timeout: int = 45) -> dict:
 
 
 def update_via_ssh(node: dict, ssh_password: str, ssh_user: str = "", ssh_port: int = 0) -> dict:
-    """Run panel update on the node over SSH (works even if agent endpoint is missing)."""
+    """Run panel/node update on the node over SSH (works even if agent endpoint is missing)."""
     host = (node.get("domain") or "").strip()
     if not host:
         from urllib.parse import urlparse
@@ -3742,7 +3758,8 @@ def update_via_ssh(node: dict, ssh_password: str, ssh_user: str = "", ssh_port: 
         return {"ok": False, "error": "нет domain/url ноды", "log": ""}
     user = (ssh_user or node.get("ssh_user") or "root").strip() or "root"
     port = int(ssh_port or node.get("ssh_port") or 22)
-    log: list[str] = [f"ssh {user}@{host}:{port} update"]
+    slim = bool(node.get("slim_node")) or str(node.get("install_kind") or "") == "node"
+    log: list[str] = [f"ssh {user}@{host}:{port} update" + (" [slim-node]" if slim else "")]
     client = None
     try:
         client, fp = _ssh_connect(
@@ -3751,15 +3768,33 @@ def update_via_ssh(node: dict, ssh_password: str, ssh_user: str = "", ssh_port: 
         )
         if fp:
             node["ssh_hostkey_fp"] = fp
-        cmd = (
-            "set -e; "
-            "if [ -x /usr/local/bin/l2x ]; then /usr/local/bin/l2x update; "
-            "else curl -fsSL https://raw.githubusercontent.com/eliot-voodi/l2x-panel/main/install.sh "
-            "| bash -s -- --update; fi; "
-            "sleep 2; "
-            "port=$(tr -d '[:space:]' </etc/l2xpanel/panel_upstream 2>/dev/null | awk -F: '{print $NF}'); "
-            "port=${port:-8090}; curl -sS \"http://127.0.0.1:${port}/health\" || true"
-        )
+        if slim:
+            # Migrate legacy full-panel agents → slim on first update when flagged,
+            # or when l2x-node unit already present.
+            cmd = (
+                "set -e; "
+                "export L2X_BRANCH=node SKIP_XRAY=1; "
+                "if [ -x /usr/local/bin/l2x-node ]; then /usr/local/bin/l2x-node update; "
+                "elif [ -f /opt/l2x-node/../install-node.sh ]; then bash /opt/l2x-node/../install-node.sh --update; "
+                "else curl -fsSL https://raw.githubusercontent.com/eliot-voodi/l2x-panel/node/install-node.sh "
+                "| bash -s -- --update; fi; "
+                "sleep 2; "
+                "curl -sS http://127.0.0.1:8090/health || true"
+            )
+        else:
+            cmd = (
+                "set -e; "
+                "if [ -x /usr/local/bin/l2x-node ] || [ -f /etc/systemd/system/l2x-node.service ]; then "
+                "  export L2X_BRANCH=node SKIP_XRAY=1; "
+                "  curl -fsSL https://raw.githubusercontent.com/eliot-voodi/l2x-panel/node/install-node.sh "
+                "| bash -s -- --update; "
+                "elif [ -x /usr/local/bin/l2x ]; then /usr/local/bin/l2x update; "
+                "else curl -fsSL https://raw.githubusercontent.com/eliot-voodi/l2x-panel/main/install.sh "
+                "| bash -s -- --update; fi; "
+                "sleep 2; "
+                "port=$(tr -d '[:space:]' </etc/l2xpanel/panel_upstream 2>/dev/null | awk -F: '{print $NF}'); "
+                "port=${port:-8090}; curl -sS \"http://127.0.0.1:${port}/health\" || true"
+            )
         r = _ssh_run(client, cmd, timeout=900)
         log.append((r.get("stdout") or "")[-2500:])
         if r.get("stderr"):
@@ -3778,6 +3813,14 @@ def update_via_ssh(node: dict, ssh_password: str, ssh_user: str = "", ssh_port: 
                     break
         if ver:
             node["panel_version"] = ver
+            if slim:
+                node["node_version"] = ver
+                node["install_kind"] = "node"
+                node["slim_node"] = True
+            elif "\"slim_node\": true" in out or "\"install_kind\": \"node\"" in out:
+                node["node_version"] = ver
+                node["install_kind"] = "node"
+                node["slim_node"] = True
         node["last_update"] = now_iso()
         ok = bool(r.get("ok"))
         if not ok:
@@ -4224,8 +4267,13 @@ def provision_via_ssh(
     admin_password: str = "",
     nat: bool = False,
     master_pull_url: str = "",
+    install_kind: str = "node",
 ) -> dict:
     """Install/configure L2X on a remote host over SSH and return node registry fields.
+
+    install_kind:
+      - ``node`` (default): slim package from branch ``node`` (install-node.sh) — no web UI
+      - ``panel``: full panel install from ``main`` (legacy dual-slot agent/panel)
 
     nat=True: host has no open inbound ports except SSH. No Let's Encrypt, no inbounds;
     the agent pulls config from master_pull_url and egress goes through a reverse tunnel.
@@ -4240,6 +4288,9 @@ def provision_via_ssh(
     self_err = same_host_as_master(domain, master_host)
     if self_err:
         return {"ok": False, "error": self_err}
+    kind = str(install_kind or "node").strip().lower()
+    if kind not in ("node", "panel"):
+        kind = "node"
     name = slugify(name or domain.split(".")[0])
     admin_password = admin_password or secrets.token_urlsafe(12)
     panel_path = secrets.token_urlsafe(9).replace("_", "").replace("-", "")[:12]
@@ -4257,6 +4308,8 @@ def provision_via_ssh(
         "nat": bool(nat),
         "tunnel_mode": "l2x_udp" if nat else "",
         "tunnel_profile": "no_dpi",
+        "install_kind": kind,
+        "slim_node": kind == "node",
     }
     if nat:
         tunnel_agent_id(node)  # egress via l2x-tunneld SOCKS; profile via /agent/pull
@@ -4291,12 +4344,21 @@ def provision_via_ssh(
             }
 
         sftp = client.open_sftp()
-        # Prefer L2X_PROVISION_BRANCH / L2X_BRANCH so feature installs pull matching install.sh
-        prov_branch = (
-            str(os.environ.get("L2X_PROVISION_BRANCH") or os.environ.get("L2X_BRANCH") or "main").strip()
-            or "main"
-        )
+        # Slim node → branch ``node``; full panel → main (or L2X_PROVISION_BRANCH override).
+        if kind == "node":
+            prov_branch = (
+                str(os.environ.get("L2X_NODE_BRANCH") or os.environ.get("L2X_PROVISION_BRANCH") or "node").strip()
+                or "node"
+            )
+            install_script = "install-node.sh"
+        else:
+            prov_branch = (
+                str(os.environ.get("L2X_PROVISION_BRANCH") or os.environ.get("L2X_BRANCH") or "main").strip()
+                or "main"
+            )
+            install_script = "install.sh"
         # Non-interactive install: ensure curl, fail hard on errors (no silent "exit=0").
+        role_export = "export L2X_ROLE=panel" if kind == "panel" else "export L2X_ROLE=node"
         env_body = "\n".join([
             "#!/bin/bash",
             "set -euo pipefail",
@@ -4307,12 +4369,14 @@ def provision_via_ssh(
             # NAT: :80 unreachable → no Let's Encrypt; node never serves public HTTPS
             "export L2X_SSL=none" if nat else "export L2X_SSL=domain",
             "export L2X_MODE=nginx",
-            "export L2X_ROLE=node",
+            role_export,
             f"export L2X_BRANCH={json.dumps(prov_branch)[1:-1]}",
             f"export L2X_AGENT_TOKEN={json.dumps(agent_tok)[1:-1]}",
             "export L2X_ADMIN=admin",
             f"export L2X_PASSWORD={json.dumps(admin_password)[1:-1]}",
             f"export L2X_PATH={json.dumps(panel_path)[1:-1]}",
+            f"export L2X_INSTALL_KIND={kind}",
+            *([ "export L2X_SLIM_NODE=1" ] if kind == "node" else []),
             "",
             "if ! command -v curl >/dev/null 2>&1; then",
             "  if command -v apt-get >/dev/null 2>&1; then",
@@ -4329,13 +4393,14 @@ def provision_via_ssh(
             "fi",
             "command -v curl",
             "",
-            # Bootstrap install.sh with retries — raw.githubusercontent.com / GitHub often 503
+            # Bootstrap installer with retries — raw.githubusercontent.com / GitHub often 503
             "INSTALL_SH=/tmp/l2x_install.sh",
             "ok=0",
-            "BR=\"${L2X_BRANCH:-main}\"",
+            f"BR=\"${{L2X_BRANCH:-{prov_branch}}}\"",
+            f"SCRIPT_NAME={install_script}",
             "for u in \\",
-            "  \"https://raw.githubusercontent.com/eliot-voodi/l2x-panel/${BR}/install.sh\" \\",
-            "  \"https://cdn.jsdelivr.net/gh/eliot-voodi/l2x-panel@${BR}/install.sh\"",
+            "  \"https://raw.githubusercontent.com/eliot-voodi/l2x-panel/${BR}/${SCRIPT_NAME}\" \\",
+            "  \"https://cdn.jsdelivr.net/gh/eliot-voodi/l2x-panel@${BR}/${SCRIPT_NAME}\"",
             "do",
             "  for i in 1 2 3 4 5; do",
             "    echo \"bootstrap $u try $i\"",
@@ -4346,9 +4411,9 @@ def provision_via_ssh(
             "    sleep $((i * 3))",
             "  done",
             "done",
-            "[ \"$ok\" = 1 ] || { echo 'не удалось скачать install.sh с GitHub' >&2; exit 22; }",
+            f"[ \"$ok\" = 1 ] || {{ echo 'не удалось скачать {install_script} с GitHub' >&2; exit 22; }}",
             "chmod +x \"$INSTALL_SH\"",
-            "if [ -f /etc/l2xpanel/panel.env ] && [ -f /opt/l2xpanel/app.py ]; then",
+            "if [ -f /etc/l2xpanel/panel.env ] && { [ -f /opt/l2x-node/node_app.py ] || [ -f /opt/l2xpanel/app.py ]; }; then",
             "  bash \"$INSTALL_SH\" --update",
             "else",
             "  bash \"$INSTALL_SH\" --yes",
@@ -4383,6 +4448,8 @@ ns["agent_enabled"] = True
 ns["agent_token"] = TOKEN
 ns["role"] = "agent"
 ns["agent_manual_off"] = False
+ns["install_kind"] = {kind!r}
+ns["slim_node"] = {bool(kind == "node")!r}
 if NAT:
     # Outbound-only control channel: agent polls master (no inbound ports needed)
     ns["pull"] = {{"master_url": PULL_URL, "node_id": NODE_ID}}
@@ -4427,20 +4494,30 @@ except Exception as exc:
                 "log": "\n".join(log),
                 "node": node,
             }
-        if not _ssh_run(client, "test -f /opt/l2xpanel/app.py")["ok"]:
+        has_code = _ssh_run(
+            client,
+            "test -f /opt/l2x-node/node_app.py || test -f /opt/l2x-node/app.py || test -f /opt/l2xpanel/app.py",
+        )
+        if not has_code.get("ok"):
             return {"ok": False, "error": "установка на ноде не удалась", "log": "\n".join(log), "node": node}
 
-        # Stop panel before writing store so a live process cannot overwrite agent flags,
+        # Stop agent before writing store so a live process cannot overwrite agent flags,
         # then start, wait for health, re-apply agent once more (beats delayed acme restarts),
         # and verify /agent/apply is not "agent disabled".
+        # Slim node uses unit l2x-node @ :8090; legacy dual-slot uses l2xpanel / l2xpanel-next.
         r2 = _ssh_run(
             client,
             "set -a; . /etc/l2xpanel/panel.env; set +a; "
             "export L2X_FORCE_AGENT=1; "
-            "_slot=$(tr -d '[:space:]' </etc/l2xpanel/panel_slot 2>/dev/null || echo live); "
-            "case $_slot in next) _unit=l2xpanel-next; _port=8091;; *) _unit=l2xpanel; _port=8090;; esac; "
+            "if systemctl list-unit-files 2>/dev/null | grep -q '^l2x-node'; then "
+            "  _unit=l2x-node; _port=8090; _app=/opt/l2x-node; "
+            "else "
+            "  _slot=$(tr -d '[:space:]' </etc/l2xpanel/panel_slot 2>/dev/null || echo live); "
+            "  case $_slot in next) _unit=l2xpanel-next; _port=8091;; *) _unit=l2xpanel; _port=8090;; esac; "
+            "  _app=/opt/l2xpanel; "
+            "fi; "
             "systemctl stop $_unit || true; "
-            "cd /opt/l2xpanel; PYTHONPATH=/opt/l2xpanel .venv/bin/python /tmp/l2x_agent_setup.py; "
+            "cd $_app; PYTHONPATH=$_app .venv/bin/python /tmp/l2x_agent_setup.py; "
             "ec=$?; "
             "systemctl start $_unit; "
             "for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do "
@@ -4449,7 +4526,7 @@ except Exception as exc:
             # acme may schedule restart +5s — rewrite agent flags again after settle
             "sleep 6; "
             "systemctl stop $_unit || true; "
-            "PYTHONPATH=/opt/l2xpanel .venv/bin/python /tmp/l2x_agent_setup.py; "
+            "PYTHONPATH=$_app .venv/bin/python /tmp/l2x_agent_setup.py; "
             "systemctl start $_unit; "
             # CRITICAL: wait for listen after 2nd start (sleep 2 was too short → agent_probe 000)
             "for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do "
@@ -4513,12 +4590,33 @@ except Exception as exc:
         node["url"] = f"https://{domain}"
         node["base_path"] = used_bp
         node["token"] = agent_tok
+        node["install_kind"] = kind
+        node["slim_node"] = kind == "node"
+        # Parse version from last health JSON in probe stdout
+        ver = ""
+        for line in reversed((r2.get("stdout") or "").splitlines()):
+            line = line.strip()
+            if line.startswith("{") and "version" in line:
+                try:
+                    hj = json.loads(line)
+                    ver = str(hj.get("node_version") or hj.get("version") or "")
+                except json.JSONDecodeError:
+                    ver = ""
+                if ver:
+                    break
+        if ver:
+            if kind == "node":
+                node["node_version"] = ver.lstrip("vV")
+                node["panel_version"] = ver.lstrip("vV")
+            else:
+                node["panel_version"] = ver.lstrip("vV")
         # On --update the existing admin password is kept; do not pretend we set a new one.
+        panel_url = f"https://{domain}/{used_bp}/" if kind == "panel" else ""
         return {
             "ok": True,
             "node": node,
-            "admin_password": "(без изменений, если панель уже была установлена)",
-            "panel_url": f"https://{domain}/{used_bp}/",
+            "admin_password": "(нет UI)" if kind == "node" else "(без изменений, если панель уже была установлена)",
+            "panel_url": panel_url,
             "log": "\n".join(log),
         }
     except Exception as exc:  # noqa: BLE001

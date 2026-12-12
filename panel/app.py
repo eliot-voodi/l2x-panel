@@ -105,8 +105,25 @@ TRAFFIC_FLUSH_SEC = int(os.environ.get("L2XPANEL_TRAFFIC_FLUSH_SEC", "60"))
 _EDIT_CORE_CV: contextvars.ContextVar[str] = contextvars.ContextVar("edit_core_id", default="")
 
 
+def _env_flag(name: str) -> bool:
+    return str(os.environ.get(name) or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+# Slim node package: single-process agent without admin UI / dual-slot / master loops.
+SLIM_NODE = _env_flag("L2X_SLIM_NODE") or str(os.environ.get("L2X_INSTALL_KIND") or "").strip().lower() == "node"
+
+
 def panel_version() -> str:
-    """Panel release version from VERSION (shipped next to app.py)."""
+    """Panel/node release version from VERSION / NODE_VERSION (shipped next to app.py)."""
+    if SLIM_NODE:
+        for path in (ROOT / "NODE_VERSION", ROOT.parent / "NODE_VERSION", ROOT / "VERSION", ROOT.parent / "VERSION"):
+            try:
+                v = path.read_text(encoding="utf-8").strip().splitlines()[0].strip()
+                if v:
+                    return v.lstrip("vV")
+            except (OSError, IndexError):
+                continue
+        return "0.0.0"
     for path in (ROOT / "VERSION", ROOT.parent / "VERSION"):
         try:
             v = path.read_text(encoding="utf-8").strip().splitlines()[0].strip()
@@ -115,6 +132,18 @@ def panel_version() -> str:
         except (OSError, IndexError):
             continue
     return "0.0.0"
+
+
+def node_package_version() -> str:
+    """Recommended / local slim-node semver (NODE_VERSION on master or node)."""
+    for path in (ROOT / "NODE_VERSION", ROOT.parent / "NODE_VERSION"):
+        try:
+            v = path.read_text(encoding="utf-8").strip().splitlines()[0].strip()
+            if v:
+                return v.lstrip("vV")
+        except (OSError, IndexError):
+            continue
+    return ""
 
 
 def _load_or_create_secret_key() -> str:
@@ -1141,10 +1170,15 @@ class AgentNoUiMiddleware:
         return any(path.startswith(p) for p in self.ALLOW_PREFIXES)
 
     def _is_agent(self) -> bool:
+        if SLIM_NODE:
+            return True
         ns = (SETTINGS_CACHE or {}).get("nodes") or {}
         return (ns.get("role") or "") == "agent"
 
     def _allow_direct(self) -> bool:
+        # Slim package never exposes admin UI even if store flag is set.
+        if SLIM_NODE:
+            return False
         ns = (SETTINGS_CACHE or {}).get("nodes") or {}
         return bool(ns.get("allow_direct_ui"))
 
@@ -2594,7 +2628,8 @@ def _direct_agent_quota_cycle() -> None:
             if not (running and ops.JOBS.get(running, {}).get("status") == "running"):
                 last = float(PANEL_UPDATE_JOB.get("started_at") or 0)
                 if (time.time() - last) >= 1800:
-                    PANEL_UPDATE_JOB["id"] = ops.start_job("panel-update-report", ops.update_panel)
+                    upd_fn = ops.update_node if SLIM_NODE else ops.update_panel
+                    PANEL_UPDATE_JOB["id"] = ops.start_job("panel-update-report", upd_fn)
                     PANEL_UPDATE_JOB["started_at"] = time.time()
         except Exception:
             pass
@@ -3387,6 +3422,20 @@ def _startup():
     _ensure_base_path()
     _ensure_agent_sticky()
     _refresh_settings_cache()
+    if SLIM_NODE:
+        print(f"[l2x] slim node boot v{panel_version()}", flush=True)
+        try:
+            ops.ensure_network_perf()
+        except Exception:
+            pass
+
+        def _slim_loops():
+            for target in (_sync_xray_config, _watchdog_loop, _agent_pull_loop, _xray_update_loop, _conn_prune_loop):
+                threading.Thread(target=target, daemon=True).start()
+
+        threading.Thread(target=_slim_loops, name="slim-node-loops", daemon=True).start()
+        return
+
     try:
         gen = sub_cache.init(DATA)
         print(f"[l2x] sub_cache init gen={gen}", flush=True)
@@ -3952,6 +4001,10 @@ async def health(request: Request):
         "store_ok": STORE_OK,
         "time": datetime.now(timezone.utc).isoformat(),
     })
+    if SLIM_NODE or bool(ns.get("slim_node")) or str(ns.get("install_kind") or "") == "node":
+        out["install_kind"] = "node"
+        out["slim_node"] = True
+        out["node_version"] = panel_version()
     if STORE_ERR:
         out["store_error"] = STORE_ERR[:200]
     try:
@@ -9639,11 +9692,16 @@ def enqueue_node_update(
 
 
 def enqueue_outdated_nodes(*, master_ver: str) -> dict:
-    """Enqueue all enabled nodes whose panel_version differs from master."""
+    """Enqueue enabled nodes whose package version lags the target.
+
+    Slim nodes compare ``node_version`` to master's ``NODE_VERSION``; legacy
+    full-panel agents compare ``panel_version`` to panel ``VERSION``.
+    """
     store = _load_store()
     if not nodes_mod.is_master(store):
         return {"ok": False, "error": "not master", "added": 0}
     mv = str(master_ver or panel_version()).lstrip("vV")
+    node_target = (node_package_version() or "").lstrip("vV")
     added = 0
     skipped = 0
     for n in nodes_mod.ensure_list(store):
@@ -9653,8 +9711,14 @@ def enqueue_outdated_nodes(*, master_ver: str) -> dict:
         if nodes_mod.is_tunnel_only_node(n):
             skipped += 1
             continue
-        nv = str(n.get("panel_version") or "").lstrip("vV")
-        if nv and mv and nv == mv:
+        slim = bool(n.get("slim_node")) or str(n.get("install_kind") or "") == "node"
+        if slim:
+            target = node_target
+            nv = str(n.get("node_version") or n.get("panel_version") or "").lstrip("vV")
+        else:
+            target = mv
+            nv = str(n.get("panel_version") or "").lstrip("vV")
+        if nv and target and nv == target:
             skipped += 1
             continue
         r = enqueue_node_update(n["id"], name=str(n.get("name") or ""), via="agent" if not n.get("nat") else "NAT-pull")
@@ -11455,6 +11519,10 @@ def settings_node_page(request: Request):
                             continue
                         if remote.get("version"):
                             n["panel_version"] = str(remote.get("version") or "")
+                        if remote.get("node_version") or remote.get("slim_node") or remote.get("install_kind") == "node":
+                            n["node_version"] = str(remote.get("node_version") or remote.get("version") or "")
+                            n["install_kind"] = "node"
+                            n["slim_node"] = True
                         xs = remote.get("xray") if isinstance(remote.get("xray"), dict) else {}
                         if xs.get("version"):
                             n["xray_version"] = str(xs.get("version") or "")
@@ -11463,6 +11531,9 @@ def settings_node_page(request: Request):
                 node = dict(node)
                 if remote.get("version"):
                     node["panel_version"] = str(remote.get("version") or "")
+                if remote.get("node_version") or remote.get("slim_node"):
+                    node["node_version"] = str(remote.get("node_version") or remote.get("version") or "")
+                    node["slim_node"] = True
                 xs = remote.get("xray") if isinstance(remote.get("xray"), dict) else {}
                 if xs.get("version"):
                     node["xray_version"] = str(xs.get("version") or "")
@@ -11974,6 +12045,9 @@ async def nodes_provision(request: Request):
     mirror = form.get("mirror") == "1"
     nat = form.get("nat") == "1"
     direct_connect = form.get("direct_connect") == "1" and not nat
+    install_kind = str(form.get("install_kind") or "node").strip().lower()
+    if install_kind not in ("node", "panel"):
+        install_kind = "node"
     sync_interval_min = nodes_mod.normalize_sync_interval(form.get("sync_interval_min"))
     core_id_form = str(form.get("core_id") or "").strip()
     if nat:
@@ -12021,6 +12095,7 @@ async def nodes_provision(request: Request):
             name=name, master_url=master_url, master_token=token,
             master_host=public_host(), as_outbound=as_outbound, mirror=mirror,
             nat=nat, master_pull_url=master_pull_url if nat else "",
+            install_kind=install_kind,
         )
         if not res.get("ok"):
             return {"ok": False, "error": res.get("error") or "provision failed", "log": res.get("log") or ""}
@@ -13221,8 +13296,14 @@ def _manage_action(action: str, payload: dict) -> dict:
         running = PANEL_UPDATE_JOB.get("id")
         if running and ops.JOBS.get(running, {}).get("status") == "running":
             return {"ok": True, "started": False, "already": True, "current": panel_version()}
-        PANEL_UPDATE_JOB["id"] = ops.start_job("panel-update-remote", ops.update_panel)
-        return {"ok": True, "started": True, "current": panel_version()}
+        want = str(payload.get("version") or payload.get("tag") or "").strip()
+        if SLIM_NODE:
+            PANEL_UPDATE_JOB["id"] = ops.start_job(
+                "panel-update-remote", lambda: ops.update_node(want)
+            )
+        else:
+            PANEL_UPDATE_JOB["id"] = ops.start_job("panel-update-remote", ops.update_panel)
+        return {"ok": True, "started": True, "current": panel_version(), "slim": bool(SLIM_NODE)}
 
     if action == "rollback_panel":
         tag = ops.normalize_tag(str(payload.get("version") or ""))
@@ -13563,12 +13644,15 @@ async def agent_update(request: Request):
     running = PANEL_UPDATE_JOB.get("id")
     if running and ops.JOBS.get(running, {}).get("status") == "running":
         return {"ok": True, "started": False, "already": True, "current": panel_version()}
+    want = str(payload.get("version") or payload.get("tag") or "").strip()
 
     def do_update():
-        return ops.update_panel()
+        if SLIM_NODE or Path("/etc/systemd/system/l2x-node.service").exists():
+            return ops.update_node(want)
+        return ops.update_panel(want)
 
     PANEL_UPDATE_JOB["id"] = ops.start_job("panel-update-agent", do_update)
-    return {"ok": True, "started": True, "current": panel_version()}
+    return {"ok": True, "started": True, "current": panel_version(), "slim": bool(SLIM_NODE)}
 
 
 @app.post("/agent/promote")
@@ -14142,15 +14226,22 @@ async def agent_report(request: Request):
             "access": {},
             "blocked": [],
         }
-        # Direct agents only dial out — tell outdated reporters to self-update via install.sh
-        # (master→node manage/SSH is often firewalled).
+        # Direct agents only dial out — tell outdated reporters to self-update
+        # (master→node manage/SSH is often firewalled). Slim nodes track NODE_VERSION.
         try:
-            mv = str(panel_version() or "").lstrip("vV")
-            nv = str(node.get("panel_version") or "").lstrip("vV")
-            if mv and (not nv or nv != mv):
+            slim = bool(node.get("slim_node")) or str(node.get("install_kind") or "") == "node"
+            if slim:
+                target = (node_package_version() or "").lstrip("vV")
+                nv = str(node.get("node_version") or node.get("panel_version") or "").lstrip("vV")
+            else:
+                target = str(panel_version() or "").lstrip("vV")
+                nv = str(node.get("panel_version") or "").lstrip("vV")
+            if target and (not nv or nv != target):
                 out["update"] = True
                 out["panel_update"] = True
-                out["master_version"] = mv
+                out["master_version"] = target
+                if slim:
+                    out["node_version"] = target
         except Exception:
             pass
         cached = str(_AGENT_CLIENTS_REV.get(node_id) or "").strip()
@@ -14254,18 +14345,24 @@ async def agent_pull(request: Request):
         # Direct nodes use /agent/report for traffic, but many still poll /agent/pull.
         # Returning 400 forever prevents them from seeing ``update: true``. Instead ACK
         # and optionally ask outdated agents to self-update (inbound manage is often blocked).
+        slim_pre = bool(_pre.get("slim_node")) or str(_pre.get("install_kind") or "") == "node"
+        cmp_ver = (node_package_version() or master_ver) if slim_pre else master_ver
         outdated = bool(agent_ver) and (
-            nodes_mod.version_tuple(agent_ver) < nodes_mod.version_tuple(master_ver)
+            nodes_mod.version_tuple(agent_ver) < nodes_mod.version_tuple(cmp_ver)
         )
-        if not outdated and master_ver:
-            nv = str(_pre.get("panel_version") or "").lstrip("vV")
-            mv = str(master_ver or "").lstrip("vV")
+        if not outdated and cmp_ver:
+            nv = str(
+                (_pre.get("node_version") if slim_pre else None)
+                or _pre.get("panel_version")
+                or ""
+            ).lstrip("vV")
+            mv = str(cmp_ver or "").lstrip("vV")
             outdated = bool(mv) and (not nv or nv != mv)
         return {
             "ok": True,
             "unchanged": True,
             "direct": True,
-            "version": master_ver,
+            "version": cmp_ver if slim_pre else master_ver,
             **({"update": True, "panel_update": True} if outdated else {}),
         }
     with mutate() as st:
@@ -14275,10 +14372,12 @@ async def agent_pull(request: Request):
         elif not node.get("nat"):
             err_code, err_msg = 400, "node is not NAT mode"
         else:
+            slim_n = bool(node.get("slim_node")) or str(node.get("install_kind") or "") == "node"
+            upd_target = (node_package_version() or master_ver) if slim_n else master_ver
             events = nodes_mod.apply_pull_seen(
-                node, version=agent_ver, status=status, master_version=master_ver,
+                node, version=agent_ver, status=status, master_version=upd_target,
             )
-            want_update = nodes_mod.pull_wants_update(node, agent_ver, master_ver)
+            want_update = nodes_mod.pull_wants_update(node, agent_ver, upd_target)
             diag_text = body.get("diag")
             if isinstance(diag_text, str) and diag_text:
                 node["agent_diag"] = diag_text[-60000:]
@@ -14625,7 +14724,8 @@ def _agent_pull_cycle() -> None:
     if want_update:
         running = PANEL_UPDATE_JOB.get("id")
         if not (running and ops.JOBS.get(running, {}).get("status") == "running"):
-            PANEL_UPDATE_JOB["id"] = ops.start_job("panel-update-pull", ops.update_panel)
+            upd_fn = ops.update_node if SLIM_NODE else ops.update_panel
+            PANEL_UPDATE_JOB["id"] = ops.start_job("panel-update-pull", upd_fn)
         # Prefer finishing the panel update; skip apply on this cycle
         return
     if xray_upd or xray_job_started:

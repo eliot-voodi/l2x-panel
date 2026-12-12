@@ -109,6 +109,7 @@
   <summary>Как это работает</summary>
   <div class="hint mt">
     <b>Мастер</b> ставит ноду по SSH (domain + login + pass, порт любой).
+    <b>Тип</b>: <b>Node</b> — минимальный пакет без веб-UI (ветка <code>node</code>); <b>Panel</b> — полный стек.
     <b>Ядро</b> — профиль настроек (inbounds/outbounds/маршруты); назначается при добавлении ноды или ниже в карточке.
     <b>Обычная нода</b>: открыт :443, мастер пушит конфиг из выбранного ядра.
     <b>Нода за NAT</b>: входящих портов нет (SSH достаточно). Нода сама тянет конфиг с мастера; egress —
@@ -583,6 +584,17 @@
     <div><label class="f">SSH password <span class="req">*</span></label><input name="password" type="password" required aria-required="true" autocomplete="new-password"></div>
     <div style="max-width:100px"><label class="f">Port</label><input name="ssh_port" type="number" value="22"></div>
   </div>
+  <fieldset class="mt" style="border:1px solid var(--border);border-radius:10px;padding:.75rem 1rem;max-width:520px">
+    <legend class="f" style="padding:0 .35rem">Тип установки</legend>
+    <label style="display:flex;gap:.55rem;align-items:flex-start;margin:.35rem 0;cursor:pointer">
+      <input type="radio" name="install_kind" value="node" checked style="margin-top:.25rem">
+      <span><b>Node</b> — минимальный пакет (Xray + nginx + agent). Без веб-панели, управление только с мастера. Ветка <code>node</code>.</span>
+    </label>
+    <label style="display:flex;gap:.55rem;align-items:flex-start;margin:.35rem 0;cursor:pointer">
+      <input type="radio" name="install_kind" value="panel" style="margin-top:.25rem">
+      <span><b>Panel</b> — полный стек панели (dual-slot UI). Редко нужен как secondary panel.</span>
+    </label>
+  </fieldset>
   <div class="row mt" style="max-width:420px">
     <div style="flex:2"><label class="f">Конфигурация ядра</label>
       <select name="core_id">

@@ -1,0 +1,20 @@
+[Unit]
+Description=L2X Node (slim agent)
+After=network-online.target xray.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+Group=root
+WorkingDirectory=/opt/l2x-node
+EnvironmentFile=/etc/l2xpanel/panel.env
+Environment=HOME=/root
+Environment=L2X_SLIM_NODE=1
+# Single process (no dual-slot). HOST/PORT from panel.env (nginx → 127.0.0.1:8090).
+ExecStart=/bin/sh -c 'exec /opt/l2x-node/.venv/bin/uvicorn node_app:app --host "${HOST:-127.0.0.1}" --port "${PORT:-8090}" --proxy-headers --forwarded-allow-ips 127.0.0.1'
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

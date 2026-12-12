@@ -425,15 +425,24 @@ def version_tuple(v: str) -> tuple[int, ...]:
 
 
 # Semver tags or main/master only — never shell metacharacters into update cmds.
-_TAG_RE = re.compile(r"^(?:main|master|v?\d+(?:\.\d+)*(?:[._-][A-Za-z0-9]+)*)$", re.I)
+_TAG_RE = re.compile(
+    r"^(?:main|master|node|node-v?\d+(?:\.\d+)*(?:[._-][A-Za-z0-9]+)*|v?\d+(?:\.\d+)*(?:[._-][A-Za-z0-9]+)*)$",
+    re.I,
+)
 
 
 def normalize_tag(version: str) -> str:
     v = str(version or "").strip()
     if not v or not _TAG_RE.fullmatch(v):
         return ""
-    if v.lower() in ("main", "master"):
+    if v.lower() in ("main", "master", "node"):
         return v.lower()
+    if v.lower().startswith("node-"):
+        # Keep node-vX.Y.Z release tags as-is
+        rest = v[5:]
+        if rest and not rest.lower().startswith("v"):
+            return f"node-v{rest}"
+        return f"node-{rest}" if rest.lower().startswith("v") else v
     return v if v.startswith("v") or v.startswith("V") else f"v{v}"
 
 
@@ -646,6 +655,53 @@ def install_tunnel_binaries_from_github(tag: str = "") -> dict:
         "missing": missing,
         "error": err,
         "public": str(pub / "l2x-tunnel-agent"),
+    }
+
+
+def update_node(version: str = "", *, skip_xray: bool | None = None) -> dict:
+    """Update slim L2X node package via install-node.sh (branch ``node`` / tag node-v*)."""
+    raw = str(version or "").strip()
+    if not raw:
+        tag = "node"
+    elif raw.lower() in ("node", "main"):
+        tag = "node"
+    elif raw.lower().startswith("node-"):
+        tag = normalize_tag(raw) or raw
+    else:
+        # 0.1.0 / v0.1.0 → node-v0.1.0
+        base = normalize_tag(raw) or raw
+        tag = f"node-v{base.lstrip('vV')}"
+    env = os.environ.copy()
+    env["L2X_BRANCH"] = tag or env.get("L2X_BRANCH") or "node"
+    if skip_xray is None or skip_xray:
+        env["SKIP_XRAY"] = "1"
+    script = Path("/usr/local/bin/l2x-node")
+    if script.exists():
+        cmd = [str(script), "update"]
+        if tag:
+            cmd.append(tag)
+    else:
+        # Bootstrap from GitHub node branch
+        url = "https://raw.githubusercontent.com/eliot-voodi/l2x-panel/node/install-node.sh"
+        cmd = ["bash", "-c", f"curl -fsSL {url} | bash -s -- --update {tag}".rstrip()]
+    r = _run(cmd, timeout=900, env=env)
+    log = (r.get("stdout") or "")[-3000:] + ("\n" + (r.get("stderr") or "")[-1000:] if r.get("stderr") else "")
+    ver = ""
+    for p in (Path("/opt/l2x-node/NODE_VERSION"), Path("/opt/l2xpanel/NODE_VERSION"), Path("/opt/l2x-node/VERSION")):
+        try:
+            ver = p.read_text(encoding="utf-8").strip().splitlines()[0]
+            if ver:
+                break
+        except OSError:
+            continue
+    ok = bool(r.get("ok"))
+    return {
+        "ok": ok,
+        "log": log or f"exit {r.get('code')}",
+        "version": ver,
+        "requested": tag or "node",
+        "install_kind": "node",
+        "error": "" if ok else (r.get("stderr") or log[-500:] or "node update failed"),
     }
 
 
