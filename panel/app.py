@@ -3790,6 +3790,12 @@ def _sub_response(request: Request, token: str) -> Response:
     if not gate["allowed"]:
         if gate["reason"] == "full":
             webhooks.fire(store["settings"], "client.hwid_full", {"email": client["email"], "limit": gate["limit"]})
+            # New device over limit — 403, no subscription body (known devices still pass gate)
+            return PlainTextResponse(
+                "device limit reached",
+                status_code=403,
+                headers={**headers, "cache-control": "no-store"},
+            )
         with STORE_LOCK:
             st = _load_store()
             c = _find_by_token(st, token)
@@ -3797,6 +3803,7 @@ def _sub_response(request: Request, token: str) -> Response:
                 c["hwids"] = client.get("hwids") or []
                 # traffic kind — do not invalidate ready /sub body cache
                 _save_store(st, kind="traffic")
+        # missing / short HWID — 404 + X-Hwid-Not-Supported (Happ prompts to enable)
         return PlainTextResponse("", status_code=404, headers=headers)
     if gate.get("recorded"):
         with STORE_LOCK:

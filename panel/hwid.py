@@ -200,6 +200,8 @@ def gate(client: dict, request_headers: dict[str, str], *, register: bool = True
     fallback: off | device | ua — how to count apps that send no X-HWID (see module doc).
     Without a limit and without `required` nothing is blocked, but devices are still recorded
     (reason "inactive", recorded=True) so the admin sees them before setting a limit.
+    When the device cap is full, **new** fingerprints are rejected (``full``) — already
+    registered devices may still refresh the subscription.
     Returns {allowed, reason, headers, limit, registered, kind, recorded}.
     reason: ok | inactive | missing | short | full
     """
@@ -242,6 +244,7 @@ def gate(client: dict, request_headers: dict[str, str], *, register: bool = True
     }
     for d in client["hwids"]:
         if d.get("hash") == digest:
+            # Already registered — allow subscription refresh / update last_seen
             if register:
                 d["last_seen"] = now
                 for k, v in meta.items():
@@ -249,15 +252,11 @@ def gate(client: dict, request_headers: dict[str, str], *, register: bool = True
                         d[k] = v
             return result(True, ok_reason, kind, recorded=register)
 
+    # New device: reject when at cap — no eviction, no sub body for unknown devices
     if limit > 0 and len(client["hwids"]) >= limit:
-        # Evict oldest devices so subscription refresh never hard-404s at the limit
-        # (Happ/v2rayNG would keep the stale profile and show timeout/update errors).
-        client["hwids"].sort(
-            key=lambda d: str(d.get("last_seen") or d.get("first_seen") or ""),
-        )
-        while len(client["hwids"]) >= limit and client["hwids"]:
-            client["hwids"].pop(0)
         headers["X-Hwid-Limit"] = str(limit)
+        headers["X-Hwid-Full"] = "true"
+        return result(False, "full", kind)
 
     if register:
         client["hwids"].append({
