@@ -215,6 +215,8 @@ def default_settings() -> dict:
             "sub_expire_button_link": "",
             "json_fragment": "", "json_noise": "", "json_mux": "",
             "hwid_required": False, "hwid_fallback": "device", "migrate_url": False, "happ_provider_id": "",
+            # Default device (HWID) limit for clients that inherit (−1 / empty). 0 = unlimited.
+            "default_limit_hwid": 0,
             # Hide disconnected / high-loss outbounds from subscription until healthy again
             "hide_unhealthy": True, "max_loss_pct": 20, "ob_probe_sec": 300,
             # PasarGuard/Marzban jwt.secret_key values — accept signed legacy sub tokens
@@ -3757,7 +3759,8 @@ def _sub_response(request: Request, token: str) -> Response:
             "request": request, "client": client, "links": list(zip(eps, links)), "sub_link": sub_url(client),
             "status": xray.client_status(client), "used": xray.client_used_bytes(client), "settings": s,
             "app_name": app_title(), "qr_svg": qr_svg, "format_traffic": xray.format_traffic, "fmt_dt": fmt_dt,
-            "days_left": xray.days_left(client), "theme": "dark", "bp": "", "hwid": hwid.status(client),
+            "days_left": xray.days_left(client), "theme": "dark", "bp": "",
+            "hwid": hwid.status(client, _default_limit_hwid(store)),
             "tg_ready": tg_ready, "tg_configured": bool(tg_s.get("enabled") and tg_s.get("token")),
             "tg_linked": bool(client.get("tg_id")),
             "tg_bot": tg_bot, "remaining_gb": rem_gb, "remaining_bytes": rem_bytes,
@@ -3775,7 +3778,11 @@ def _sub_response(request: Request, token: str) -> Response:
         return PlainTextResponse(xray.client_status(client), status_code=403, headers=headers)
     req_headers = {k.lower(): v for k, v in request.headers.items()}
     fallback = s.get("hwid_fallback") if s.get("hwid_fallback") in hwid.FALLBACK_MODES else "device"
-    gate = hwid.gate(client, req_headers, register=True, required=hwid_required, fallback=fallback)
+    default_hwid = max(0, _int(s.get("default_limit_hwid")))
+    gate = hwid.gate(
+        client, req_headers, register=True, required=hwid_required, fallback=fallback,
+        default_limit=default_hwid,
+    )
     headers.update(gate["headers"])
     if not gate["allowed"]:
         if gate["reason"] == "full":
@@ -4945,6 +4952,14 @@ def inbound_export(ib_id: int, request: Request):
 
 # ================================================================ clients
 
+def _default_limit_hwid(store: dict) -> int:
+    sub = ((store.get("settings") or {}).get("sub") or {})
+    try:
+        return max(0, int(sub.get("default_limit_hwid") or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
 def _client_row(store: dict, c: dict) -> dict:
     used = xray.client_used_bytes(c)
     limit = xray.gb_to_bytes(c.get("limit_gb"))
@@ -4952,6 +4967,8 @@ def _client_row(store: dict, c: dict) -> dict:
     daily_limit = xray.gb_to_bytes(c.get("daily_limit_gb"))
     grps = xray.client_groups(store, c)
     gnames = [str(g.get("name") or "").strip() for g in grps if str(g.get("name") or "").strip()]
+    default_hwid = _default_limit_hwid(store)
+    limit_hwid_eff = hwid.effective_limit(c, default_hwid)
     return {
         **c, "used": used, "limit_bytes": limit, "pct": min(100, int(100 * used / limit)) if limit else 0,
         "daily_used": daily_used, "daily_limit_bytes": daily_limit,
@@ -4961,6 +4978,9 @@ def _client_row(store: dict, c: dict) -> dict:
         "group_name": ", ".join(gnames),
         "group_names": gnames,
         "effective_outbound": xray.client_default_outbound(store, c),
+        "limit_hwid_eff": limit_hwid_eff,
+        "limit_hwid_inherit": hwid.inherits_default(c),
+        "default_limit_hwid": default_hwid,
     }
 
 
@@ -5081,7 +5101,9 @@ def _client_form(form, store: dict, client: dict) -> str | None:
     client["limit_gb"] = _float(form.get("limit_gb"))
     client["daily_limit_gb"] = _float(form.get("daily_limit_gb"))
     client["limit_ip"] = _int(form.get("limit_ip"))
-    client["limit_hwid"] = _int(form.get("limit_hwid"))
+    # Field is on new-client form and Devices card; omit from main edit form → keep current.
+    if "limit_hwid" in form:
+        client["limit_hwid"] = hwid.parse_limit_form(form.get("limit_hwid"))
     hwid.ensure(client)
     client["start_on_first_use"] = form.get("start_on_first_use") == "1"
     client["duration_days"] = _int(form.get("duration_days"))
@@ -5176,7 +5198,8 @@ def client_new(request: Request):
                 groups=xray.ensure_groups(store), group=None, client_grps=[],
                 eff_tags=[], eff_inbounds=[], eff_outbound="",
                 hwids=[], bans=[], links=[], wg_confs=[], doh_url="",
-                doh_system_on=bool((store["settings"].get("doh") or {}).get("enabled")))
+                doh_system_on=bool((store["settings"].get("doh") or {}).get("enabled")),
+                default_limit_hwid=_default_limit_hwid(store))
 
 
 MIGRATE_CACHE = DATA / "migrate_preview.json"
@@ -5586,6 +5609,7 @@ def client_edit(email: str, request: Request):
                 wg_confs=wg_confs, hwids=hwid.public_list(c),
                 doh_url=doh_mod.public_url(store, c),
                 doh_system_on=bool((store["settings"].get("doh") or {}).get("enabled")),
+                default_limit_hwid=_default_limit_hwid(store),
                 masterdns_link=md_link,
                 masterdns_links=md_links,
                 masterdns_qr=qr_svg(md_link, 4) if md_link else "")
@@ -5963,6 +5987,30 @@ def client_action(email: str, action: str, request: Request):
         return go("/clients")
     nxt = request.query_params.get("next")
     return go(nxt or f"/clients/{email}/edit")
+
+
+@app.post("/clients/{email}/hwid_limit")
+async def client_hwid_limit(email: str, request: Request):
+    """Update only the per-client device limit (Devices card)."""
+    if redir := _require(request):
+        return redir
+    form = await request.form()
+    with mutate() as store:
+        c = next((x for x in store["clients"] if x["email"] == email), None)
+        if not c:
+            flash(request, "Клиент не найден", "error")
+            return go("/clients")
+        c["limit_hwid"] = hwid.parse_limit_form(form.get("limit_hwid"))
+        inherit = hwid.inherits_default(c)
+        eff = hwid.effective_limit(c, _default_limit_hwid(store))
+    if inherit:
+        msg = f"лимит устройств: по умолчанию ({eff if eff else '∞'})"
+    elif eff <= 0:
+        msg = "лимит устройств: ∞"
+    else:
+        msg = f"лимит устройств: {eff}"
+    flash(request, f"{email}: {msg}", "ok")
+    return go(f"/clients/{email}/edit")
 
 
 @app.get("/bans", response_class=HTMLResponse)
@@ -8724,6 +8772,7 @@ async def settings_save(request: Request):
                 "json_mux": str(form.get("json_mux") or "").strip(),
                 "hwid_required": form.get("hwid_required") == "1", "migrate_url": form.get("migrate_url") == "1",
                 "hwid_fallback": form.get("hwid_fallback") if form.get("hwid_fallback") in hwid.FALLBACK_MODES else "device",
+                "default_limit_hwid": max(0, _int(form.get("default_limit_hwid"))),
                 "happ_provider_id": str(form.get("happ_provider_id") or "").strip(),
                 "hide_unhealthy": form.get("hide_unhealthy") == "1",
                 "max_loss_pct": max(0, min(100, _int(form.get("max_loss_pct"), 20))),
@@ -9250,7 +9299,10 @@ def _public_client(store: dict, c: dict) -> dict:
         "outbound": c.get("outbound"), "inbounds": [i["tag"] for i in xray.client_inbounds(store, c)],
         "limit_gb": c.get("limit_gb"), "daily_limit_gb": c.get("daily_limit_gb"),
         "expire_at": c.get("expire_at"), "limit_ip": c.get("limit_ip"),
-        "limit_hwid": c.get("limit_hwid"), "hwid": hwid.status(c),
+        "limit_hwid": hwid.effective_limit(c, _default_limit_hwid(store)),
+        "limit_hwid_raw": c.get("limit_hwid"),
+        "limit_hwid_inherit": hwid.inherits_default(c),
+        "hwid": hwid.status(c, _default_limit_hwid(store)),
         "up": c["traffic"].get("up"), "down": c["traffic"].get("down"),
         "daily_used": xray.client_daily_used_bytes(c),
         "online": c["email"] in ONLINE,

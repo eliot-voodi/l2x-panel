@@ -2350,7 +2350,9 @@ def ensure_client(client: dict) -> dict:
     if client.get("on_quota") not in LIMIT_ACTIONS:
         client["on_quota"] = "block"
     client.setdefault("limit_ip", 0)
-    client.setdefault("limit_hwid", 0)
+    # -1 = inherit settings.sub.default_limit_hwid; 0 = unlimited; >0 = cap
+    if "limit_hwid" not in client:
+        client["limit_hwid"] = -1
     client.setdefault("hwids", [])
     client.setdefault("comment", "")
     client.setdefault("tg_id", "")

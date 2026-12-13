@@ -68,10 +68,52 @@ def fallback_fingerprint(request_headers: dict[str, str], mode: str) -> tuple[st
     return "", ""
 
 
+# Stored on client: -1 = inherit settings.sub.default_limit_hwid; 0 = unlimited; >0 = cap.
+LIMIT_INHERIT = -1
+
+
 def ensure(client: dict) -> dict:
-    client.setdefault("limit_hwid", 0)
+    if "limit_hwid" not in client:
+        client["limit_hwid"] = LIMIT_INHERIT
     client.setdefault("hwids", [])
     return client
+
+
+def parse_limit_form(raw) -> int:
+    """Form value → stored limit: empty → inherit (−1), else ≥0."""
+    if raw is None:
+        return LIMIT_INHERIT
+    s = str(raw).strip()
+    if s == "":
+        return LIMIT_INHERIT
+    try:
+        return max(0, int(float(s)))
+    except (TypeError, ValueError):
+        return LIMIT_INHERIT
+
+
+def effective_limit(client: dict, default_limit: int = 0) -> int:
+    """Resolved device cap (0 = unlimited)."""
+    ensure(client)
+    raw = client.get("limit_hwid")
+    try:
+        n = int(raw) if raw is not None else LIMIT_INHERIT
+    except (TypeError, ValueError):
+        n = LIMIT_INHERIT
+    if n < 0:
+        try:
+            return max(0, int(default_limit or 0))
+        except (TypeError, ValueError):
+            return 0
+    return max(0, n)
+
+
+def inherits_default(client: dict) -> bool:
+    ensure(client)
+    try:
+        return int(client.get("limit_hwid")) < 0
+    except (TypeError, ValueError):
+        return True
 
 
 def devices(client: dict) -> list[dict]:
@@ -106,14 +148,15 @@ def remove_fp(client: dict, fp: str) -> bool:
     return removed
 
 
-def status(client: dict) -> dict:
+def status(client: dict, default_limit: int = 0) -> dict:
     ensure(client)
-    limit = int(client.get("limit_hwid") or 0)
+    limit = effective_limit(client, default_limit)
     registered = len(client.get("hwids") or [])
     remaining = max(0, limit - registered) if limit > 0 else None
     return {
         "active": limit > 0,
         "limit": limit,
+        "inherit": inherits_default(client),
         "registered": registered,
         "remaining": remaining,
         "full": limit > 0 and registered >= limit,
@@ -121,7 +164,7 @@ def status(client: dict) -> dict:
 
 
 def gate(client: dict, request_headers: dict[str, str], *, register: bool = True, required: bool = False,
-         fallback: str = "off") -> dict[str, Any]:
+         fallback: str = "off", default_limit: int = 0) -> dict[str, Any]:
     """Evaluate HWID for a subscription body request.
 
     required=True rejects requests without X-HWID even when the client has no device limit
@@ -134,7 +177,7 @@ def gate(client: dict, request_headers: dict[str, str], *, register: bool = True
     """
     request_headers = {k.lower(): v for k, v in request_headers.items()}
     ensure(client)
-    limit = int(client.get("limit_hwid") or 0)
+    limit = effective_limit(client, default_limit)
     active = limit > 0 or required
     headers = {"X-Hwid-Active": "true" if active else "false"}
 

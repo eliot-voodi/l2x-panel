@@ -144,6 +144,13 @@
   <textarea name="json_mux" class="mono" rows="2" placeholder='выкл; для WS: {"enabled":true,"concurrency":8,"xudpConcurrency":16}'>{{ sb.json_mux }}</textarea>
 
   <h3 class="mt">HWID и смена адреса (Happ)</h3>
+  <div class="row">
+    <div style="max-width:220px">
+      <label class="f">Лимит устройств по умолчанию</label>
+      <input name="default_limit_hwid" type="number" min="0" value="{{ sb.default_limit_hwid if sb.default_limit_hwid is defined else 0 }}" placeholder="0 = ∞">
+    </div>
+  </div>
+  <div class="hint">Применяется к клиентам без индивидуального лимита (пустое поле в карточке → «Устройства»). <b>0</b> = без лимита. Индивидуальный лимит в карточке клиента перекрывает это значение (там же <b>0</b> = ∞ только для этого клиента).</div>
   {{ m.check('hwid_required', sb.hwid_required, 'Обязательный HWID: без заголовка X-HWID подписка не выдаётся') }}
   <div class="hint">Клиент получает 404 с <code>X-Hwid-Not-Supported</code>, пока не включит отправку HWID. Happ дополнительно получает <code>subscription-always-hwid-enable: 1</code> и не даст отключить HWID (нужен Provider ID). Устройства видны в карточке клиента.</div>
   {% set fb = sb.hwid_fallback or 'device' %}
