@@ -3287,6 +3287,17 @@ def _dial_targets_for_inbound(
     ):
         return []
 
+    # Snapshot core with zero assigned nodes (Germany/Nederland with no servers
+    # in Ноды) — omit from subscription; never invent a panel-host profile.
+    if cid and not nodes:
+        try:
+            import cores as cores_mod
+            core = cores_mod.core_by_id(store, cid)
+            if isinstance(core, dict) and not core.get("inherit_master"):
+                return []
+        except Exception:
+            pass
+
     # No multi-node dial targets: keep legacy explicit share_host / single-node behaviour
     # (master-hosted or tunnel/NAT cores — client dials panel).
     node = _node_for_inbound_core(store, ib)
@@ -3659,6 +3670,12 @@ def client_json_subscription_profiles(
         if hosts_in_group:
             host = hosts_in_group[0]
         core = cores_mod.core_by_id(store, cid) if (cid and cores_mod) else None
+        # Snapshot core without any dialable node → hide (Germany/Nederland w/o servers)
+        if isinstance(core, dict) and not core.get("inherit_master"):
+            if not _nodes_for_core_id(store, cid) or not any(
+                str(e.get("_node_id") or "").strip() for e in eps
+            ):
+                continue
         title = core_sub_remark(core if isinstance(core, dict) else None, eps, fallback=remarks or "L2X")
 
         use_cascade = True if not isinstance(core, dict) else bool(core.get("cascade", True))
@@ -3673,6 +3690,10 @@ def client_json_subscription_profiles(
             full_eps = _client_endpoints_for_core_custom(
                 store, client, core, default_host,
             ) or list(eps)
+            if isinstance(core, dict) and not core.get("inherit_master"):
+                full_eps = _endpoints_with_dialable_nodes(full_eps)
+                if not full_eps:
+                    continue
             auto_obs: list[dict] = []
             auto_cfg: dict = {}
             try:
