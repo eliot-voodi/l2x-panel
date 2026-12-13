@@ -29,6 +29,7 @@
       <tr>
         <td>
           <a href="{{ bp }}/groups/{{ g.id }}/edit"><b>{{ g.name }}</b></a>
+          {% if g.sub_json_auto or (g.name or '')|upper == 'AUTO' %}<span class="badge ok">AUTO JSON</span>{% endif %}
           {% if g.comment %}<div class="dim small">{{ g.comment }}</div>{% endif %}
           <div class="dim small mono">{{ g.id }}</div>
         </td>

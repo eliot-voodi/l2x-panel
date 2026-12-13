@@ -1937,6 +1937,8 @@ def ensure_groups(store: dict) -> list[dict]:
             else:
                 g["core_mode"] = "all"
         g.setdefault("outbound", "")
+        # Happ JSON: one AUTO profile with all node outbounds (not per-core profiles).
+        g["sub_json_auto"] = bool(g.get("sub_json_auto"))
         cleaned.append(g)
     store["groups"] = cleaned
     # Agent / stale mirror: foreign core ids must not zero-out client inbounds.
@@ -2100,6 +2102,24 @@ def client_group(store: dict, client: dict) -> dict | None:
     """Primary (first) group — legacy single-group callers."""
     groups = client_groups(store, client)
     return groups[0] if groups else None
+
+
+def group_wants_auto_json(group: dict | None) -> bool:
+    """True if group should emit a single Happ AUTO JSON (all nodes inside)."""
+    if not isinstance(group, dict):
+        return False
+    if group.get("sub_json_auto"):
+        return True
+    name = str(group.get("name") or "").strip().upper()
+    return name in ("AUTO", "АВТО")
+
+
+def client_wants_auto_json_profile(store: dict, client: dict) -> bool:
+    """Any assigned group requests AUTO subscription JSON."""
+    for g in client_groups(store, client):
+        if group_wants_auto_json(g):
+            return True
+    return False
 
 
 # Client outbound "none" = no main link; allowed_tags ["none"] = no extra connections.
@@ -3488,6 +3508,10 @@ def client_json_subscription_profiles(
     Default: **one Ascella-style profile per core** — all inbounds × all nodes of
     that core become outbounds with ``roundRobin`` across protocols.
 
+    Group with ``sub_json_auto`` (or name AUTO): **one** profile ``remarks=AUTO``
+    containing every master-available node outbound (leastPing) — Happ shows a
+    single line; no per-core profiles that would look like separate configs.
+
     Custom JSON on a core replaces auto-generation for that core.
     ``flat=1`` → one profile per endpoint (legacy).
     Pass ``endpoints`` to reuse a cached endpoint list (avoid second full build).
@@ -3519,6 +3543,24 @@ def client_json_subscription_profiles(
             P.xray_client_config(e, extras, doh_url=doh_url, doh_in_tunnel=doh_in_tunnel)
             for e in all_eps
         ]
+
+    # AUTO group → single Happ JSON with all node×inbound outbounds (not per-core).
+    if client_wants_auto_json_profile(store, client):
+        title = (remarks or "").strip() or "AUTO"
+        try:
+            cfg = P.xray_unified_client_config(
+                all_eps,
+                extras,
+                doh_url=doh_url,
+                doh_in_tunnel=doh_in_tunnel,
+                remarks=title,
+                balancer_strategy="leastPing",
+            )
+            cfg["remarks"] = title
+            return cfg
+        except Exception:
+            # Fall through to per-core profiles on unexpected builder errors
+            pass
 
     groups: dict[str, list[dict]] = {}
     for e in all_eps:

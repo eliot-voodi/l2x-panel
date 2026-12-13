@@ -5733,6 +5733,10 @@ def _group_form(form, store: dict, group: dict) -> str | None:
         return "Укажите название группы"
     group["name"] = name
     group["comment"] = str(form.get("comment") or "").strip()
+    # Happ: one AUTO JSON profile with all node outbounds (not per-core lines).
+    group["sub_json_auto"] = form.get("sub_json_auto") == "1" or str(form.get("name") or "").strip().upper() in (
+        "AUTO", "АВТО",
+    )
     # Groups assign cores; inbounds are derived. Outbounds live in cores.
     group["select_mode"] = "all"
     group["allowed_tags"] = []

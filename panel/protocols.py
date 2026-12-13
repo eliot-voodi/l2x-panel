@@ -1878,12 +1878,13 @@ def xray_unified_client_config(
     doh_url: str = "",
     doh_in_tunnel: bool = False,
     remarks: str = "",
+    balancer_strategy: str = "roundRobin",
 ) -> dict:
-    """Single Ascella-style Xray profile: transports as outbounds + round-robin balancer.
+    """Single Ascella-style Xray profile: transports as outbounds + balancer.
 
     Order: Reality Vision → Hysteria2 → XHTTP → XHTTP Reality → WS → other.
-    BAL-1 uses strategy ``roundRobin`` over all protocol outbounds so load is
-    spread evenly in order (clients do not stick to one transport).
+    BAL-1 strategy defaults to ``roundRobin``; use ``leastPing`` for AUTO groups
+    (client picks the best node via burstObservatory without a manual selector).
     """
     raw_eps = [e for e in endpoints if e and e.get("protocol") != "wireguard"]
     # One outbound per transport; drop duplicates from multi-identity subs.
@@ -1917,12 +1918,14 @@ def xray_unified_client_config(
         proxy_tags.append(tag)
         outbounds.append(_endpoint_to_named_outbound(ep, tag))
 
-    # Xray ``roundRobin``: cycle protocols in order for even load
+    strat = str(balancer_strategy or "roundRobin").strip() or "roundRobin"
+    if strat not in ("roundRobin", "leastPing", "leastLoad", "random"):
+        strat = "roundRobin"
     balancers: list[dict] = [{
         "tag": "BAL-1",
         "selector": list(proxy_tags),
         "fallbackTag": proxy_tags[0],
-        "strategy": {"type": "roundRobin"},
+        "strategy": {"type": strat},
     }]
     rules: list[dict] = []
 

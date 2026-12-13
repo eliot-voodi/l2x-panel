@@ -18,10 +18,13 @@
   <div class="card">
     <h3>Профиль</h3>
     <div class="row">
-      <div><label class="f">Название <span class="req">*</span></label><input name="name" value="{{ g.name }}" required aria-required="true" autofocus placeholder="Free / Premium / …"></div>
+      <div><label class="f">Название <span class="req">*</span></label><input name="name" value="{{ g.name }}" required aria-required="true" autofocus placeholder="Free / Premium / AUTO"></div>
       <div><label class="f">Комментарий</label><input name="comment" value="{{ g.comment or '' }}" placeholder="для себя"></div>
     </div>
-    <div class="hint">Группа назначает клиентам <b>ядра</b>. Все inbound’ы выбранных ядер попадают в подписку. Маршрутизация — внутри ядер.</div>
+    <div class="mt">
+      {{ m.check('sub_json_auto', g.sub_json_auto or (g.name or '')|upper == 'AUTO', 'AUTO: один JSON в Happ со всеми нодами (leastPing). Пользователь видит одну строку, без выбора узла.') }}
+    </div>
+    <div class="hint">Группа назначает клиентам <b>ядра</b>. Все inbound’ы выбранных ядер попадают в подписку. Маршрутизация — внутри ядер. Флаг AUTO не меняет настройки ядер/нод — только сборку JSON-подписки.</div>
   </div>
 
   <div class="card">
