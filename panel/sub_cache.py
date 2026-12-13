@@ -238,6 +238,8 @@ def client_stamp(client: dict) -> str:
         "ibs": client.get("inbounds") or client.get("inbound_ids") or client.get("inbound_tags"),
         "tags": client.get("tags") or client.get("allowed_tags"),
         "cores": client.get("cores") or client.get("core_ids"),
+        "gids": client.get("group_ids") or client.get("group_id"),
+        "an": client.get("sub_auto_name"),
         "flow": client.get("flow"),
         "enc": client.get("encryption"),
         "doh": [client.get("doh_enabled"), client.get("doh_in_tunnel")],

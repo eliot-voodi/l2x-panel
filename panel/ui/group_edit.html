@@ -22,9 +22,9 @@
       <div><label class="f">Комментарий</label><input name="comment" value="{{ g.comment or '' }}" placeholder="для себя"></div>
     </div>
     <div class="mt">
-      {{ m.check('sub_json_auto', g.sub_json_auto or (g.name or '')|upper == 'AUTO', 'AUTO: один JSON в Happ со всеми нодами (leastPing). Пользователь видит одну строку, без выбора узла.') }}
+      {{ m.check('sub_json_auto', g.sub_json_auto or (g.name or '')|upper == 'AUTO', 'AUTO: доп. JSON в Happ со всеми dialable-нодами (leastPing). Не перекрывает профили других групп клиента.') }}
     </div>
-    <div class="hint">Группа назначает клиентам <b>ядра</b>. Все inbound’ы выбранных ядер попадают в подписку. Маршрутизация — внутри ядер. Флаг AUTO не меняет настройки ядер/нод — только сборку JSON-подписки.</div>
+    <div class="hint">Группа назначает клиентам <b>ядра</b>. Все inbound’ы выбранных ядер попадают в подписку. Маршрутизация — внутри ядер. AUTO — отдельная строка в Happ рядом с профилями других групп; в неё попадают только узлы с реальным dial-host (пустые ядра без нод скрыты). Имя строки задаётся в карточке клиента («Название AUTO-профиля»).</div>
   </div>
 
   <div class="card">

@@ -2116,10 +2116,48 @@ def group_wants_auto_json(group: dict | None) -> bool:
 
 def client_wants_auto_json_profile(store: dict, client: dict) -> bool:
     """Any assigned group requests AUTO subscription JSON."""
-    for g in client_groups(store, client):
-        if group_wants_auto_json(g):
-            return True
-    return False
+    return bool(client_auto_groups(store, client))
+
+
+def client_auto_groups(store: dict, client: dict) -> list[dict]:
+    """Groups that request a single Happ AUTO JSON profile."""
+    return [g for g in client_groups(store, client) if group_wants_auto_json(g)]
+
+
+def client_regular_groups(store: dict, client: dict) -> list[dict]:
+    """Assigned groups that are not AUTO JSON builders."""
+    return [g for g in client_groups(store, client) if not group_wants_auto_json(g)]
+
+
+def _client_scoped_to_groups(client: dict, group_ids: list[str]) -> dict:
+    """Shallow copy with ``group_ids`` replaced (for scoped endpoint builds)."""
+    c = dict(client)
+    set_client_group_ids(c, list(group_ids or []))
+    return c
+
+
+def client_auto_profile_title(store: dict, client: dict, fallback: str = "") -> str:
+    """Display name for the AUTO Happ profile (per-client override, else group name)."""
+    custom = str(client.get("sub_auto_name") or "").strip()
+    if custom:
+        return custom
+    for g in client_auto_groups(store, client):
+        name = str(g.get("name") or "").strip()
+        if name:
+            return name
+    fb = str(fallback or "").strip()
+    return fb or "AUTO"
+
+
+def _endpoints_with_dialable_nodes(eps: list[dict]) -> list[dict]:
+    """Keep only endpoints that dial a real node (exclude master-only empty configs)."""
+    out: list[dict] = []
+    for e in eps or []:
+        if not isinstance(e, dict):
+            continue
+        if str(e.get("_node_id") or "").strip():
+            out.append(e)
+    return out
 
 
 # Client outbound "none" = no main link; allowed_tags ["none"] = no extra connections.
@@ -2346,6 +2384,7 @@ def ensure_client(client: dict) -> dict:
     client.setdefault("wg_ip", "")
     client.setdefault("wg_index", 0)
     client.setdefault("sub_enabled", True)
+    client.setdefault("sub_auto_name", "")
     client.setdefault("doh_enabled", False)
     client.setdefault("doh_in_tunnel", False)
     if not client.get("doh_token"):
@@ -3518,13 +3557,15 @@ def client_json_subscription_profiles(
     Default: **one Ascella-style profile per core** — all inbounds × all nodes of
     that core become outbounds with ``roundRobin`` across protocols.
 
-    Group with ``sub_json_auto`` (or name AUTO): **one** profile ``remarks=AUTO``
-    containing every master-available node outbound (leastPing) — Happ shows a
-    single line; no per-core profiles that would look like separate configs.
+    Group with ``sub_json_auto`` (or name AUTO): **extra** profile (leastPing) with
+    all dialable node outbounds. Does **not** replace per-core profiles from other
+    groups — Happ shows AUTO alongside them. Only endpoints with a real node
+    (``_node_id``) enter the AUTO profile.
 
     Custom JSON on a core replaces auto-generation for that core.
     ``flat=1`` → one profile per endpoint (legacy).
-    Pass ``endpoints`` to reuse a cached endpoint list (avoid second full build).
+    Pass ``endpoints`` to reuse a cached endpoint list (avoid second full build)
+    when the client has no AUTO/regular split (single group mode).
     """
     if not client_access_ok(client):
         return [] if flat else {}
@@ -3540,44 +3581,69 @@ def client_json_subscription_profiles(
     except Exception:
         cores_mod = None  # type: ignore
 
-    src_eps = endpoints if endpoints is not None else client_endpoints(store, client)
-    all_eps = [
-        e for e in src_eps
-        if e.get("protocol") != "wireguard"
-    ]
-    if not all_eps:
-        return [] if flat else {}
+    auto_gs = client_auto_groups(store, client)
+    reg_gs = client_regular_groups(store, client)
+    # No groups at all → treat as regular (personal / all inbounds)
+    split_auto = bool(auto_gs) and bool(reg_gs)
+
+    def _non_wg(eps_list: list) -> list[dict]:
+        return [e for e in (eps_list or []) if isinstance(e, dict) and e.get("protocol") != "wireguard"]
 
     if flat:
+        src_eps = endpoints if endpoints is not None else client_endpoints(store, client)
+        all_eps = _non_wg(src_eps)
+        if not all_eps:
+            return []
         return [
             P.xray_client_config(e, extras, doh_url=doh_url, doh_in_tunnel=doh_in_tunnel)
             for e in all_eps
         ]
 
-    # AUTO group → single Happ JSON with all node×inbound outbounds (not per-core).
-    if client_wants_auto_json_profile(store, client):
-        title = (remarks or "").strip() or "AUTO"
-        try:
-            cfg = P.xray_unified_client_config(
-                all_eps,
-                extras,
-                doh_url=doh_url,
-                doh_in_tunnel=doh_in_tunnel,
-                remarks=title,
-                balancer_strategy="leastPing",
-            )
-            cfg["remarks"] = title
-            return cfg
-        except Exception:
-            # Fall through to per-core profiles on unexpected builder errors
-            pass
-
-    groups: dict[str, list[dict]] = {}
-    for e in all_eps:
-        groups.setdefault(_json_profile_group_key(e, default_host), []).append(e)
+    # Endpoints for per-core profiles (regular groups / personal) — never AUTO-only union
+    if auto_gs and not reg_gs:
+        # AUTO alone: no per-core profiles
+        reg_eps: list[dict] = []
+    elif split_auto:
+        reg_client = _client_scoped_to_groups(client, [str(g.get("id") or "") for g in reg_gs])
+        reg_eps = _non_wg(client_endpoints(store, reg_client))
+    else:
+        src_eps = endpoints if endpoints is not None else client_endpoints(store, client)
+        reg_eps = _non_wg(src_eps)
 
     profiles: list[dict] = []
     any_custom = False
+
+    # --- AUTO profile first (alongside other groups, never replaces them) ---
+    if auto_gs:
+        if split_auto or not reg_gs:
+            auto_client = _client_scoped_to_groups(client, [str(g.get("id") or "") for g in auto_gs])
+            auto_eps = _non_wg(client_endpoints(store, auto_client))
+        else:
+            auto_eps = list(reg_eps)
+        # Only real dialable nodes — skip master-only / empty-node configs
+        auto_eps = _endpoints_with_dialable_nodes(auto_eps)
+        if auto_eps:
+            auto_title = client_auto_profile_title(store, client, fallback="AUTO")
+            try:
+                cfg = P.xray_unified_client_config(
+                    auto_eps,
+                    extras,
+                    doh_url=doh_url,
+                    doh_in_tunnel=doh_in_tunnel,
+                    remarks=auto_title,
+                    balancer_strategy="leastPing",
+                )
+                cfg["remarks"] = auto_title
+                if _proxy_tags_from_client_cfg(cfg):
+                    profiles.append(cfg)
+            except Exception:
+                pass
+
+    # --- Per-core profiles from regular groups ---
+    groups: dict[str, list[dict]] = {}
+    for e in reg_eps:
+        groups.setdefault(_json_profile_group_key(e, default_host), []).append(e)
+
     for gkey, eps in groups.items():
         if not eps:
             continue
@@ -3689,9 +3755,11 @@ def client_json_subscription_profiles(
                 except Exception:
                     pass
 
-    # Multiple cores / custom → always a list (Happ multi-profile subscription).
-    # Single auto profile → keep object for older clients.
-    if len(profiles) == 1 and not any_custom:
+    if not profiles:
+        return [] if flat else {}
+    # AUTO + other cores, or several cores / custom → list (Happ multi-profile).
+    # Lone single profile → keep object for older clients.
+    if len(profiles) == 1 and not any_custom and not (auto_gs and reg_gs):
         return profiles[0]
     return profiles
 

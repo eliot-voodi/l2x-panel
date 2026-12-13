@@ -37,9 +37,12 @@
       <div class="dim">Групп пока нет</div>
       {% endfor %}
     </div>
-    <div class="hint">{% if groups %}Можно выбрать <b>несколько</b> групп — ядра и inbound’ы объединяются. Маршруты — в ядрах.
+    <div class="hint">{% if groups %}Можно выбрать <b>несколько</b> групп — ядра и inbound’ы объединяются. Группа AUTO добавляет отдельный JSON-профиль и <b>не перекрывает</b> профили других групп.
       <a href="{{ bp }}/groups">Управление группами</a>.
       {% else %}Групп пока нет — <a href="{{ bp }}/groups/new">создайте</a>, чтобы назначать ядра.{% endif %}</div>
+    <label class="f mt">Название AUTO-профиля</label>
+    <input name="sub_auto_name" value="{{ c.sub_auto_name or '' }}" placeholder="AUTO" maxlength="80">
+    <div class="hint">Как строка называется в Happ для группы AUTO. Пусто — имя группы (обычно «AUTO»). Не влияет на профили других групп.</div>
     <div class="mt">
       <input type="hidden" name="enabled" value="0">{{ m.check('enabled', c.enabled, t('Включён')) }}
       <input type="hidden" name="sub_enabled" value="0">{{ m.check('sub_enabled', c.sub_enabled, 'Подписка доступна') }}

@@ -5106,6 +5106,7 @@ def _client_form(form, store: dict, client: dict) -> str | None:
     client["on_expire"] = on_expire if on_expire in xray.LIMIT_ACTIONS else "block"
     client["on_quota"] = on_quota if on_quota in xray.LIMIT_ACTIONS else "block"
     client["sub_enabled"] = form.get("sub_enabled", "1") == "1"
+    client["sub_auto_name"] = str(form.get("sub_auto_name") or "").strip()[:80]
     doh_mod.ensure_client_doh(client)
     client["doh_enabled"] = form.get("doh_enabled") == "1"
     client["doh_in_tunnel"] = form.get("doh_in_tunnel") == "1"
@@ -9295,7 +9296,7 @@ def _public_node(n: dict) -> dict:
 API_CLIENT_FIELDS = (
     "outbound", "enabled", "limit_gb", "daily_limit_gb", "expire_at", "limit_ip", "limit_hwid", "comment", "tg_id",
     "inbounds", "reset_period", "renew_on_reset", "start_on_first_use", "duration_days", "allowed_tags",
-    "outbound_limits", "daily_outbound_limits", "on_expire", "on_quota", "sub_enabled",
+    "outbound_limits", "daily_outbound_limits", "on_expire", "on_quota", "sub_enabled", "sub_auto_name",
 )
 
 
