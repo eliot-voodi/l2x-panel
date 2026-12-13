@@ -120,7 +120,12 @@ def parse_limit_form(raw) -> int:
 
 
 def effective_limit(client: dict, default_limit: int = 0) -> int:
-    """Resolved device cap (0 = unlimited). Inherit (−1) → settings default."""
+    """Resolved device cap (0 = unlimited).
+
+    Priority:
+    1. Personal ``limit_hwid`` ≥ 0 (set manually on the client) — always wins
+    2. Else inherit (−1 / missing) → ``settings.sub.default_limit_hwid``
+    """
     ensure(client)
     raw = client.get("limit_hwid")
     try:
@@ -132,6 +137,7 @@ def effective_limit(client: dict, default_limit: int = 0) -> int:
             return max(0, int(default_limit or 0))
         except (TypeError, ValueError):
             return 0
+    # Explicit personal limit (including 0 = ∞ for this client only)
     return max(0, n)
 
 

@@ -9365,7 +9365,11 @@ API_CLIENT_FIELDS = (
 def _api_apply_client(store: dict, c: dict, data: dict) -> str | None:
     for key in API_CLIENT_FIELDS:
         if key in data:
-            c[key] = data[key]
+            if key == "limit_hwid":
+                # null/"" → inherit default; 0 → unlimited; N → personal cap (overrides settings)
+                c["limit_hwid"] = hwid.parse_limit_form(data.get("limit_hwid"))
+            else:
+                c[key] = data[key]
     # Groups: prefer group_ids[]; group_id alone still works (sets single-item list)
     if "group_ids" in data:
         raw = data.get("group_ids")

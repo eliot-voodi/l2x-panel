@@ -332,7 +332,19 @@ def _fetch_clients(conn) -> list[dict]:
         c["limit_gb"] = float(r.get("limit_gb") or c.get("limit_gb") or 0)
         c["daily_limit_gb"] = float(r.get("daily_limit_gb") or c.get("daily_limit_gb") or 0)
         c["limit_ip"] = int(r.get("limit_ip") or c.get("limit_ip") or 0)
-        c["limit_hwid"] = int(r.get("limit_hwid") or c.get("limit_hwid") or 0)
+        # limit_hwid: -1 inherit, 0 unlimited, >0 cap — must not use `or` (0 and -1 are valid)
+        if r.get("limit_hwid") is not None:
+            try:
+                c["limit_hwid"] = int(r.get("limit_hwid"))
+            except (TypeError, ValueError):
+                c["limit_hwid"] = int(c.get("limit_hwid") if c.get("limit_hwid") is not None else -1)
+        elif c.get("limit_hwid") is not None:
+            try:
+                c["limit_hwid"] = int(c.get("limit_hwid"))
+            except (TypeError, ValueError):
+                c["limit_hwid"] = -1
+        else:
+            c["limit_hwid"] = -1
         c["expire_at"] = str(r.get("expire_at") or c.get("expire_at") or "")
         c["start_on_first_use"] = bool(r.get("start_on_first_use") or c.get("start_on_first_use"))
         c["duration_days"] = int(r.get("duration_days") or c.get("duration_days") or 0)
@@ -461,7 +473,7 @@ def sync_clients_groups(store: dict) -> None:
                     float(c.get("limit_gb") or 0),
                     float(c.get("daily_limit_gb") or 0),
                     int(c.get("limit_ip") or 0),
-                    int(c.get("limit_hwid") or 0),
+                    int(c["limit_hwid"]) if c.get("limit_hwid") is not None else -1,
                     str(c.get("expire_at") or ""),
                     bool(c.get("start_on_first_use")),
                     int(c.get("duration_days") or 0),
