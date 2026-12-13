@@ -452,8 +452,8 @@
     if (/subjson/i.test(path)) return;
     var local = form.getAttribute('data-local') === '1'
       || (submitter && submitter.getAttribute && submitter.getAttribute('data-local') === '1');
-    if (!local && !/(^|\/)(toggle|sub|up|down|delete|enable|disable|from-node|reset|clear_ips|clear_hwids|regen_sub|regen_uuid)(\/|$)/i.test(path)
-        && !/\/(panel\/)?(inbounds|outbounds|routing|clients|nodes|groups|cores)\/[^/]+\/(toggle|delete|sub|up|down|reset)/i.test(path)
+    if (!local && !/(^|\/)(toggle|sub|up|down|delete|enable|disable|from-node|reset|clear_ips|clear_hwids|hwid_delete|regen_sub|regen_uuid)(\/|$)/i.test(path)
+        && !/\/(panel\/)?(inbounds|outbounds|routing|clients|nodes|groups|cores)\/[^/]+\/(toggle|delete|sub|up|down|reset|hwid_delete)/i.test(path)
         && !/\/cores\/[^/]+\/panel\/(inbounds|outbounds|routing)\/(toggle|delete|sub|up|down)/i.test(path)) {
       return;
     }

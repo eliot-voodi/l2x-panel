@@ -5967,6 +5967,25 @@ async def client_hwid_limit(email: str, request: Request):
     return go(f"/clients/{email}/edit")
 
 
+@app.post("/clients/{email}/hwid_delete/{fp}")
+def client_hwid_delete(email: str, fp: str, request: Request):
+    """Remove one registered device by fingerprint (Devices card)."""
+    if redir := _require(request):
+        return redir
+    fp = str(fp or "").strip()
+    with mutate() as store:
+        c = next((x for x in store["clients"] if x["email"] == email), None)
+        if not c:
+            flash(request, "Клиент не найден", "error")
+            return go("/clients")
+        ok = hwid.remove_fp(c, fp)
+    if ok:
+        flash(request, f"{email}: устройство {fp} удалено", "info")
+    else:
+        flash(request, f"{email}: устройство {fp} не найдено", "error")
+    return go(f"/clients/{email}/edit")
+
+
 @app.post("/clients/{email}/{action}")
 def client_action(email: str, action: str, request: Request):
     if redir := _require(request):

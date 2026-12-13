@@ -285,11 +285,12 @@
     </form>
     <div class="hint mb0">зарегистрировано {{ hwids|length }}{% if _eff_hwid %} / {{ _eff_hwid }}{% endif %}: по HWID и, для приложений без него, по приложению / ОС / модели. Записываются при обновлении подписки из приложения (не из браузера).</div>
     {% if hwids %}
-    <table><thead><tr><th>FP</th><th>Определено по</th><th>OS / модель</th><th>Первый</th><th>Последний</th></tr></thead><tbody>
+    <table><thead><tr><th>FP</th><th>Определено по</th><th>OS / модель</th><th>Первый</th><th>Последний</th><th></th></tr></thead><tbody>
       {% for d in hwids %}
       <tr><td class="mono small">{{ d.fp }}</td>
         <td><span class="badge {% if d.kind == 'hwid' %}ok{% elif d.kind == 'ua' %}warn{% endif %}">{{ {'hwid': 'HWID', 'device': 'ОС + модель', 'ua': 'приложение'}[d.kind] or d.kind }}</span></td><td class="small">{{ d.os }} {{ d.os_ver }} {% if d.model %}· {{ d.model }}{% endif %}<div class="dim">{{ d.ua[:80] }}</div></td>
-        <td class="small dim">{{ fmt_dt(d.first_seen) }}</td><td class="small dim">{{ fmt_dt(d.last_seen) }}</td></tr>
+        <td class="small dim">{{ fmt_dt(d.first_seen) }}</td><td class="small dim">{{ fmt_dt(d.last_seen) }}</td>
+        <td class="right">{{ m.post_btn(bp ~ '/clients/' ~ c.email ~ '/hwid_delete/' ~ d.fp, 'Удалить', 'ghost sm danger', 'Удалить устройство ' ~ d.fp ~ '?') }}</td></tr>
       {% endfor %}
     </tbody></table>
     {% else %}<div class="dim small">Пока нет зарегистрированных устройств</div>{% endif %}
