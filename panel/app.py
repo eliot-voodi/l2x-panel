@@ -435,6 +435,9 @@ def _normalize_store(data: dict) -> bool:
         if not c.get("sub_token"):
             c["sub_token"] = secrets.token_urlsafe(18)
             dirty = True
+    # Old limit_hwid=0 (=∞) → inherit settings default so Настройки→Подписки applies
+    if hwid.migrate_legacy_zero_to_inherit(data):
+        dirty = True
     if "inbound" in data:
         data.pop("inbound", None)
         dirty = True

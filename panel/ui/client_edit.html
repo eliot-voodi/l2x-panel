@@ -281,7 +281,7 @@
           placeholder="{% if _def_hwid %}по умолчанию {{ _def_hwid }}{% else %}∞{% endif %}">
         <button class="btn sm">Сохранить лимит</button>
       </div>
-      <div class="hint">Пусто — общий лимит из <a href="{{ bp }}/settings?tab=sub">Настройки → Подписки</a>{% if _def_hwid %} (сейчас {{ _def_hwid }}){% else %} (сейчас ∞){% endif %}. <b>0</b> = без лимита для этого клиента. Сейчас действует: <b>{% if _eff_hwid %}{{ _eff_hwid }}{% else %}∞{% endif %}</b>{% if _inh %} · по умолчанию{% endif %}.</div>
+      <div class="hint">По умолчанию берётся из <a href="{{ bp }}/settings?tab=sub">Настройки → Подписки</a>{% if _def_hwid %} (сейчас {{ _def_hwid }}){% else %} (сейчас ∞){% endif %}: оставьте поле <b>пустым</b>. Своё число — только для этого клиента; <b>0</b> = без лимита. Сейчас действует: <b>{% if _eff_hwid %}{{ _eff_hwid }}{% else %}∞{% endif %}</b>{% if _inh %} · из настроек{% endif %}.</div>
     </form>
     <div class="hint mb0">зарегистрировано {{ hwids|length }}{% if _eff_hwid %} / {{ _eff_hwid }}{% endif %}: по HWID и, для приложений без него, по приложению / ОС / модели. Записываются при обновлении подписки из приложения (не из браузера).</div>
     {% if hwids %}

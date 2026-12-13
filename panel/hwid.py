@@ -79,6 +79,33 @@ def ensure(client: dict) -> dict:
     return client
 
 
+def migrate_legacy_zero_to_inherit(store: dict) -> bool:
+    """One-shot: old ``limit_hwid=0`` meant unlimited for everyone.
+
+    Default now comes from ``settings.sub.default_limit_hwid`` — convert bare ``0``
+    to inherit (−1). Explicit ``0`` saved after this migration still means ∞.
+    """
+    meta = store.setdefault("meta", {})
+    if meta.get("hwid_limit_inherit_v1"):
+        return False
+    dirty = False
+    for c in store.get("clients") or []:
+        if not isinstance(c, dict):
+            continue
+        try:
+            n = int(c.get("limit_hwid"))
+        except (TypeError, ValueError):
+            n = 0
+        if n == 0:
+            c["limit_hwid"] = LIMIT_INHERIT
+            dirty = True
+        elif "limit_hwid" not in c:
+            c["limit_hwid"] = LIMIT_INHERIT
+            dirty = True
+    meta["hwid_limit_inherit_v1"] = True
+    return dirty
+
+
 def parse_limit_form(raw) -> int:
     """Form value → stored limit: empty → inherit (−1), else ≥0."""
     if raw is None:
@@ -93,7 +120,7 @@ def parse_limit_form(raw) -> int:
 
 
 def effective_limit(client: dict, default_limit: int = 0) -> int:
-    """Resolved device cap (0 = unlimited)."""
+    """Resolved device cap (0 = unlimited). Inherit (−1) → settings default."""
     ensure(client)
     raw = client.get("limit_hwid")
     try:
@@ -109,6 +136,7 @@ def effective_limit(client: dict, default_limit: int = 0) -> int:
 
 
 def inherits_default(client: dict) -> bool:
+    """True when client uses settings.sub.default_limit_hwid."""
     ensure(client)
     try:
         return int(client.get("limit_hwid")) < 0
