@@ -3671,18 +3671,14 @@ def _sub_response(request: Request, token: str) -> Response:
     fmt = (request.query_params.get("format") or "").lower()
     ua = (request.headers.get("user-agent") or "").lower()
     accept = (request.headers.get("accept") or "").lower()
-    # Classic clients that expect URI-list / Clash / Sing-box — never force heavy Xray JSON.
-    _classic_link_ua = (
-        "v2ray", "v2box", "streisand", "shadowrocket", "quantumult", "surge", "loon",
-        "hiddify", "napsternet", "pharos", "fair", "oneclick", "foil", "npv",
-        "go-http-client", "curl/", "wget/", "python-requests", "axios",
-    )
+    # Xray JSON profiles (Ascella / Custom JSON / AUTO) are Happ-oriented.
+    # Everything else gets URI-list base64 unless UA clearly asks Clash/sing-box.
+    # Do NOT auto-JSON on custom cores / json_default — V2Box/OkHttp/unknown UAs break.
     if not fmt:
         # Browser HTML page FIRST — Custom JSON cores must not turn the web page into a 1MB JSON dump.
         if "text/html" in accept and s.get("show_page", True) and "mozilla" in ua:
             fmt = "html"
-        # Clash/Mihomo family (YAML). Prefer this over json_default — Xray JSON profiles
-        # are for Happ; Mihomo cannot load them and converters often drop VLESS encryption.
+        # Clash/Mihomo family (YAML).
         elif (
             "clash" in ua
             or "mihomo" in ua
@@ -3698,21 +3694,16 @@ def _sub_response(request: Request, token: str) -> Response:
             or "prizrakbox" in ua
         ):
             fmt = "clash"
-        elif "sing-box" in ua or "sfa" in ua or "sfi" in ua:
+        elif "sing-box" in ua or "sfa" in ua or "sfi" in ua or "sfm" in ua:
             fmt = "singbox"
         elif "happ" in ua:
-            # Happ expects full Xray JSON profiles (Ascella / Custom JSON)
+            # Happ expects full Xray JSON profiles
             fmt = "json"
         elif "text/yaml" in accept or "application/yaml" in accept:
             fmt = "clash"
-        elif any(x in ua for x in _classic_link_ua):
-            # v2rayNG / converters → base64 URI list (fast). Custom JSON is Happ-only.
+        else:
+            # v2rayNG, V2Box, Shadowrocket, Streisand, OkHttp, empty UA, converters…
             fmt = "base64"
-        elif xray.client_prefers_json_sub(store, client):
-            fmt = "json"
-        elif bool(s.get("json_default")):
-            # json_default is for human/VPN apps without a known classic UA
-            fmt = "json"
     sub_host = s.get("domain") or None
 
     def _cached_endpoints() -> list[dict]:
