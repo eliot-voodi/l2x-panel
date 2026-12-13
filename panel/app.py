@@ -5051,9 +5051,19 @@ def _client_form(form, store: dict, client: dict) -> str | None:
         return "Некорректный email (без пробелов и ~)"
     if email != client.get("email") and any(c["email"] == email for c in store["clients"]):
         return "Такой email уже есть"
-    gid = str(form.get("group_id") or "").strip()
-    if gid and not xray.get_group(store, gid):
-        return "Неизвестная группа"
+    # Multi-select: group_ids[]; legacy single group_id still accepted.
+    raw_gids = form.getlist("group_ids") if hasattr(form, "getlist") else []
+    if not raw_gids:
+        one = str(form.get("group_id") or "").strip()
+        raw_gids = [one] if one else []
+    gids: list[str] = []
+    for raw in raw_gids:
+        gid = str(raw or "").strip()
+        if not gid or gid in gids:
+            continue
+        if not xray.get_group(store, gid):
+            return "Неизвестная группа"
+        gids.append(gid)
     old_email = client.get("email")
     client["email"] = email
     client["enabled"] = form.get("enabled", "1") == "1"
@@ -5103,9 +5113,8 @@ def _client_form(form, store: dict, client: dict) -> str | None:
         client["doh_token"] = doh_mod.new_token()
     if client["doh_in_tunnel"] and not client["doh_enabled"]:
         client["doh_enabled"] = True
-    # UI is a single-group select: replace membership. Only setting group_id left
-    # stale entries in group_ids[] → list showed «123, root» after a switch.
-    xray.set_client_group_ids(client, [gid] if gid else [])
+    # Replace membership from multi-select (empty = no groups / personal settings).
+    xray.set_client_group_ids(client, gids)
     # Map selected tags onto real inbound tags (preserve canonical casing).
     known_ib_map = {
         str(i["tag"]).strip().lower(): str(i["tag"])
@@ -5163,7 +5172,7 @@ def client_new(request: Request):
     doh_mod.ensure_client_doh(c)
     return page(request, "client_edit.html", active="clients", c=c, row=None, is_new=True, store=store,
                 tags=xray.selectable_outbound_tags(store), inbounds=xray.client_capable_inbounds(store),
-                groups=xray.ensure_groups(store), group=None,
+                groups=xray.ensure_groups(store), group=None, client_grps=[],
                 eff_tags=[], eff_inbounds=[], eff_outbound="",
                 hwids=[], bans=[], links=[], wg_confs=[], doh_url="",
                 doh_system_on=bool((store["settings"].get("doh") or {}).get("enabled")))
@@ -5561,17 +5570,18 @@ def client_edit(email: str, request: Request):
     links = [(e, P.endpoint_to_link(e)) for e in eps]
     wg_confs = [(e, P.wireguard_conf(e)) for e in eps if e["protocol"] == "wireguard"]
     doh_mod.ensure_client_doh(c)
-    grp = xray.client_group(store, c)
+    client_grps = xray.client_groups(store, c)
+    grp = client_grps[0] if client_grps else None
     md = masterdns_mod.ensure_settings(store)
     md_ok = bool(md.get("enabled") and md.get("domain"))
     md_links = masterdns_mod.share_links(md, name=str(c.get("email") or "MasterDNS")) if md_ok else {}
     md_link = md_links.get("masterdns") or ""
     return page(request, "client_edit.html", active="clients", c=c, row=_client_row(store, c), is_new=False,
                 store=store, tags=tags, inbounds=xray.client_capable_inbounds(store), bans=bans, links=links,
-                groups=xray.ensure_groups(store), group=grp,
+                groups=xray.ensure_groups(store), group=grp, client_grps=client_grps,
                 eff_tags=xray.client_effective_allowed_tags(store, c),
                 eff_inbounds=xray.client_effective_inbounds(store, c),
-                eff_outbound=xray.client_default_outbound(store, c) if grp else "",
+                eff_outbound=xray.client_default_outbound(store, c) if client_grps else "",
                 wg_confs=wg_confs, hwids=hwid.public_list(c),
                 doh_url=doh_mod.public_url(store, c),
                 doh_system_on=bool((store["settings"].get("doh") or {}).get("enabled")),

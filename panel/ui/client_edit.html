@@ -26,14 +26,18 @@
     {% if c.admin %}
     <div class="hint mt">Владелец (PasarGuard admin): <b class="mono">{{ c.admin }}</b></div>
     {% endif %}
-    <label class="f">Группа</label>
-    <select name="group_id" id="client-group">
-      <option value="">— без группы (личные настройки) —</option>
+    {% set sel_gids = c.group_ids if c.group_ids is defined and c.group_ids else (([c.group_id] if c.group_id else []) ) %}
+    <label class="f">Группы</label>
+    <div id="client-groups" class="flex" style="flex-direction:column;gap:.25rem;max-height:12rem;overflow:auto;padding:.35rem .5rem;border:1px solid var(--border);border-radius:8px;background:var(--bg-2,transparent)">
       {% for g in (groups or []) %}
-      <option value="{{ g.id }}" {% if c.group_id == g.id %}selected{% endif %}>{{ g.name }}{% if g.cores %} · {{ g.cores|length }} {{ 'ядро' if g.cores|length == 1 else 'ядра' }}{% elif list_mode(g, list_key='cores', mode_key='core_mode') == 'all' %} · все ядра{% endif %}{% if g.comment %} — {{ g.comment }}{% endif %}</option>
+      <label class="check" style="margin:0"><input type="checkbox" name="group_ids" value="{{ g.id }}" {% if g.id in sel_gids %}checked{% endif %}>
+        <b>{{ g.name }}</b>{% if g.cores %} · {{ g.cores|length }} {{ 'ядро' if g.cores|length == 1 else 'ядра' }}{% elif list_mode(g, list_key='cores', mode_key='core_mode') == 'all' %} · все ядра{% endif %}{% if g.comment %} <span class="dim">— {{ g.comment }}</span>{% endif %}
+      </label>
+      {% else %}
+      <div class="dim">Групп пока нет</div>
       {% endfor %}
-    </select>
-    <div class="hint">{% if groups %}Группа задаёт набор <b>ядер</b> (все их inbound’ы). Маршруты — в ядрах.
+    </div>
+    <div class="hint">{% if groups %}Можно выбрать <b>несколько</b> групп — ядра и inbound’ы объединяются. Маршруты — в ядрах.
       <a href="{{ bp }}/groups">Управление группами</a>.
       {% else %}Групп пока нет — <a href="{{ bp }}/groups/new">создайте</a>, чтобы назначать ядра.{% endif %}</div>
     <div class="mt">
@@ -132,25 +136,32 @@
     </div>
   </div>
 
-  {% if group %}
+  {% set client_grps = client_grps if client_grps is defined else (([group] if group else []) ) %}
+  {% set has_group = (client_grps|length) > 0 %}
+  {% if has_group %}
   <div class="card" style="border-color:var(--accent)" id="group-summary">
-    <h3>Группа «{{ group.name }}»</h3>
+    <h3>{% if client_grps|length == 1 %}Группа «{{ client_grps[0].name }}»{% else %}Группы ({{ client_grps|length }}){% endif %}</h3>
+    {% if client_grps|length > 1 %}
+    <div class="flex" style="flex-wrap:wrap;gap:.3rem;margin-bottom:.4rem">
+      {% for g in client_grps %}<span class="badge accent">{{ g.name }}</span>{% endfor %}
+    </div>
+    {% endif %}
     <div class="small">
       <div><span class="dim">Inbounds:</span> {% if eff_inbounds %}{{ eff_inbounds|join(', ') }}{% else %}все{% endif %}</div>
     </div>
-    <div class="hint mt">База — inbound’ы ядер из группы. Ниже можно дописать личные inbounds поверх группы.</div>
+    <div class="hint mt">База — inbound’ы ядер из выбранных групп (объединение). Ниже можно дописать личные inbounds.</div>
   </div>
   {% endif %}
 
   {% set ib_mode = list_mode(c, list_key='inbounds', mode_key='ib_mode') %}
   {% set group_ib_mode = list_mode(group, list_key='inbounds', mode_key='ib_mode') if group else 'all' %}
   <div class="card" id="card-inbounds">
-    <div class="card-head"><h3>Inbounds{% if group %} <span class="badge">из группы</span>{% endif %}</h3>
-      <div class="seg"><label class="check" style="margin:0 .4rem"><input type="radio" name="ib_mode" value="all" {% if ib_mode == 'all' %}checked{% endif %}> {% if group %}только группа{% else %}все{% endif %}</label>
-        <label class="check" style="margin:0 .4rem"><input type="radio" name="ib_mode" value="select" {% if ib_mode == 'select' %}checked{% endif %}> {% if group %}дописать{% else %}выбранные{% endif %}</label></div>
+    <div class="card-head"><h3>Inbounds{% if has_group %} <span class="badge">из группы</span>{% endif %}</h3>
+      <div class="seg"><label class="check" style="margin:0 .4rem"><input type="radio" name="ib_mode" value="all" {% if ib_mode == 'all' %}checked{% endif %}> {% if has_group %}только группа{% else %}все{% endif %}</label>
+        <label class="check" style="margin:0 .4rem"><input type="radio" name="ib_mode" value="select" {% if ib_mode == 'select' %}checked{% endif %}> {% if has_group %}дописать{% else %}выбранные{% endif %}</label></div>
     </div>
-    {% if group %}
-    <div class="hint">{% if group_ib_mode == 'select' and group.inbounds %}Группа: {% for t in group.inbounds %}<span class="badge">{{ t }}</span> {% endfor %}{% else %}Группа: <span class="badge">все inbounds</span>{% endif %}</div>
+    {% if has_group %}
+    <div class="hint">{% if group_ib_mode == 'select' and group and group.inbounds %}Группа: {% for t in group.inbounds %}<span class="badge">{{ t }}</span> {% endfor %}{% else %}Группы: <span class="badge">inbounds ядер (объединение)</span>{% endif %}</div>
     {% endif %}
     <div class="flex" style="gap:.4rem;margin-bottom:.6rem">
       <button type="button" class="btn sm ghost" data-check-all="inbounds" data-mode="ib_mode">Выделить все</button>
@@ -158,13 +169,13 @@
     </div>
     <div class="hint mb0">Точки входа: мастер + уникальные tag из снимков <b>Ядер</b>. Исходящие и маршруты — в ядрах. Inbound «Direct → master egress» — служебный.</div>
     {% for ib in inbounds %}
-      <label class="check"><input type="checkbox" name="inbounds" value="{{ ib.tag }}" {% if group %}{% if ib_mode == 'select' and ib.tag in (c.inbounds or []) %}checked{% endif %}{% else %}{% if ib_mode == 'all' or ib.tag in (c.inbounds or []) %}checked{% endif %}{% endif %}>
+      <label class="check"><input type="checkbox" name="inbounds" value="{{ ib.tag }}" {% if has_group %}{% if ib_mode == 'select' and ib.tag in (c.inbounds or []) %}checked{% endif %}{% else %}{% if ib_mode == 'all' or ib.tag in (c.inbounds or []) %}checked{% endif %}{% endif %}>
         <span class="badge accent">{{ ib.protocol }}</span> {{ ib.remark or ib.tag }}
         <span class="dim small">:{{ ib.port }}</span>
         {% if ib._from_core %}<span class="badge warn">ядро: {{ ib._from_core }}</span>{% endif %}
       </label><br>
     {% else %}<div class="dim">Нет inbounds для клиентов</div>{% endfor %}
-    {% if group %}<div class="hint">По умолчанию — inbounds группы. «Дописать» добавляет личные поверх группы. «Снять все» — снова только группа.</div>{% endif %}
+    {% if has_group %}<div class="hint">По умолчанию — inbounds групп. «Дописать» добавляет личные поверх. «Снять все» — снова только группы.</div>{% endif %}
   </div>
 
   <div class="card" id="card-wg">
@@ -316,8 +327,8 @@
       var r = form.querySelector('input[name="' + mode + '"][value="' + value + '"]');
       if (r) r.checked = true;
     };
-    var groupEl = document.getElementById('client-group');
-    var hasGroup = function () { return !!(groupEl && groupEl.value); };
+    var groupBoxes = function () { return boxes('group_ids'); };
+    var hasGroup = function () { return groupBoxes().some(function (x) { return x.checked; }); };
     var setAll = function (name, mode, value) {
       boxes(name).forEach(function (x) {
         x.disabled = false;
@@ -341,13 +352,13 @@
       });
     });
     function onGroupChange() {
-      if (!groupEl || !groupEl.value) return;
+      if (!hasGroup()) return;
       setMode('ib_mode', 'all');
       boxes('inbounds').forEach(function (x) { x.checked = false; });
     }
-    if (groupEl) groupEl.addEventListener('change', onGroupChange);
+    groupBoxes().forEach(function (x) { x.addEventListener('change', onGroupChange); });
     form.addEventListener('submit', function (e) {
-      if (groupEl && groupEl.value) return;
+      if (hasGroup()) return;
       var ibSel = form.querySelector('input[name="ib_mode"][value="select"]');
       if (ibSel && ibSel.checked && boxes('inbounds').length && !boxes('inbounds').some(function (x) { return x.checked; })) {
         e.preventDefault();

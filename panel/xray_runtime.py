@@ -3239,7 +3239,17 @@ def _dial_targets_for_inbound(
         ))
         return targets
 
+    # Core has Direct/standalone node(s) but none produced a dial host (all
+    # offline / no domain). Do NOT fall back to the panel host — that would
+    # publish a fake config with zero real nodes in the subscription.
+    if any(
+        isinstance(n, dict) and _subscription_should_dial_node(n)
+        for n in nodes
+    ):
+        return []
+
     # No multi-node dial targets: keep legacy explicit share_host / single-node behaviour
+    # (master-hosted or tunnel/NAT cores — client dials panel).
     node = _node_for_inbound_core(store, ib)
     if explicit and explicit not in fleet_hosts:
         return [(explicit, _fill_inbound_share_host(store, ib, explicit), node)]
@@ -3646,6 +3656,9 @@ def client_json_subscription_profiles(
                             if auto_cfg.get(key) not in (None, {}, []):
                                 cfg[key] = auto_cfg[key]
                 cfg = merge_core_routing_into_client_cfg(cfg, core)
+                # No dialable nodes → empty proxy outbounds — omit from subscription
+                if not _proxy_tags_from_client_cfg(cfg):
+                    continue
                 profiles.append(cfg)
             continue
 
@@ -3654,23 +3667,25 @@ def client_json_subscription_profiles(
                 cfg = P.xray_unified_client_config(
                     eps, extras, doh_url=doh_url, doh_in_tunnel=doh_in_tunnel, remarks=title,
                 )
-                profiles.append(merge_core_routing_into_client_cfg(cfg, core if isinstance(core, dict) else None))
+                cfg = merge_core_routing_into_client_cfg(cfg, core if isinstance(core, dict) else None)
+                if _proxy_tags_from_client_cfg(cfg):
+                    profiles.append(cfg)
             else:
                 # Cascade off: one profile per inbound endpoint (classic multi-link JSON)
                 for e in eps:
                     try:
                         one = P.xray_client_config(e, extras, doh_url=doh_url, doh_in_tunnel=doh_in_tunnel)
-                        profiles.append(
-                            merge_core_routing_into_client_cfg(one, core if isinstance(core, dict) else None)
-                        )
+                        one = merge_core_routing_into_client_cfg(one, core if isinstance(core, dict) else None)
+                        if _proxy_tags_from_client_cfg(one):
+                            profiles.append(one)
                     except Exception:
                         pass
         except Exception:
             for e in eps:
                 try:
-                    profiles.append(
-                        P.xray_client_config(e, extras, doh_url=doh_url, doh_in_tunnel=doh_in_tunnel)
-                    )
+                    one = P.xray_client_config(e, extras, doh_url=doh_url, doh_in_tunnel=doh_in_tunnel)
+                    if _proxy_tags_from_client_cfg(one):
+                        profiles.append(one)
                 except Exception:
                     pass
 

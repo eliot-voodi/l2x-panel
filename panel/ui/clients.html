@@ -192,7 +192,9 @@
           {% else %}∞{% endif %}
         </td>
         <td class="small">
-          {% if c.group_name %}<div><span class="badge accent">{{ c.group_name }}</span></div>{% endif %}
+          {% if c.group_names %}
+          <div class="flex" style="flex-wrap:wrap;gap:.2rem">{% for n in c.group_names %}<span class="badge accent">{{ n }}</span>{% endfor %}</div>
+          {% elif c.group_name %}<div><span class="badge accent">{{ c.group_name }}</span></div>{% endif %}
           <div>{% if c.group_name or c.inbounds %}{{ c.inbound_tags|join(', ') }}{% else %}<span class="dim">все ({{ c.inbound_tags|length }})</span>{% endif %}</div>
           <div class="dim">{{ outbound_label(store, c.effective_outbound) }}</div>
         </td>
@@ -238,7 +240,7 @@
             <div><span class="lbl">Трафик</span><span class="val">{{ format_traffic(c.used) }} / {{ (c.limit_gb|string ~ ' GB') if c.limit_gb else '∞' }}</span></div>
             <div><span class="lbl">Срок</span><span class="val">{% if c.expire_at %}{{ fmt_dt(c.expire_at, False) }}{% if c.days_left is not none %} · {% if c.days_left > 0 %}{{ '%.0f'|format(c.days_left) }} дн{% else %}истёк{% endif %}{% endif %}{% elif c.start_on_first_use %}{{ c.duration_days }} дн с 1-го подкл.{% else %}∞{% endif %}</span></div>
             <div><span class="lbl">Устройства</span><span class="val">{% if devs %}{{ devs|length }}{% if c.limit_hwid %} / {{ c.limit_hwid }}{% endif %} · {{ by_hwid|length }} HWID{% else %}—{% if c.limit_hwid %} / {{ c.limit_hwid }}{% endif %}{% endif %}</span></div>
-            {% if c.group_name %}<div><span class="lbl">Группа</span><span class="val">{{ c.group_name }}</span></div>{% endif %}
+            {% if c.group_names or c.group_name %}<div><span class="lbl">Групп{{ 'ы' if (c.group_names|length) > 1 else 'а' }}</span><span class="val">{% if c.group_names %}{{ c.group_names|join(', ') }}{% else %}{{ c.group_name }}{% endif %}</span></div>{% endif %}
             <div><span class="lbl">Inbounds</span><span class="val">{% if c.group_name or c.inbounds %}{{ c.inbound_tags|join(', ') }}{% else %}все ({{ c.inbound_tags|length }}){% endif %}</span></div>
             <div><span class="lbl">Outbound</span><span class="val">{{ outbound_label(store, c.effective_outbound) }}</span></div>
             {% if c.tg_id %}<div><span class="lbl">Telegram</span><span class="val">{% if c.tg_username %}@{{ c.tg_username }}{% else %}{{ c.tg_id }}{% endif %}{% if c.tg_fio %} · {{ c.tg_fio }}{% endif %}</span></div>{% endif %}
