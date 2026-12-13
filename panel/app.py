@@ -5939,6 +5939,34 @@ def groups_delete(gid: str, request: Request):
     return go("/groups")
 
 
+@app.post("/clients/{email}/hwid_limit")
+async def client_hwid_limit(email: str, request: Request):
+    """Update only the per-client device limit (Devices card).
+
+    Must be registered **before** ``/clients/{email}/{action}`` or ``hwid_limit``
+    is swallowed as an unknown action and the limit never saves.
+    """
+    if redir := _require(request):
+        return redir
+    form = await request.form()
+    with mutate() as store:
+        c = next((x for x in store["clients"] if x["email"] == email), None)
+        if not c:
+            flash(request, "Клиент не найден", "error")
+            return go("/clients")
+        c["limit_hwid"] = hwid.parse_limit_form(form.get("limit_hwid"))
+        inherit = hwid.inherits_default(c)
+        eff = hwid.effective_limit(c, _default_limit_hwid(store))
+    if inherit:
+        msg = f"лимит устройств: по умолчанию ({eff if eff else '∞'})"
+    elif eff <= 0:
+        msg = "лимит устройств: ∞"
+    else:
+        msg = f"лимит устройств: {eff}"
+    flash(request, f"{email}: {msg}", "info")
+    return go(f"/clients/{email}/edit")
+
+
 @app.post("/clients/{email}/{action}")
 def client_action(email: str, action: str, request: Request):
     if redir := _require(request):
@@ -5997,30 +6025,6 @@ def client_action(email: str, action: str, request: Request):
         return go("/clients")
     nxt = request.query_params.get("next")
     return go(nxt or f"/clients/{email}/edit")
-
-
-@app.post("/clients/{email}/hwid_limit")
-async def client_hwid_limit(email: str, request: Request):
-    """Update only the per-client device limit (Devices card)."""
-    if redir := _require(request):
-        return redir
-    form = await request.form()
-    with mutate() as store:
-        c = next((x for x in store["clients"] if x["email"] == email), None)
-        if not c:
-            flash(request, "Клиент не найден", "error")
-            return go("/clients")
-        c["limit_hwid"] = hwid.parse_limit_form(form.get("limit_hwid"))
-        inherit = hwid.inherits_default(c)
-        eff = hwid.effective_limit(c, _default_limit_hwid(store))
-    if inherit:
-        msg = f"лимит устройств: по умолчанию ({eff if eff else '∞'})"
-    elif eff <= 0:
-        msg = "лимит устройств: ∞"
-    else:
-        msg = f"лимит устройств: {eff}"
-    flash(request, f"{email}: {msg}", "ok")
-    return go(f"/clients/{email}/edit")
 
 
 @app.get("/bans", response_class=HTMLResponse)

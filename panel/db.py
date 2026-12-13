@@ -217,15 +217,20 @@ def load_store_blob() -> dict | None:
             data = json.loads(data)
         if not isinstance(data, dict) or not data:
             return None
-        # Relational overlay only in full mode (blob is enough for light VPS)
+        # Relational overlay only in full mode (blob is enough for light VPS).
+        # Blob is authoritative for mutate (limits, groups, …); relational tables
+        # are only rewritten on kind=full — never replace fresh blob clients/groups
+        # with a stale SQL snapshot.
         if relational_sync_enabled():
             try:
-                rel_clients = _fetch_clients(conn)
-                rel_groups = _fetch_groups(conn)
-                if rel_clients:
-                    data["clients"] = rel_clients
-                if rel_groups:
-                    data["groups"] = rel_groups
+                if not (data.get("clients")):
+                    rel_clients = _fetch_clients(conn)
+                    if rel_clients:
+                        data["clients"] = rel_clients
+                if not (data.get("groups")):
+                    rel_groups = _fetch_groups(conn)
+                    if rel_groups:
+                        data["groups"] = rel_groups
             except Exception:
                 pass
         return data
