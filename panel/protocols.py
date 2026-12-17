@@ -81,8 +81,29 @@ DEFAULT_SUB_MUX = {
     "enabled": False,
     "concurrency": 8,
     "xudpConcurrency": 16,
-    "xudpProxyUDP443": "reject",
+    "xudpProxyUDP443": "allow",
 }
+
+# Server inbound keeps classic Vision; clients get udp443 so Discord/TG/TT QUIC works.
+VISION_FLOW = "xtls-rprx-vision"
+VISION_FLOW_UDP443 = "xtls-rprx-vision-udp443"
+_VISION_FLOWS = frozenset({VISION_FLOW, VISION_FLOW_UDP443})
+
+
+def server_vless_flow(flow: str | None) -> str:
+    """Normalize flow for Xray inbound users (udp443 is client-only)."""
+    f = str(flow or "").strip()
+    if f == VISION_FLOW_UDP443:
+        return VISION_FLOW
+    return f
+
+
+def client_vless_flow(flow: str | None) -> str:
+    """Export Vision as udp443 so client apps proxy UDP :443 (QUIC)."""
+    f = str(flow or "").strip()
+    if f in _VISION_FLOWS:
+        return VISION_FLOW_UDP443
+    return f
 
 
 # ---------------------------------------------------------------- defaults
@@ -203,7 +224,7 @@ def is_max_speed_inbound(ib: dict | None) -> bool:
         return False
     if (st.get("security") or "") != "reality":
         return False
-    if (s.get("flow") or "") != "xtls-rprx-vision":
+    if server_vless_flow(s.get("flow")) != VISION_FLOW:
         return False
     enc = (s.get("encryption") or "none").strip() or "none"
     if enc != "none":
@@ -218,7 +239,7 @@ def apply_max_speed_profile(ib: dict) -> dict:
     ib["direct"] = True
     ib["listen"] = inbound_listen(ib)
     s = ib.setdefault("settings", {})
-    s["flow"] = "xtls-rprx-vision"
+    s["flow"] = VISION_FLOW
     s["decryption"] = "none"
     s["encryption"] = "none"
     st = ib.setdefault("stream", {})
@@ -243,7 +264,7 @@ def apply_max_speed_profile(ib: dict) -> dict:
 
 def default_settings(protocol: str) -> dict:
     if protocol == "vless":
-        return {"flow": "xtls-rprx-vision", "decryption": "none", "encryption": "none"}
+        return {"flow": VISION_FLOW, "decryption": "none", "encryption": "none"}
     if protocol == "shadowsocks":
         return {"method": "2022-blake3-aes-256-gcm", "password": ss_server_key("2022-blake3-aes-256-gcm"), "network": "tcp,udp"}
     if protocol == "hysteria":
@@ -324,14 +345,18 @@ def ensure_inbound_shape(ib: dict) -> dict:
         and (st.get("network") or "raw") in ("raw", "tcp")
     ):
         s = ib.setdefault("settings", {})
-        if not str(s.get("flow") or "").strip():
-            s["flow"] = "xtls-rprx-vision"
+        flow = str(s.get("flow") or "").strip()
+        if not flow:
+            s["flow"] = VISION_FLOW
+        else:
+            # Server must not store client-only udp443 flow
+            s["flow"] = server_vless_flow(flow)
     else:
         # WS/XHTTP/gRPC must not carry Vision flow
         s = ib.setdefault("settings", {})
         net = st.get("network") or "raw"
         if net not in ("raw", "tcp") or (st.get("security") or "") != "reality":
-            if str(s.get("flow") or "").strip() == "xtls-rprx-vision":
+            if str(s.get("flow") or "").strip() in _VISION_FLOWS:
                 s["flow"] = ""
     # Path transports behind nginx cannot use "/" (reserved for panel)
     fix_http_front_path(ib)
@@ -906,7 +931,7 @@ def build_inbound(ib: dict, identities: list[dict]) -> dict:
     s = ib.get("settings") or {}
     settings: dict[str, Any] = {}
     if proto == "vless":
-        flow = s.get("flow") if supports_flow(ib) else ""
+        flow = server_vless_flow(s.get("flow")) if supports_flow(ib) else ""
         settings = {
             "clients": [{"id": i["uuid"], "email": i["email"], **({"flow": flow} if flow else {})} for i in identities],
             "decryption": s.get("decryption") or "none",
@@ -1107,10 +1132,12 @@ def endpoint_for(ib: dict, ident: dict, host: str, remark: str) -> dict | None:
             flow = str(s.get("flow") or "").strip()
             # Reality+TCP without flow → Vision (Ascella / Happ expect it)
             if not flow and sec == "reality" and net in ("raw", "tcp"):
-                flow = "xtls-rprx-vision"
+                flow = VISION_FLOW
             # TLS-via-nginx (security=none → client tls) must not keep stale Vision
-            if sec != "reality" and flow == "xtls-rprx-vision":
+            if sec != "reality" and flow in _VISION_FLOWS:
                 flow = ""
+            # Clients get vision-udp443 so QUIC/Discord/TG/TT UDP :443 works
+            flow = client_vless_flow(flow)
             if flow:
                 ep["flow"] = flow
         enc = s.get("encryption") or "none"
@@ -1326,8 +1353,9 @@ def endpoint_to_link(ep: dict) -> str:
         params = {"encryption": ep.get("encryption") or "none", **params}
         if ep.get("pqv"):
             params["pqv"] = ep["pqv"]
-        if ep.get("flow"):
-            params["flow"] = ep["flow"]
+        flow = client_vless_flow(ep.get("flow"))
+        if flow:
+            params["flow"] = flow
         cred = ep["uuid"]
     else:  # trojan
         cred = quote(ep["password"], safe="")
@@ -1493,8 +1521,9 @@ def endpoint_to_xray_outbound(ep: dict, tag: str = "proxy") -> dict:
     out: dict[str, Any] = {"tag": tag, "protocol": proto}
     if proto == "vless":
         user = {"id": ep["uuid"], "encryption": ep.get("encryption") or "none"}
-        if ep.get("flow"):
-            user["flow"] = ep["flow"]
+        flow = client_vless_flow(ep.get("flow"))
+        if flow:
+            user["flow"] = flow
         out["settings"] = {"vnext": [{"address": ep["address"], "port": ep["port"], "users": [user]}]}
     elif proto == "vmess":
         out["settings"] = {"vnext": [{"address": ep["address"], "port": ep["port"], "users": [{"id": ep["uuid"], "security": "auto"}]}]}
@@ -1860,7 +1889,6 @@ def xray_client_config(ep: dict, extras: dict | None = None, *, doh_url: str = "
             "domainStrategy": "IPIfNonMatch",
             "rules": [
                 {"type": "field", "inboundTag": ["socks", "http"], "port": 53, "outboundTag": "dns-out"},
-                {"type": "field", "network": "udp", "port": "443", "outboundTag": "block"},
                 {"type": "field", "protocol": ["bittorrent"], "outboundTag": "direct"},
                 {"type": "field", "domain": ["geosite:private"], "outboundTag": "direct"},
                 {"type": "field", "ip": ["geoip:private"], "outboundTag": "direct"},
@@ -1939,9 +1967,9 @@ def xray_unified_client_config(
     # Private only → direct. Do NOT force geoip:ru / category-ru to direct —
     # RU traffic must stay in the tunnel so server-side routing (core routes /
     # balancers / node outbounds) can manage it. Explicit bypass = outbound «client».
+    # No block-quic (udp/443): Discord/TG/TT need QUIC and UDP media.
     rules.extend([
         {"type": "field", "inboundTag": ["socks", "http"], "port": 53, "outboundTag": "dns-out"},
-        {"type": "field", "network": "udp", "port": "443", "outboundTag": "block"},
         {"type": "field", "protocol": ["bittorrent"], "outboundTag": "direct"},
         {"type": "field", "domain": ["geosite:private"], "outboundTag": "direct"},
         {"type": "field", "ip": ["geoip:private"], "outboundTag": "direct"},
@@ -1997,7 +2025,7 @@ def endpoint_to_clash(ep: dict) -> dict | None:
     p: dict[str, Any] = {"name": ep.get("remark") or proto, "server": ep["address"], "port": ep["port"], "udp": True}
     if proto == "vless":
         p.update({"type": "vless", "uuid": ep["uuid"]})
-        flow = str(ep.get("flow") or "").strip()
+        flow = client_vless_flow(ep.get("flow"))
         if flow:
             p["flow"] = flow
         # Mihomo: VLESS ML-KEM / X25519 encryption (NOT packet-encoding)
@@ -2117,8 +2145,9 @@ def endpoint_to_singbox(ep: dict) -> dict | None:
     o: dict[str, Any] = {"tag": ep.get("remark") or proto, "server": ep["address"], "server_port": ep["port"]}
     if proto == "vless":
         o.update({"type": "vless", "uuid": ep["uuid"]})
-        if ep.get("flow"):
-            o["flow"] = ep["flow"]
+        flow = client_vless_flow(ep.get("flow"))
+        if flow:
+            o["flow"] = flow
         enc = str(ep.get("encryption") or "").strip()
         if enc and enc.lower() != "none":
             # sing-box ≥1.12 / with VLESS encryption support

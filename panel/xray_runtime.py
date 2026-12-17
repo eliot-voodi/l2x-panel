@@ -1547,7 +1547,7 @@ def ensure_inbounds(store: dict) -> list[dict]:
             ib["remark"] = "VLESS Reality"
             ib["enabled"] = legacy.get("enabled", True)
             ib["listen"] = legacy.get("listen") or "0.0.0.0"
-            ib["settings"]["flow"] = legacy.get("flow") or "xtls-rprx-vision"
+            ib["settings"]["flow"] = P.server_vless_flow(legacy.get("flow") or P.VISION_FLOW)
             r = ib["stream"]["reality"]
             r["dest"] = legacy.get("dest") or r["dest"]
             r["server_names"] = legacy.get("server_names") or r["server_names"]
@@ -4248,7 +4248,7 @@ ROUTE_PRESETS = {
     "block_ads": {"name": "block-ads", "outbound": "block", "domain": ["geosite:category-ads-all"]},
     "block_torrent": {"name": "block-torrent", "outbound": "block", "protocol": ["bittorrent"]},
     "block_private": {"name": "block-private-ip", "outbound": "block", "ip": ["geoip:private"]},
-    "block_quic": {"name": "block-quic", "outbound": "block", "network": "udp", "port": "443"},
+    # block-quic removed: UDP/443 needed for Discord/TG/TT (QUIC). Legacy rules stripped on normalize.
     # RU: Loyalsoldier category + TLD .ru / .su / .рф (punycode xn--p1ai) + geoip:ru
     # After installing Russia pack: add ext:geosite_RU.dat:ru / ext:geoip_RU.dat:ru via edit
     "direct_ru": {
@@ -4286,6 +4286,58 @@ ROUTE_PRESETS = {
     },
     "block_porn": {"name": "block-porn", "outbound": "block", "domain": ["geosite:category-porn"]},
 }
+
+
+def _is_block_quic_route(r: dict | None) -> bool:
+    """True for legacy block-quic (name or udp+443→block)."""
+    if not isinstance(r, dict):
+        return False
+    name = str(r.get("name") or "").strip().lower()
+    if name in ("block-quic", "block_quic", "blockquic"):
+        return True
+    if str(r.get("outbound") or "").strip().lower() != "block":
+        return False
+    net = str(r.get("network") or "").strip().lower().replace(" ", "")
+    port = str(r.get("port") or "").strip()
+    if net == "udp" and port in ("443", "443-443"):
+        # Only pure QUIC blocks (no domain/ip/protocol filters)
+        if r.get("domain") or r.get("ip") or r.get("protocol") or r.get("source") or r.get("user"):
+            return False
+        return True
+    return False
+
+
+def strip_block_quic_routes(store: dict) -> bool:
+    """Remove block-quic from master + all cores. Returns True if mutated."""
+    dirty = False
+
+    def _clean(routes: list | None) -> list:
+        nonlocal dirty
+        if not isinstance(routes, list):
+            return routes or []
+        kept = [r for r in routes if not _is_block_quic_route(r)]
+        if len(kept) != len(routes):
+            dirty = True
+        return kept
+
+    store["routes"] = _clean(store.get("routes"))
+    for core in store.get("cores") or []:
+        if isinstance(core, dict) and "routes" in core:
+            core["routes"] = _clean(core.get("routes"))
+    # Settings json_mux: reject → allow so UDP/443 is not dropped when Mux is on
+    settings = store.get("settings") if isinstance(store.get("settings"), dict) else None
+    if settings is not None:
+        raw = str(settings.get("json_mux") or "").strip()
+        if raw and "reject" in raw and "xudpProxyUDP443" in raw:
+            try:
+                mux = json.loads(raw)
+            except (json.JSONDecodeError, TypeError):
+                mux = None
+            if isinstance(mux, dict) and str(mux.get("xudpProxyUDP443") or "").lower() == "reject":
+                mux["xudpProxyUDP443"] = "allow"
+                settings["json_mux"] = json.dumps(mux, ensure_ascii=False, separators=(",", ":"))
+                dirty = True
+    return dirty
 
 
 GEO_DIR = Path(os.environ.get("XRAY_LOCATION_ASSET", "/usr/local/share/xray"))

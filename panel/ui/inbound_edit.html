@@ -118,7 +118,7 @@
       <label class="f">Flow</label>
       <select name="flow">
         <option value="" {% if not s.flow %}selected{% endif %}>нет</option>
-        <option value="xtls-rprx-vision" {% if s.flow == 'xtls-rprx-vision' %}selected{% endif %}>xtls-rprx-vision (raw+tls/reality или VLESS encryption)</option>
+        <option value="xtls-rprx-vision" {% if s.flow == 'xtls-rprx-vision' or s.flow == 'xtls-rprx-vision-udp443' %}selected{% endif %}>xtls-rprx-vision (клиентам → vision-udp443 для UDP/QUIC)</option>
       </select>
       <div id="vless-enc" class="mt">
         <label class="f">Authentication (encryption)</label>

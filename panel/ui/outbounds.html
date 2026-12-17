@@ -353,7 +353,7 @@
         <div class="row" data-show="mux_on:on">
           <div><label class="f">Concurrency</label><input id="mux_conc" type="number" value="8" min="-1"></div>
           <div><label class="f">xudpConcurrency</label><input id="mux_xudp" type="number" value="16" min="-1"></div>
-          <div><label class="f">xudpProxyUDP443</label><select id="mux_udp443"><option>reject</option><option>allow</option><option>skip</option></select></div>
+          <div><label class="f">xudpProxyUDP443</label><select id="mux_udp443"><option>allow</option><option>reject</option><option>skip</option></select></div>
         </div>
         <div class="hint" data-show="mux_on:on">С Flow xtls-rprx-vision Mux не используется — Xray его игнорирует.</div>
       </div>
@@ -608,7 +608,7 @@
     sv('wrap_via', via);
     var mx = o.mux;
     sv('mux_on', !!(mx && mx.enabled));
-    if (mx) { sv('mux_conc', mx.concurrency); sv('mux_xudp', mx.xudpConcurrency); sv('mux_udp443', mx.xudpProxyUDP443 || 'reject'); }
+    if (mx) { sv('mux_conc', mx.concurrency); sv('mux_xudp', mx.xudpConcurrency); sv('mux_udp443', mx.xudpProxyUDP443 || 'allow'); }
     refresh();
   }
 

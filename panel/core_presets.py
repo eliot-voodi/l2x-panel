@@ -260,7 +260,7 @@ def build_inbound_from_preset(key: str, fields: dict, *, ib_id: int = 0) -> dict
         r["public_key"] = fields.get("public_key") or ""
         r["short_ids"] = [str(fields.get("short_id") or secrets.token_hex(8))]
         r["fingerprint"] = fp
-        ib["settings"]["flow"] = "xtls-rprx-vision"
+        ib["settings"]["flow"] = P.VISION_FLOW
         st["raw"]["header"] = "none"
     elif key == "reality-grpc":
         _ensure_reality_keys(fields)

@@ -438,6 +438,14 @@ def _normalize_store(data: dict) -> bool:
     # Old limit_hwid=0 (=∞) → inherit settings default so Настройки→Подписки applies
     if hwid.migrate_legacy_zero_to_inherit(data):
         dirty = True
+    # Drop legacy block-quic (UDP/443) so Discord/TG/TT work; Mux reject→allow
+    if xray.strip_block_quic_routes(data):
+        dirty = True
+        # Sub JSON embeds routing — must invalidate ready bodies after strip
+        try:
+            sub_cache.bump_structure(DATA)
+        except Exception:
+            pass
     if "inbound" in data:
         data.pop("inbound", None)
         dirty = True
