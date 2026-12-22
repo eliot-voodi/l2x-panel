@@ -251,6 +251,22 @@ def client_stamp(client: dict) -> str:
     return hashlib.sha1(raw.encode()).hexdigest()[:16]
 
 
+
+
+def zvire_stamp(store: dict) -> str:
+    z = (store.get("settings") or {}).get("zvire_cdn") or {}
+    payload = {
+        "on": z.get("operators_enabled"),
+        "title": z.get("operators_title"),
+        "pfx": z.get("bs_group_prefix"),
+        "bs": z.get("bs_profiles"),
+        "req": z.get("operators_require_bs_group"),
+        "gid": z.get("bs_group_id"),
+        "simple": z.get("operators_simple_names"),
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha1(raw.encode()).hexdigest()[:12]
+
 def make_key(
     *,
     token: str,
@@ -275,6 +291,7 @@ def make_key(
         doh_url or "",
         "1" if doh_tunnel else "0",
         extras_s,
+        zvire_stamp(store),
     ])
     return hashlib.sha256(material.encode()).hexdigest()
 

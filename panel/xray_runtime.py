@@ -1778,7 +1778,16 @@ def _inbounds_for_core_ids(store: dict, core_ids: list[str]) -> list[dict]:
 
 def client_inbound_tags(store: dict, client: dict) -> set[str]:
     """Lowercased inbound tags assigned to the client (for build_config matching)."""
-    return {str(i.get("tag") or "").strip().lower() for i in client_inbounds(store, client) if i.get("tag")}
+    tags = {str(i.get("tag") or "").strip().lower() for i in client_inbounds(store, client) if i.get("tag")}
+    try:
+        import zvire_cdn as zvire_cdn_mod
+        if zvire_cdn_mod.client_needs_zvire_inbound(store, client):
+            zt = str(zvire_cdn_mod.ensure_settings(store).get("inbound_tag") or "cdn-xhttp-zvire").strip().lower()
+            if zt:
+                tags.add(zt)
+    except Exception:
+        pass
+    return tags
 
 
 # ---------------------------------------------------------------- client groups

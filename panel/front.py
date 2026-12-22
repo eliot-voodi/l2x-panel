@@ -293,7 +293,17 @@ def plan(store: dict) -> dict:
             if any(loc["path"] == path for loc in locs):
                 problems.append(f"{tag}: путь {path} на {domain} уже занят")
                 continue
-            locs.append({"path": path, "port": port, "net": ib["stream"].get("network"), "tag": tag})
+            entry = {"path": path, "port": port, "net": ib["stream"].get("network"), "tag": tag, "xhttp_mode": ((ib.get("stream") or {}).get("xhttp") or {}).get("mode") or ""}
+            locs.append(entry)
+            for p in ib.get("external_proxies") or []:
+                if not isinstance(p, dict):
+                    continue
+                alt = normalize_host(str(p.get("address") or "").split(":")[0])
+                if not alt or alt == domain or not is_domain(alt):
+                    continue
+                alt_locs = sites.setdefault(alt, [])
+                if not any(l.get("path") == path and l.get("port") == port for l in alt_locs):
+                    alt_locs.append(dict(entry))
     # Same hostname cannot be both stream-SNI passthrough and an HTTPS site.
     # Panel domains are always HTTPS sites; never steal them for Reality/TLS SNI.
     for domain in list(sites):
@@ -783,8 +793,30 @@ def _location(loc: dict) -> str:
             "    }"
         )
     if net == "xhttp":
+        # l2x_xhttp_packet_up_http — packet-up (Yandex CDN / Happ): HTTP reverse proxy + large headers
+        mode = str(loc.get("xhttp_mode") or "").strip().lower()
+        if mode == "packet-up":
+            return (
+                f"    location {path} {{\n"
+                f"        rewrite ^{path.rstrip('/')}(.*)$ {path.rstrip('/')}/ break;\n"
+                f"        proxy_pass http://127.0.0.1:{port};\n"
+                "        proxy_http_version 1.1;\n"
+                '        proxy_set_header Connection "";\n'
+                "        proxy_set_header Host $host;\n"
+                "        proxy_set_header X-Real-IP $remote_addr;\n"
+                "        proxy_set_header X-Forwarded-For $remote_addr;\n"
+                "        proxy_set_header X-Forwarded-Proto https;\n"
+                ""
+                "        proxy_buffer_size 128k;\n"
+                "        proxy_buffers 8 256k;\n"
+                "        proxy_busy_buffers_size 256k;\n"
+                "        proxy_buffering off;\n"
+                "        proxy_request_buffering off;\n"
+                "        proxy_read_timeout 1d;\n"
+                "        proxy_send_timeout 1d;\n"
+                "    }"
+            )
         # Official XHTTP-behind-nginx setup uses grpc_pass (stream-up/one speak gRPC-framed H2).
-        # plain proxy_pass HTTP/1.1 breaks bidirectional reverse mux while TCP still looks "up".
         return (
             f"    location ^~ {path} {{\n"
             "        client_max_body_size 0;\n"

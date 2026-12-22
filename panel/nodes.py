@@ -4993,6 +4993,7 @@ def remap_inbounds_for_host(
         return _swap(raw)
 
     out = json.loads(json.dumps(inbounds or []))
+    src_by_tag = {x.get("tag"): x for x in (inbounds or []) if isinstance(x, dict)}
     for ib in out:
         if not isinstance(ib, dict):
             continue
@@ -5041,12 +5042,19 @@ def remap_inbounds_for_host(
         grpc = stream.get("grpc")
         if isinstance(grpc, dict):
             grpc["authority"] = _fill(str(grpc.get("authority") or ""))
+        orig_share = _normalize_domain(
+            str((src_by_tag.get(ib.get("tag")) or {}).get("share_host") or "")
+        )
         for ep in ib.get("external_proxies") or []:
             if not isinstance(ep, dict) or not ep.get("address"):
                 continue
             addr = str(ep["address"])
             host_part, sep, rest = addr.partition(":")
-            if _normalize_domain(host_part) in old:
+            hp = _normalize_domain(host_part)
+            if hp in old:
+                # CDN / edge aliases (cdn.*) must not become the origin dial host
+                if orig_share and hp != orig_share and hp != new_host:
+                    continue
                 ep["address"] = new_host + (sep + rest if sep else "")
     return out
 

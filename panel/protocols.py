@@ -682,6 +682,19 @@ def build_stream_settings(stream: dict) -> dict:
                 xmux["maxConnections"] = max_conn
             if xmux:
                 xh["xmux"] = xmux
+        # CamelCase xHTTP knobs saved flat in store (zvire CDN extras).
+        skip_x = frozenset((
+            "path", "host", "mode", "extra", "headers", "xmux",
+            "x_padding_bytes", "sc_max_buffered_posts", "sc_min_posts_interval_ms",
+            "sc_max_each_post_bytes", "sc_min_each_post_bytes", "sc_stream_up_server_secs",
+            "no_sse_header", "no_grpc_header",
+        ))
+        for k, v in x.items():
+            if k in skip_x or v is None or v == "":
+                continue
+            if isinstance(v, (dict, list)):
+                continue
+            xh[k] = v
         # Advanced JSON overlay (wins on conflicts)
         extra = str(x.get("extra") or "").strip()
         if extra:
@@ -1101,6 +1114,10 @@ def _apply_external_proxy(ep: dict, ib: dict) -> list[dict]:
         elif force in ("", "same") and nginx_tls and item.get("security") in (None, "", "none"):
             item["security"] = "tls"
         remark = str(p.get("remark") or "").strip()
+        if addr:
+            item["sni"] = addr
+            if item.get("net") == "xhttp":
+                item["host"] = addr
         if remark:
             item["remark"] = remark
         elif len(proxies) > 1:
@@ -1203,6 +1220,28 @@ def endpoint_for(ib: dict, ident: dict, host: str, remark: str) -> dict | None:
                 ep["heartbeat"] = DEFAULT_WS_HEARTBEAT
         if net == "xhttp":
             ep["mode"] = cfg.get("mode") or "auto"
+            xhttp_extra: dict = {}
+            extra_raw = cfg.get("extra")
+            if isinstance(extra_raw, str) and extra_raw.strip():
+                try:
+                    parsed = json.loads(extra_raw)
+                    if isinstance(parsed, dict):
+                        xhttp_extra.update(parsed)
+                except ValueError:
+                    pass
+            elif isinstance(extra_raw, dict):
+                xhttp_extra.update(extra_raw)
+            for k, v in cfg.items():
+                if k in ("path", "host", "mode", "extra", "headers", "xmux"):
+                    continue
+                if v is None or v == "":
+                    continue
+                # L2X store also keeps snake_case UI fields — Xray client rejects/ breaks on them.
+                if "_" in k and not k.startswith("xPadding"):
+                    continue
+                xhttp_extra.setdefault(k, v)
+            if xhttp_extra:
+                ep["xhttp_settings"] = xhttp_extra
     elif net == "grpc":
         g = st.get("grpc") or {}
         ep["service_name"] = g.get("service_name") or "grpc"
@@ -1377,6 +1416,12 @@ def _stream_params(ep: dict) -> dict:
         p["mode"] = ep.get("mode") or "gun"
     if net == "xhttp" and ep.get("mode"):
         p["mode"] = ep["mode"]
+    if net == "xhttp":
+        xs = ep.get("xhttp_settings") or {}
+        if isinstance(xs, dict) and xs:
+            import json as _json
+            # Happ / v2rayN: gist extra blob (header session, CDN uplink)
+            p["extra"] = _json.dumps(xs, ensure_ascii=False, separators=(",", ":"))
     sec = ep.get("security")
     if sec in ("tls", "reality"):
         if ep.get("sni"):
@@ -1574,7 +1619,16 @@ def _client_stream(ep: dict) -> dict:
     elif net == "httpupgrade":
         st["httpupgradeSettings"] = {"path": ep.get("path") or "/", **({"host": ep["host"]} if ep.get("host") else {})}
     elif net == "xhttp":
-        st["xhttpSettings"] = {"path": ep.get("path") or "/", "mode": ep.get("mode") or "auto", **({"host": ep["host"]} if ep.get("host") else {})}
+        xh: dict[str, Any] = {"path": ep.get("path") or "/", "mode": ep.get("mode") or "auto"}
+        if ep.get("host"):
+            xh["host"] = ep["host"]
+        xs = ep.get("xhttp_settings") or {}
+        if isinstance(xs, dict):
+            for k, v in xs.items():
+                if k in ("path", "mode", "host") or v is None or v == "":
+                    continue
+                xh[k] = v
+        st["xhttpSettings"] = xh
     if sec == "tls":
         tls: dict[str, Any] = {"serverName": ep.get("sni") or ep["address"], "fingerprint": ep.get("fp") or "firefox"}
         if ep.get("alpn"):

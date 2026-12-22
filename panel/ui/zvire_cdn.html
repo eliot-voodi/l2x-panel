@@ -1,0 +1,189 @@
+{% extends "base.html" %}
+{% import "_macros.html" as m %}
+{% import "_icons.html" as ic %}
+{% block title %}Zvire CDN · {{ app_name }}{% endblock %}
+{% block page_title %}Zvire CDN VPN{% endblock %}
+{% block page_sub %}Yandex CDN + VLESS XHTTP packet-up (origin / edge){% endblock %}
+{% block content %}
+
+{% if not is_master %}
+<div class="card"><div class="badge warn">Раздел только на master-узле</div></div>
+{% else %}
+
+<div class="card">
+  <div class="flex between" style="flex-wrap:wrap;gap:.75rem;align-items:center">
+    <div>
+      <h3 style="margin:0">Статус</h3>
+      <div class="dim small">Ожидаемые коды на <code>{{ z.path }}</code>: <b>400</b> (curl) — Xray отвечает. Для Happ используйте JSON-подписку и профиль <b>{{ z.operators_title }}</b>.</div>
+    </div>
+    <div class="actions" style="flex-wrap:wrap">
+      <form method="post" action="{{ bp }}/zvire-cdn/check"><button class="btn ghost sm">{{ ic.icon('refresh') }} Проверить</button></form>
+      <form method="post" action="{{ bp }}/zvire-cdn/sync"><button class="btn ghost sm">Синхр. из inbound</button></form>
+      <a class="btn ghost sm" href="{{ bp }}/inbounds" target="_blank" rel="noopener">Inbounds ↗</a>
+    </div>
+  </div>
+  <div class="row mt" style="gap:1.25rem;flex-wrap:wrap">
+    <div>
+      <span class="dim small">Origin</span>
+      <div class="mono">{{ z.origin_domain }}
+        {% if z.last_origin_code %}<span class="badge {% if z.last_origin_code in [400,404,200] %}ok{% else %}warn{% endif %}">HTTP {{ z.last_origin_code }}</span>{% endif %}
+      </div>
+    </div>
+    <div>
+      <span class="dim small">CDN edge</span>
+      <div class="mono">{{ z.cdn_domain }}
+        {% if z.last_cdn_code %}<span class="badge {% if z.last_cdn_code in [400,404,200] %}ok{% else %}warn{% endif %}">HTTP {{ z.last_cdn_code }}</span>{% endif %}
+      </div>
+    </div>
+    <div>
+      <span class="dim small">Inbound</span>
+      <div class="mono">{{ z.inbound_tag }} :{{ z.port }}</div>
+    </div>
+    <div>
+      <span class="dim small">Патчи L2X</span>
+      <div>
+        {% if z.patches_ok.front_packet_up %}<span class="badge ok">front packet-up</span>{% else %}<span class="badge err">front</span>{% endif %}
+        {% if z.patches_ok.nodes_cdn_remap %}<span class="badge ok">CDN remap</span>{% else %}<span class="badge err">nodes</span>{% endif %}
+      </div>
+    </div>
+    <div>
+      <span class="dim small">Проверка</span>
+      <div class="mono small">{{ z.last_check_at or '—' }}</div>
+    </div>
+  </div>
+  {% if z.last_error %}<div class="badge err mt">{{ z.last_error }}</div>{% endif %}
+  {% if inbound %}
+  <div class="dim small mt">В ядре Xray клиентов на этом inbound: <b>{{ inbound_clients }}</b></div>
+  {% endif %}
+</div>
+
+<form class="card mt" method="post" action="{{ bp }}/zvire-cdn/save" style="max-width:960px">
+  <h3>Параметры CDN VPN</h3>
+  <p class="hint">
+    Гайд: <a href="https://gist.github.com/zveronline/285326444e08da7a61e81b0ec3bd993a" target="_blank" rel="noopener">3x-ui + Yandex CDN + xHTTP</a>.
+    После сохранения: перегенерация nginx/Xray и сброс кеша подписок.
+  </p>
+
+  {{ m.check('enabled', z.enabled, 'Inbound включён') }}
+  {{ m.check('sub_use_origin', z.sub_use_origin, 'Подписка на домене origin') }}
+  {{ m.check('hide_unhealthy_sub', z.hide_unhealthy_sub, 'Не скрывать «больные» ноды в подписке (рекомендуется для CDN)') }}
+
+  <div class="row mt">
+    <div>
+      <label class="f">Origin (A → этот сервер)</label>
+      <input name="origin_domain" value="{{ z.origin_domain }}" required>
+    </div>
+    <div>
+      <label class="f">CDN (CNAME → Yandex)</label>
+      <input name="cdn_domain" value="{{ z.cdn_domain }}" required>
+    </div>
+  </div>
+
+  <div class="row mt">
+    <div>
+      <label class="f">Тег inbound</label>
+      <input name="inbound_tag" value="{{ z.inbound_tag }}">
+    </div>
+    <div>
+      <label class="f">Имя в панели</label>
+      <input name="inbound_remark" value="{{ z.inbound_remark }}">
+    </div>
+    <div>
+      <label class="f">Порт Xray (localhost)</label>
+      <input type="number" name="port" min="1" max="65535" value="{{ z.port }}">
+    </div>
+  </div>
+
+  <div class="row mt">
+    <div>
+      <label class="f">Path XHTTP</label>
+      <input name="path" value="{{ z.path }}">
+    </div>
+    <div>
+      <label class="f">TLS fingerprint (клиент)</label>
+      <input name="fingerprint" value="{{ z.fingerprint }}" placeholder="firefox">
+    </div>
+    <div>
+      <label class="f">ALPN</label>
+      <input name="alpn" value="{{ z.alpn }}" placeholder="h2">
+    </div>
+  </div>
+
+  <div class="mt">
+    <label class="f">External proxies (по строке: <code>host|443|remark</code>)</label>
+    <textarea name="external_proxies_text" rows="3" class="mono">{{ z.external_proxies_text }}</textarea>
+  </div>
+
+  <div class="mt">
+    <label class="f">XHTTP extra JSON (Yandex: header session, uplink X-Media-Data)</label>
+    <textarea name="extra_json" rows="14" class="mono">{{ z.extra_json }}</textarea>
+  </div>
+
+  <h3 class="mt">Группа «БС» и Happ · «Все операторы»</h3>
+  <p class="hint">
+    Профили выдаются только клиентам в группе <b>БС</b> (<a href="{{ bp }}/groups" target="_blank" rel="noopener">Группы</a> → назначить клиенту).
+    Состав подписки — галочками ниже. Префикс в Happ: <b>БС · …</b>
+    <br>Логика главного профиля: сначала <b>прямой AUTO</b>; если ноды недоступны с сети пользователя — те же ноды как <b>*-via-cdn</b> (<code>dialerProxy</code> через CDN, выход зарубежный).
+  </p>
+
+  {{ m.check('operators_require_bs_group', z.operators_require_bs_group, 'Только клиентам из группы БС') }}
+
+  <div class="row mt">
+    <div>
+      <label class="f">Формат подписки Happ</label>
+      <select name="happ_sub_format">
+        <option value="json" {% if z.happ_sub_format != 'plain' %}selected{% endif %}>JSON (рекомендуется)</option>
+        <option value="plain" {% if z.happ_sub_format == 'plain' %}selected{% endif %}>plain vless:// + extra=</option>
+      </select>
+    </div>
+    <div>
+      <label class="f">Имя профилей «все операторы»</label>
+      <input name="operators_title" value="{{ z.operators_title }}" placeholder="Все операторы" required>
+      <div class="hint small">Главный: «… · {{ z.operators_title }}», дочерние: «… · AUTO» / «… · CDN»</div>
+    </div>
+    <div>
+      <label class="f">Префикс Happ (группа L2X)</label>
+      <input name="bs_group_prefix" value="{{ z.bs_group_prefix }}" placeholder="БС">
+    </div>
+  </div>
+  {{ m.check('operators_simple_names', z.operators_simple_names, 'Одинаковое имя для всех трёх профилей БС (без · AUTO / · CDN)') }}
+  {{ m.check('operators_use_bs_prefix', z.operators_use_bs_prefix, 'Добавлять префикс «БС ·» к имени в Happ') }}
+
+  {{ m.check('operators_enabled', z.operators_enabled, 'Собирать профили «Все операторы» в JSON') }}
+  {{ m.check('operators_hide_standalone_cdn', z.operators_hide_standalone_cdn, 'Скрыть отдельные CDN/ORIGIN в подписке') }}
+  {{ m.check('operators_hide_global_auto', z.operators_hide_global_auto, 'Скрыть отдельный AUTO панели') }}
+  {{ m.check('cdn_chain_exit', z.cdn_chain_exit, 'При fallback CDN — выход через зарубежные ноды (dialerProxy)') }}
+  {{ m.check('cdn_profile_use_chain', z.cdn_profile_use_chain, 'Профиль «· CDN» с зарубежным IP (balancer по нодам)') }}
+
+  <p class="hint mt">Состав подписки (3 профиля): редактируй группу
+    {% if z.bs_group_id %}<a href="{{ bp }}/groups/{{ z.bs_group_id }}/edit"><b>БС</b></a>{% else %}<b>БС</b>{% endif %}
+    — только три галочки, без ядер.
+  </p>
+
+  <div class="mt">
+    <label class="f">Ноды для выхода при CDN (подстрока remark, по строке; # — комментарий)</label>
+    <textarea name="cdn_exit_remarks_text" rows="5" class="mono">{{ z.cdn_exit_remarks_text }}</textarea>
+  </div>
+
+  <div class="mt">
+    <label class="f">Текст в подписке (announce)</label>
+    <input name="sub_announce" value="{{ z.sub_announce }}">
+  </div>
+
+  <div class="actions mt">
+    <button class="btn" type="submit">Сохранить и применить</button>
+  </div>
+</form>
+
+<div class="card mt" style="max-width:960px">
+  <h3>Что ещё вне панели</h3>
+  <ul class="dim small">
+    <li>DNS: <code>origin</code> → A IP сервера; <code>cdn</code> → CNAME Yandex CDN.</li>
+    <li>Yandex CDN: origin <code>{{ z.origin_domain }}:443</code>, кеш выкл, методы GET/HEAD/OPTIONS.</li>
+    <li>Клиенту: ядро <b>Xray</b>, Mux выкл; обновить подписку после смены CDN.</li>
+    <li><code>extra_hosts</code> в Настройках → панель: автоматически <code>{{ z.origin_domain }}</code>, <code>{{ z.cdn_domain }}</code>.</li>
+  </ul>
+</div>
+
+{% endif %}
+{% endblock %}

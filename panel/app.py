@@ -50,6 +50,8 @@ import masterdns as masterdns_mod
 import cheburcheck as tspu_mod
 import conn_analytics as conn_analytics
 import yacloud as yacloud_mod
+import zvire_cdn as zvire_cdn_mod
+import zvire_sub as zvire_sub_mod
 import settings_history as shist
 import sub_cache
 import sysmon
@@ -3705,8 +3707,11 @@ def _sub_response(request: Request, token: str) -> Response:
         elif "sing-box" in ua or "sfa" in ua or "sfi" in ua or "sfm" in ua:
             fmt = "singbox"
         elif "happ" in ua:
-            # Happ expects full Xray JSON profiles
-            fmt = "json"
+            zv = ((store.get("settings") or {}).get("zvire_cdn") or {})
+            if str(zv.get("happ_sub_format") or "json").lower() == "plain":
+                fmt = "plain"
+            else:
+                fmt = "json"
         elif "text/yaml" in accept or "application/yaml" in accept:
             fmt = "clash"
         else:
@@ -3848,6 +3853,15 @@ def _sub_response(request: Request, token: str) -> Response:
 
     def _build_body() -> tuple[str, str]:
         eps_local = _cached_endpoints()
+        def _zvire_first(e):
+            rm = str((e or {}).get("remark") or "")
+            if rm in ("CDN", "ORIGIN"):
+                return (0, rm)
+            return (1, rm)
+        try:
+            eps_local = sorted(eps_local, key=_zvire_first)
+        except Exception:
+            pass
         if fmt == "json":
             title_j = s.get("title") or f"{app_title()} · {client['email']}"
             payload = xray.client_json_subscription_profiles(
@@ -3855,6 +3869,11 @@ def _sub_response(request: Request, token: str) -> Response:
                 doh_url=doh_url, doh_in_tunnel=doh_tunnel, remarks=title_j, flat=flat,
                 endpoints=eps_local,
             )
+            if isinstance(payload, list) and not flat:
+                payload = zvire_sub_mod.merge_happ_profiles(
+                    store, client, payload, eps_local, extras,
+                    doh_url=doh_url, doh_tunnel=doh_tunnel,
+                )
             return json.dumps(payload, ensure_ascii=False, indent=2), "application/json"
         if fmt == "clash":
             cfg = P.clash_config(eps_local, doh_url=doh_url, doh_in_tunnel=doh_tunnel)
@@ -5638,16 +5657,34 @@ async def client_save(request: Request):
                 return go("/clients")
         else:
             c = xray.ensure_client({"email": "", "sub_token": secrets.token_urlsafe(18)})
+        prev_gids = list(xray.client_group_ids(c)) if original else []
         err = _client_form(form, store, c)
         if err:
             flash(request, err, "error", focus=_guess_form_focus(err) or "email")
             return go(f"/clients/{original}/edit" if original else "/clients/new")
         if not original:
             store["clients"].append(c)
+        new_gids = list(xray.client_group_ids(c))
+        zvire_ib_changed = False
+        if sorted(prev_gids) != sorted(new_gids):
+            try:
+                zvire_cdn_mod.reconcile_client_bs(store, c)
+                zvire_ib_changed = zvire_cdn_mod.zvire_inbound_membership_changed(
+                    store, prev_gids, new_gids,
+                )
+            except Exception:
+                pass
+            try:
+                sub_cache.bump_structure(DATA)
+            except Exception:
+                pass
         xray.ensure_wg_peer(store, c)
     # Apply + node push in background — don't block the browser on xray/API
     result = _apply_xray_bg(
-        clients_only=True, push_clients=True, push_reason="client-save", name="client-save",
+        clients_only=not zvire_ib_changed,
+        push_clients=True,
+        push_reason="client-save",
+        name="client-save",
     )
     act = "создан" if not original else "обновлён"
     bits = []
@@ -5731,9 +5768,11 @@ async def clients_bulk(request: Request):
                 or action == "set_group"
             )
             n = 0
+            zvire_ib_any = False
             for c in store["clients"]:
                 if c["email"] not in selected:
                     continue
+                prev_c_gids = list(xray.client_group_ids(c))
                 if exclude_prev:
                     xray.set_client_group_ids(c, [gid])
                 else:
@@ -5741,10 +5780,25 @@ async def clients_bulk(request: Request):
                     if gid not in cur:
                         cur.append(gid)
                     xray.set_client_group_ids(c, cur)
+                new_c_gids = list(xray.client_group_ids(c))
+                if sorted(prev_c_gids) != sorted(new_c_gids):
+                    try:
+                        zvire_cdn_mod.reconcile_client_bs(store, c)
+                        if zvire_cdn_mod.zvire_inbound_membership_changed(
+                            store, prev_c_gids, new_c_gids,
+                        ):
+                            zvire_ib_any = True
+                    except Exception:
+                        pass
                 n += 1
             gname = (xray.get_group(store, gid) or {}).get("name") or gid
             mode = "только" if exclude_prev else "добавлена"
             msg = f"группа «{gname}» ({mode}): {n}"
+            if n:
+                try:
+                    sub_cache.bump_structure(DATA)
+                except Exception:
+                    pass
         elif action in ("enable", "disable", "delete", "reset") and selected:
             for c in list(store["clients"]):
                 if c["email"] not in selected:
@@ -5762,7 +5816,7 @@ async def clients_bulk(request: Request):
             flash(request, "Ничего не выбрано", "error")
             return go("/clients")
     result = _apply_xray_bg(
-        clients_only=True, push_clients=True, push_reason="clients-bulk", name="clients-bulk",
+        clients_only=not locals().get("zvire_ib_any", False), push_clients=True, push_reason="clients-bulk", name="clients-bulk",
     )
     _tg_change(f"👤 Клиенты (bulk): {tgbot.escape(msg)}")
     flash(request, *_ok_msg(msg, result))
@@ -5771,7 +5825,61 @@ async def clients_bulk(request: Request):
 
 # ================================================================ client groups
 
+
+def _is_zvire_bs_group_entry(store: dict, group: dict | None) -> bool:
+    if not isinstance(group, dict):
+        return False
+    if group.get("zvire_bs_group"):
+        return True
+    if str(group.get("name") or "").strip() == "БС":
+        return True
+    z = (store.get("settings") or {}).get("zvire_cdn") or {}
+    return str(z.get("bs_group_id") or "") == str(group.get("id") or "")
+
+
+def _sync_zvire_from_bs_group(store: dict, group: dict) -> None:
+  try:
+      import zvire_cdn as zvire_cdn_mod
+  except Exception:
+      return
+  z = zvire_cdn_mod.ensure_settings(store)
+  prof = [str(x) for x in (group.get("zvire_bs_profiles") or []) if str(x)]
+  z["bs_group_id"] = str(group.get("id") or "")
+  z["bs_profiles"] = list(prof)
+  z["bs_profile_main"] = "main" in prof
+  z["bs_profile_auto"] = "auto" in prof
+  z["bs_profile_cdn"] = "cdn" in prof
+  z["bs_exclusive_sub"] = True
+
 def _group_form(form, store: dict, group: dict) -> str | None:
+    if (
+        form.get("zvire_bs_save") == "1"
+        or form.get("zvire_bs_group") == "1"
+        or _is_zvire_bs_group_entry(store, group)
+    ):
+        group["zvire_bs_group"] = True
+        group["name"] = "БС"
+        group["comment"] = str(form.get("comment") or group.get("comment") or "Zvire: Все операторы").strip()
+        group["sub_json_auto"] = False
+        group["core_mode"] = "all"
+        group["cores"] = []
+        group["inbounds"] = []
+        group["ib_mode"] = "all"
+        group["select_mode"] = "all"
+        group["allowed_tags"] = []
+        group["outbound"] = ""
+        prof: list[str] = []
+        if form.get("zvire_bs_main") == "1":
+            prof.append("main")
+        if form.get("zvire_bs_auto") == "1":
+            prof.append("auto")
+        if form.get("zvire_bs_cdn") == "1":
+            prof.append("cdn")
+        if not prof:
+            return "Отметьте хотя бы один профиль в группе БС"
+        group["zvire_bs_profiles"] = prof
+        _sync_zvire_from_bs_group(store, group)
+        return None
     name = str(form.get("name") or "").strip()
     if not name:
         return "Укажите название группы"
@@ -5861,11 +5969,14 @@ def groups_new(request: Request):
         return redir
     store = _load_store()
     g = xray.new_group()
+    zv = (store.get("settings") or {}).get("zvire_cdn") or {}
     return page(
         request, "group_edit.html", active="groups", g=g, is_new=True, store=store,
         tags=xray.selectable_outbound_tags(store),
         cores=cores_mod.ensure_cores(store),
         clients_count=0,
+        zvire_bs_group=False,
+        operators_title=str(zv.get("operators_title") or "Все операторы"),
     )
 
 
@@ -5878,12 +5989,18 @@ def groups_edit(gid: str, request: Request):
     if not g:
         flash(request, "Группа не найдена", "error")
         return go("/groups")
-    n = sum(1 for c in store.get("clients") or [] if str(c.get("group_id") or "") == gid)
+    n = sum(
+        1 for c in store.get("clients") or []
+        if gid in xray.client_group_ids(c)
+    )
+    zv = (store.get("settings") or {}).get("zvire_cdn") or {}
     return page(
         request, "group_edit.html", active="groups", g=g, is_new=False, store=store,
         tags=xray.selectable_outbound_tags(store),
         cores=cores_mod.ensure_cores(store),
         clients_count=n,
+        zvire_bs_group=_is_zvire_bs_group_entry(store, g),
+        operators_title=str(zv.get("operators_title") or "Все операторы"),
     )
 
 
@@ -5907,6 +6024,11 @@ async def groups_save(request: Request):
         if err:
             flash(request, err, "error")
             return go(f"/groups/{g['id']}/edit" if gid else "/groups/new")
+        if _is_zvire_bs_group_entry(store, g):
+            try:
+                sub_cache.bump_structure(DATA)
+            except Exception:
+                pass
     result = _apply_xray_bg(
         clients_only=True, push_clients=True, push_reason="group", name="group-save",
     )
@@ -11573,6 +11695,119 @@ def yacloud_start(request: Request):
     else:
         flash(request, res.get("error") or "Не удалось запустить", "error")
     return go("/yacloud")
+
+
+
+
+@app.get("/zvire-cdn", response_class=HTMLResponse)
+def zvire_cdn_page(request: Request):
+    if redir := _require(request):
+        return redir
+    store = _load_store()
+    is_master = nodes_mod.is_master(store)
+    z = zvire_cdn_mod.ensure_settings(store) if is_master else zvire_cdn_mod.default_settings()
+    if is_master:
+        zvire_cdn_mod.sync_from_inbound(store)
+        z = zvire_cdn_mod.ensure_settings(store)
+    tag = str(z.get("inbound_tag") or "cdn-xhttp-zvire")
+    ib = next((x for x in (store.get("inbounds") or []) if x.get("tag") == tag), None)
+    clients_n = sum(
+        1 for c in (store.get("clients") or [])
+        if tag in (c.get("inbounds") or [])
+    )
+    return page(
+        request,
+        "zvire_cdn.html",
+        active="zvire_cdn",
+        z=zvire_cdn_mod.public_view(z),
+        inbound=ib,
+        inbound_clients=clients_n,
+        is_master=is_master,
+    )
+
+
+@app.post("/zvire-cdn/save")
+async def zvire_cdn_save(request: Request):
+    if redir := _require(request):
+        return redir
+    if not nodes_mod.is_master(_load_store()):
+        flash(request, "Только master", "error")
+        return go("/zvire-cdn")
+    form = await request.form()
+    try:
+        extra = zvire_cdn_mod.parse_extra(str(form.get("extra_json") or ""))
+    except Exception as exc:
+        flash(request, f"extra JSON: {exc}", "error")
+        return go("/zvire-cdn")
+    with mutate(history_section="zvire_cdn", history_note="save") as store:
+        z = zvire_cdn_mod.ensure_settings(store)
+        z["enabled"] = form.get("enabled") == "1"
+        z["sub_use_origin"] = form.get("sub_use_origin") == "1"
+        z["hide_unhealthy_sub"] = form.get("hide_unhealthy_sub") == "1"
+        z["origin_domain"] = str(form.get("origin_domain") or "").strip().lower()
+        z["cdn_domain"] = str(form.get("cdn_domain") or "").strip().lower()
+        z["inbound_tag"] = str(form.get("inbound_tag") or "cdn-xhttp-zvire").strip()
+        z["inbound_remark"] = str(form.get("inbound_remark") or "").strip()
+        z["path"] = str(form.get("path") or "/video/download").strip()
+        z["fingerprint"] = str(form.get("fingerprint") or "firefox").strip()
+        z["alpn"] = str(form.get("alpn") or "h2").strip()
+        z["external_proxies_text"] = str(form.get("external_proxies_text") or "")
+        z["happ_sub_format"] = str(form.get("happ_sub_format") or "json").strip().lower()
+        z["operators_title"] = str(form.get("operators_title") or "Все операторы").strip()
+        z["bs_group_prefix"] = str(form.get("bs_group_prefix") or "БС").strip()
+        z["operators_simple_names"] = form.get("operators_simple_names") == "1"
+        z["operators_use_bs_prefix"] = form.get("operators_use_bs_prefix") == "1"
+        z["operators_enabled"] = form.get("operators_enabled") == "1"
+        z["operators_hide_standalone_cdn"] = form.get("operators_hide_standalone_cdn") == "1"
+        z["operators_hide_global_auto"] = form.get("operators_hide_global_auto") == "1"
+        z["cdn_chain_exit"] = form.get("cdn_chain_exit") == "1"
+        z["cdn_profile_use_chain"] = form.get("cdn_profile_use_chain") == "1"
+        z["operators_require_bs_group"] = form.get("operators_require_bs_group") == "1"
+        z["bs_profile_main"] = form.get("bs_profile_main") == "1"
+        z["bs_profile_auto"] = form.get("bs_profile_auto") == "1"
+        z["bs_profile_cdn"] = form.get("bs_profile_cdn") == "1"
+        z["cdn_exit_remarks_text"] = str(form.get("cdn_exit_remarks_text") or "")
+        z["sub_announce"] = str(form.get("sub_announce") or "")
+        z["extra"] = extra
+        try:
+            z["port"] = int(form.get("port") or 9001)
+        except Exception:
+            z["port"] = 9001
+        try:
+            zvire_cdn_mod.apply_runtime(store, DATA)
+            zvire_cdn_mod.run_health_check(z)
+        except Exception as exc:
+            flash(request, f"Применено в store, но runtime: {exc}", "error")
+            return go("/zvire-cdn")
+    flash(request, "Zvire CDN сохранён и применён", "info")
+    return go("/zvire-cdn")
+
+
+@app.post("/zvire-cdn/check")
+def zvire_cdn_check(request: Request):
+    if redir := _require(request):
+        return redir
+    if not nodes_mod.is_master(_load_store()):
+        flash(request, "Только master", "error")
+        return go("/zvire-cdn")
+    with mutate(history_section="zvire_cdn", history_note="check") as store:
+        z = zvire_cdn_mod.ensure_settings(store)
+        zvire_cdn_mod.run_health_check(z)
+    flash(request, f"Origin HTTP {z.get('last_origin_code')} · CDN HTTP {z.get('last_cdn_code')}", "info")
+    return go("/zvire-cdn")
+
+
+@app.post("/zvire-cdn/sync")
+def zvire_cdn_sync(request: Request):
+    if redir := _require(request):
+        return redir
+    if not nodes_mod.is_master(_load_store()):
+        flash(request, "Только master", "error")
+        return go("/zvire-cdn")
+    with mutate(history_section="zvire_cdn", history_note="sync") as store:
+        zvire_cdn_mod.sync_from_inbound(store)
+    flash(request, "Настройки подтянуты из inbound", "info")
+    return go("/zvire-cdn")
 
 
 @app.get("/settings-node", response_class=HTMLResponse)
