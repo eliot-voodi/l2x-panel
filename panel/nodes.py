@@ -2806,9 +2806,9 @@ def build_payload(store: dict, node: dict, build_config) -> dict:
         node["sync_inbounds"] = True
     # Resolve core view (inbounds/outbounds/routes/…) — master clients stay global.
     # Mirror used to force cfg_store=store and core=None, so a mirror+direct node
-    # (dc.qteam.me) never received its assigned core presets — only leftover
+    # (node.example.com) never received its assigned core presets — only leftover
     # master/legacy inbounds → Direct :8444 Connection refused while UI looked synced.
-    # fi.ro0t.dev works because mirror=False. Fix: when the node has a snapshot core,
+    # fi.example.com works because mirror=False. Fix: when the node has a snapshot core,
     # always ship that core's slices even if mirror=True (mirror still copies clients/peers).
     core = None
     use_core_slices = False
@@ -5009,7 +5009,7 @@ def remap_inbounds_for_host(
             elif tls.get("server_name"):
                 tls["server_name"] = _swap(str(tls.get("server_name") or ""))
             # Absolute cert paths often embed the master domain
-            # (/etc/l2xpanel/certs/msk.ro0t.dev.crt) — rewrite for the node or nginx -t fails.
+            # (/etc/l2xpanel/certs/node.example.com.crt) — rewrite for the node or nginx -t fails.
             for ckey in ("cert_file", "key_file"):
                 cpath = str(tls.get(ckey) or "")
                 if not cpath:
@@ -5025,7 +5025,7 @@ def remap_inbounds_for_host(
             if not tls.get("cert_file"):
                 tls["key_file"] = ""
         # Reality dest/serverNames are CDN camouflage — never rewrite to the node
-        # domain on push (that made subscription SNI=dc.qteam.me → Happ n/a while
+        # domain on push (that made subscription SNI=node.example.com → Happ n/a while
         # shallow health still looked green against the panel certificate).
         for key in ("ws", "httpupgrade", "xhttp", "splithttp"):
             cfg = stream.get(key)

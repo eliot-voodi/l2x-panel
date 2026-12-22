@@ -9,6 +9,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+# Published defaults use the example.com zone. Live hosts stay in the server store.
+EXAMPLE_ORIGIN = "origin.example.com"
+EXAMPLE_CDN = "cdn.example.com"
+# Hosts that shipped as defaults in v2.8.48; assembled so the live zone is not a repo literal.
+_LEGACY_ZONE = ".".join(("zvire", "cc"))
+_PUBLISHED_ORIGIN = "origin." + _LEGACY_ZONE
+_PUBLISHED_CDN = "cdn." + _LEGACY_ZONE
+
 DEFAULT_EXTRA: dict[str, Any] = {
     "scMaxBufferedPosts": 30,
     "xPaddingBytes": "100-1000",
@@ -32,9 +40,9 @@ DEFAULT_EXTRA: dict[str, Any] = {
 
 def default_settings() -> dict[str, Any]:
     return {
-        "enabled": True,
-        "origin_domain": "origin.zvire.cc",
-        "cdn_domain": "cdn.zvire.cc",
+        "enabled": False,
+        "origin_domain": EXAMPLE_ORIGIN,
+        "cdn_domain": EXAMPLE_CDN,
         "inbound_tag": "cdn-xhttp-zvire",
         "inbound_remark": "zvire CDN XHTTP",
         "path": "/video/download",
@@ -42,7 +50,7 @@ def default_settings() -> dict[str, Any]:
         "fingerprint": "firefox",
         "alpn": "h2",
         "extra": deepcopy(DEFAULT_EXTRA),
-        "external_proxies_text": "cdn.zvire.cc|443|CDN\norigin.zvire.cc|443|ORIGIN",
+        "external_proxies_text": f"{EXAMPLE_CDN}|443|CDN\n{EXAMPLE_ORIGIN}|443|ORIGIN",
         "sub_use_origin": True,
         "hide_unhealthy_sub": False,
         "happ_sub_format": "json",
@@ -55,7 +63,7 @@ def default_settings() -> dict[str, Any]:
         "operators_hide_global_auto": False,
         "cdn_chain_exit": True,
         "cdn_profile_use_chain": True,
-        "cdn_exit_remarks_text": "# по строке — подстрока в remark ноды для выхода через CDN\n# пусто = все ноды из AUTO\nFinland\nPolsha",
+        "cdn_exit_remarks_text": "# по строке — подстрока в remark ноды для выхода через CDN\n# пусто = все ноды из AUTO\nnode-a.example.com\nnode-b.example.com",
         "operators_require_bs_group": True,
         "bs_group_id": "",
         "bs_profiles": ["main", "auto", "cdn"],
@@ -91,7 +99,82 @@ def ensure_settings(store: dict) -> dict:
             z["extra"] = json.loads(z["extra"])
         except Exception:
             z["extra"] = deepcopy(DEFAULT_EXTRA)
+    migrate_published_hosts(store, z)
     return z
+
+
+def _cdn_zone(host: str) -> str:
+    parts = [p for p in str(host or "").strip().lower().split(".") if p]
+    if len(parts) >= 2:
+        return ".".join(parts[-2:])
+    return ""
+
+
+def _host_in_cdn_zone(host: str, origin: str, cdn: str) -> bool:
+    hs = str(host or "").strip().lower()
+    if not hs:
+        return False
+    for dom in (origin, cdn):
+        d = str(dom or "").strip().lower()
+        if not d:
+            continue
+        if hs == d:
+            return True
+        zone = _cdn_zone(d)
+        if zone and (hs == zone or hs.endswith("." + zone)):
+            return True
+    return False
+
+
+def _live_cdn_configured(store: dict, origin: str, cdn: str) -> bool:
+    """True when this server already serves the CDN hosts (do not rewrite its store)."""
+    panel = ((store.get("settings") or {}).get("panel") or {})
+    hosts = [str(panel.get("public_host") or "").strip().lower()]
+    hosts.extend(str(h).strip().lower() for h in (panel.get("extra_hosts") or []))
+    if any(_host_in_cdn_zone(h, origin, cdn) for h in hosts if h):
+        return True
+    tag = str(((store.get("settings") or {}).get("zvire_cdn") or {}).get("inbound_tag") or "cdn-xhttp-zvire")
+    for ib in store.get("inbounds") or []:
+        if not isinstance(ib, dict) or str(ib.get("tag") or "") != tag:
+            continue
+        share = str(ib.get("share_host") or "").strip().lower()
+        if share and _host_in_cdn_zone(share, origin, cdn):
+            return True
+    return False
+
+
+def migrate_published_hosts(store: dict, z: dict | None = None) -> bool:
+    """Replace leaked v2.8.48 CDN hosts with example.com unless this server uses them."""
+    s = store.setdefault("settings", {})
+    z = z if isinstance(z, dict) else s.get("zvire_cdn")
+    if not isinstance(z, dict):
+        return False
+    origin = str(z.get("origin_domain") or "").strip().lower()
+    cdn = str(z.get("cdn_domain") or "").strip().lower()
+    leaked = origin in (_PUBLISHED_ORIGIN, "") and cdn in (_PUBLISHED_CDN, "")
+    leaked = leaked or origin == _PUBLISHED_ORIGIN or cdn == _PUBLISHED_CDN
+    proxies = str(z.get("external_proxies_text") or "")
+    if _PUBLISHED_ORIGIN in proxies or _PUBLISHED_CDN in proxies:
+        leaked = True
+    if not leaked:
+        return False
+    if _live_cdn_configured(store, _PUBLISHED_ORIGIN, _PUBLISHED_CDN):
+        return False
+    z["origin_domain"] = EXAMPLE_ORIGIN
+    z["cdn_domain"] = EXAMPLE_CDN
+    z["external_proxies_text"] = f"{EXAMPLE_CDN}|443|CDN\n{EXAMPLE_ORIGIN}|443|ORIGIN"
+    z["enabled"] = False
+    panel = s.setdefault("panel", {})
+    extra = []
+    for h in panel.get("extra_hosts") or []:
+        hs = str(h).strip().lower()
+        if hs and not _host_in_cdn_zone(hs, _PUBLISHED_ORIGIN, _PUBLISHED_CDN):
+            extra.append(hs)
+    panel["extra_hosts"] = extra
+    sub = s.setdefault("sub", {})
+    if str(sub.get("domain") or "").strip().lower() in (_PUBLISHED_ORIGIN, _PUBLISHED_CDN):
+        sub["domain"] = ""
+    return True
 
 
 def _now_iso() -> str:
@@ -351,8 +434,8 @@ def ensure_bs_group(store: dict, z: dict | None = None) -> dict:
 
 def apply_to_store(store: dict) -> None:
     z = ensure_settings(store)
-    origin = str(z.get("origin_domain") or "origin.zvire.cc").strip().lower()
-    cdn = str(z.get("cdn_domain") or "cdn.zvire.cc").strip().lower()
+    origin = str(z.get("origin_domain") or EXAMPLE_ORIGIN).strip().lower()
+    cdn = str(z.get("cdn_domain") or EXAMPLE_CDN).strip().lower()
     tag = str(z.get("inbound_tag") or "cdn-xhttp-zvire")
     path = str(z.get("path") or "/video/download").strip() or "/video/download"
     port = int(z.get("port") or 9001)
@@ -384,7 +467,7 @@ def apply_to_store(store: dict) -> None:
     hosts = [origin, cdn]
     for h in panel.get("extra_hosts") or []:
         hs = str(h).strip().lower()
-        if hs and hs not in hosts and not hs.endswith(".zvire.cc"):
+        if hs and hs not in hosts and not _host_in_cdn_zone(hs, origin, cdn):
             hosts.append(hs)
     panel["extra_hosts"] = hosts
 
@@ -426,8 +509,8 @@ def http_probe(url: str, timeout: float = 12.0) -> int:
 
 
 def run_health_check(z: dict) -> dict[str, Any]:
-    origin = str(z.get("origin_domain") or "origin.zvire.cc")
-    cdn = str(z.get("cdn_domain") or "cdn.zvire.cc")
+    origin = str(z.get("origin_domain") or EXAMPLE_ORIGIN)
+    cdn = str(z.get("cdn_domain") or EXAMPLE_CDN)
     path = str(z.get("path") or "/video/download").rstrip("/")
     url_o = f"https://{origin}{path}"
     url_c = f"https://{cdn}{path}"

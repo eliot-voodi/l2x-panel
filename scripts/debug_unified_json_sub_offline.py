@@ -22,18 +22,18 @@ def ok(msg: str) -> None:
 
 def main() -> None:
     eps = [
-        {"protocol": "vless", "address": "msk.ro0t.dev", "port": 8443, "net": "raw", "security": "reality",
-         "uuid": "u1", "flow": "xtls-rprx-vision", "sni": "static.ascl.dev", "pbk": "pbk", "sid": "sid",
+        {"protocol": "vless", "address": "node.example.com", "port": 8443, "net": "raw", "security": "reality",
+         "uuid": "u1", "flow": "xtls-rprx-vision", "sni": "cdn.example.com", "pbk": "pbk", "sid": "sid",
          "fp": "firefox", "spx": "/", "remark": "rv1"},
-        {"protocol": "hysteria", "address": "msk.ro0t.dev", "port": 443, "net": "hysteria", "security": "tls",
-         "password": "pwd", "sni": "msk.ro0t.dev", "fp": "firefox", "brutal_up": "100mbps",
+        {"protocol": "hysteria", "address": "node.example.com", "port": 443, "net": "hysteria", "security": "tls",
+         "password": "pwd", "sni": "node.example.com", "fp": "firefox", "brutal_up": "100mbps",
          "brutal_down": "300mbps", "remark": "hy2"},
-        {"protocol": "vless", "address": "msk.ro0t.dev", "port": 443, "net": "xhttp", "security": "tls",
-         "uuid": "u1", "path": "/download", "host": "msk.ro0t.dev", "mode": "packet-up", "sni": "msk.ro0t.dev",
+        {"protocol": "vless", "address": "node.example.com", "port": 443, "net": "xhttp", "security": "tls",
+         "uuid": "u1", "path": "/download", "host": "node.example.com", "mode": "packet-up", "sni": "node.example.com",
          "fp": "firefox", "remark": "xh"},
         # duplicate transport (different remark) — must dedupe
-        {"protocol": "vless", "address": "msk.ro0t.dev", "port": 443, "net": "xhttp", "security": "tls",
-         "uuid": "u2", "path": "/download", "host": "msk.ro0t.dev", "mode": "packet-up", "sni": "msk.ro0t.dev",
+        {"protocol": "vless", "address": "node.example.com", "port": 443, "net": "xhttp", "security": "tls",
+         "uuid": "u2", "path": "/download", "host": "node.example.com", "mode": "packet-up", "sni": "node.example.com",
          "fp": "firefox", "remark": "xh-dup"},
     ]
     cfg = P.xray_unified_client_config(eps, remarks="Test")

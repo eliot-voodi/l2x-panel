@@ -440,6 +440,9 @@ def _normalize_store(data: dict) -> bool:
     # Old limit_hwid=0 (=∞) → inherit settings default so Настройки→Подписки applies
     if hwid.migrate_legacy_zero_to_inherit(data):
         dirty = True
+    # CDN hosts published earlier must not stay on a server that does not serve them
+    if zvire_cdn_mod.migrate_published_hosts(data):
+        dirty = True
     # Drop legacy block-quic (UDP/443) so Discord/TG/TT work; Mux reject→allow
     if xray.strip_block_quic_routes(data):
         dirty = True

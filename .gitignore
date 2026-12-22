@@ -25,3 +25,6 @@ Thumbs.db
 # local cross-compiled tunnel binaries (uploaded to GitHub Releases)
 /dist/
 /tunnel/dist/
+
+# operational diagnostics — never publish hosts, IPs, or credentials
+/tools/logs/

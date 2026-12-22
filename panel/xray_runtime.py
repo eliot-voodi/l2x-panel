@@ -3082,7 +3082,7 @@ def _nodes_for_core_id(store: dict, cid: str) -> list[dict]:
 
 
 def _score_node_for_inbound(node: dict, store: dict, ib: dict) -> int:
-    """Prefer Direct node whose name/domain matches core/inbound (Amsterdam → am.ro0t.dev)."""
+    """Prefer Direct node whose name/domain matches core/inbound (Amsterdam → am.example.com)."""
     score = 0
     if _subscription_should_dial_node(node):
         score += 3
@@ -3126,7 +3126,7 @@ def _node_for_inbound_core(store: dict, ib: dict) -> dict | None:
     """Node that owns this inbound via ``core_id`` (Direct / standalone node cores).
 
     When several nodes share one core, pick the best name/domain match
-    (avoids Amsterdam profile dialing ``buh.ro0t.dev``).
+    (avoids Amsterdam profile dialing ``node-b.example.com``).
     """
     cid = _core_id_for_inbound(store, ib)
     nodes = _nodes_for_core_id(store, cid)

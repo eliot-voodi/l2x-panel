@@ -8,7 +8,7 @@ import time
 
 import paramiko
 
-HOST = sys.argv[1] if len(sys.argv) > 1 else "92.246.138.163"
+HOST = sys.argv[1] if len(sys.argv) > 1 else "203.0.113.10"
 USER = sys.argv[2] if len(sys.argv) > 2 else "root"
 PASSWORD = sys.argv[3] if len(sys.argv) > 3 else ""
 MASTER_UDP = sys.argv[4] if len(sys.argv) > 4 else "127.0.0.1:4443"  # lab: local portal

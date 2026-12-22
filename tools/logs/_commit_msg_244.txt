@@ -1,3 +1,0 @@
-v2.4.4: Dashboard — system charts above connection pies
-
-CPU/RAM, traffic and outbounds now sit above OS/Apps/Cities pies.

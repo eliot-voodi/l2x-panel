@@ -685,8 +685,8 @@ def check_preset_health(store: dict, core: dict) -> dict[str, Any]:
             port = int(getattr(P, "FRONT_PORT", 443) or 443)
         for host in hosts:
             # SNI must match the cert/vhost on *this* host.
-            # Bug: falling back to master ``pub`` (e.g. deploy.ro0t.dev) while probing a
-            # node (cz.brathe.cc:443) → TLSV1_UNRECOGNIZED_NAME even when the node is fine.
+            # Bug: falling back to master ``pub`` (e.g. panel.example.com) while probing a
+            # node (node.example.com:443) → TLSV1_UNRECOGNIZED_NAME even when the node is fine.
             if key.startswith("reality"):
                 # Reality handshake uses the mimic SNI (CDN), not the node hostname.
                 use_sni = str(fields.get("sni") or "").strip() or host
