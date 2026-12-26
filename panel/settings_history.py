@@ -32,13 +32,21 @@ TRACKED_KEYS = (
     "ip_bans",
     "reverse",
     "cores",
+    "groups",
+    "nodes",
 )
 
 _VOLATILE_CLIENT = {
     "traffic", "last_online", "ips", "tg_notify_expire_on", "tg_notify_low_gb",
 }
 _VOLATILE_INBOUND = {"traffic"}
-_VOLATILE_NODE = {"last_seen", "last_update", "online", "version", "error", "health"}
+_VOLATILE_NODE = {
+    "last_seen", "last_update", "online", "version", "error", "health",
+    "fail_streak", "last_probe", "last_probe_error", "panel_version",
+    "xray_version", "xray_active", "xray_latest", "xray_available",
+    "xray_checked_at", "last_warning", "last_ok", "last_sync", "last_error",
+    "last_pull", "tunnel_transport", "rv_conns", "update_queue_status",
+}
 # Probe/status flutter must not look like a config mutate (would bump /sub body cache).
 _VOLATILE_OUTBOUND = {
     "last_test", "probe_history", "tg_high_loss", "pia_reconnected_at",
@@ -66,6 +74,9 @@ _KIND_LABEL = {
     "dns": "DNS",
     "xray_settings": "Xray",
     "reverse": "Reverse",
+    "group": "Группа",
+    "node": "Нода",
+    "cores": "Ядро",
     "other": "Прочее",
 }
 
@@ -219,6 +230,10 @@ def _strip_outbound(o: dict) -> dict:
     return {k: deepcopy(v) for k, v in o.items() if k not in _VOLATILE_OUTBOUND}
 
 
+def _strip_node(n: dict) -> dict:
+    return {k: deepcopy(v) for k, v in n.items() if k not in _VOLATILE_NODE}
+
+
 def _strip_settings(s: dict) -> dict:
     s = deepcopy(s or {})
     nodes = s.get("nodes")
@@ -250,6 +265,8 @@ def canonical_state(store: dict | None) -> dict:
             out[key] = [_strip_outbound(o) for o in val if isinstance(o, dict)]
         elif key == "settings" and isinstance(val, dict):
             out[key] = _strip_settings(val)
+        elif key == "nodes" and isinstance(val, list):
+            out[key] = [_strip_node(n) for n in val if isinstance(n, dict)]
         else:
             out[key] = deepcopy(val)
     return out
@@ -325,6 +342,8 @@ def _entity_title(kind: str, item: dict, key: str) -> str:
         return f"{label} «{item.get('domain') or item.get('name') or key}»"
     if kind == "ban":
         return f"{label} «{item.get('ip') or key}»"
+    if kind in ("group", "node"):
+        return f"{label} «{item.get('name') or key}»"
     if kind == "route":
         return f"{label} #{key.lstrip('#')}"
     return f"{label} «{key}»"
@@ -449,6 +468,15 @@ def describe_changes(before: dict | None, after: dict | None) -> list[dict]:
     events += _diff_entities(
         before.get("ip_bans") or [], after.get("ip_bans") or [],
         kind="ban", id_keys=("ip",),
+    )
+    events += _diff_entities(
+        before.get("groups") or [], after.get("groups") or [],
+        kind="group", id_keys=("id", "name"),
+    )
+    events += _diff_entities(
+        before.get("nodes") or [], after.get("nodes") or [],
+        kind="node", id_keys=("id", "name"),
+        skip_fields={"token"},
     )
     events += _diff_entities(
         [{"_i": str(i), **(r if isinstance(r, dict) else {"value": r})}

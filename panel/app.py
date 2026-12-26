@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextvars
+import copy
 import hashlib
 import json
 import os
@@ -89,6 +90,8 @@ STORE_BAK = DATA / "store.bak"
 CREDS_FILE = DATA / "initial_credentials.txt"
 STORE_LOCK = threading.RLock()
 STARTED_AT = time.time()
+# Keys mutate() must persist even when settings-history canonical_state is unchanged.
+RUNTIME_STATE_KEYS = ("panel_update_state", "xray_update_state", "geo_update_state")
 # Fail-closed when store.json is corrupt and .bak cannot be recovered.
 STORE_OK = True
 STORE_ERR = ""
@@ -622,6 +625,11 @@ def mutate(*, history_section: str = "", history_note: str = "", edit_core_id: s
         if not STORE_OK:
             raise RuntimeError(f"store read-only: {STORE_ERR or 'corrupt'}")
         before_state = shist.canonical_state(store)
+        before_runtime = {k: copy.deepcopy(store.get(k)) for k in RUNTIME_STATE_KEYS}
+        before_ips = {
+            str(c.get("email") or ""): copy.deepcopy(c.get("ips"))
+            for c in (store.get("clients") or []) if isinstance(c, dict)
+        }
         cid = (edit_core_id if edit_core_id is not None else _EDIT_CORE_CV.get()) or ""
         cid = str(cid).strip()
         core = None
@@ -653,7 +661,14 @@ def mutate(*, history_section: str = "", history_note: str = "", edit_core_id: s
                 core["inherit_master"] = False
                 core["updated_at"] = cores_mod.now_iso()
         after_state = shist.canonical_state(store)
-        if after_state != before_state:
+        after_runtime = {k: store.get(k) for k in RUNTIME_STATE_KEYS}
+        after_ips = {
+            str(c.get("email") or ""): c.get("ips")
+            for c in (store.get("clients") or []) if isinstance(c, dict)
+        }
+        history_changed = after_state != before_state
+        runtime_changed = after_runtime != before_runtime or after_ips != before_ips
+        if history_changed:
             meta = tgbot.get_actor_meta()
             note = history_note
             if core is not None:
@@ -664,6 +679,9 @@ def mutate(*, history_section: str = "", history_note: str = "", edit_core_id: s
                 section=history_section or ("cores" if core is not None else ""),
                 note=note,
             )
+            _save_store(store, kind="mutate")
+        elif runtime_changed:
+            # Update-check / dismiss / geo state is outside settings history, but must hit disk.
             _save_store(store, kind="mutate")
         else:
             # No-op mutate (e.g. agent/pull 400 on Direct nodes) — do NOT rewrite
@@ -1107,10 +1125,10 @@ class LoadShedMiddleware:
 
 
 class BasePathMiddleware:
-    """Serve the panel under a secret prefix; public sub/API paths stay reachable."""
+    """Serve the panel under a secret prefix; public sub paths stay reachable."""
 
-    # /panel/api/ is public path (no secret base_path) but always requires API token.
-    PUBLIC = ("/sub/", "/api/sub/", "/panel/api/", "/health", "/static/")
+    # REST API lives under the secret base_path. Root /panel/api/ is closed.
+    PUBLIC = ("/sub/", "/api/sub/", "/health", "/static/")
 
     def __init__(self, inner):
         self.inner = inner
@@ -3034,8 +3052,50 @@ def check_xray_update(force: bool = False) -> dict:
     return result
 
 
+def _live_update_state(st: dict | None, current: str) -> dict:
+    """Recompute available from the running version, not a stale cached current."""
+    out = dict(st or {})
+    cur = str(current or "").lstrip("vV")
+    latest = str(out.get("latest") or "")
+    out["current"] = cur
+    out["available"] = bool(latest) and ops.version_tuple(latest) > ops.version_tuple(cur or "0")
+    return out
+
+
+def live_panel_update_state() -> dict:
+    return _live_update_state(_load_store().get("panel_update_state"), panel_version())
+
+
+def live_xray_update_state() -> dict:
+    current = ""
+    try:
+        current = str(xray.xray_status().get("version") or "")
+    except Exception:
+        current = ""
+    return _live_update_state(_load_store().get("xray_update_state"), current)
+
+
+def sync_update_versions() -> None:
+    """After dual-slot cutover the cached current can lag behind VERSION / xray binary."""
+    panel_cur = panel_version()
+    try:
+        xray_cur = str(xray.xray_status().get("version") or "")
+    except Exception:
+        xray_cur = ""
+    with mutate() as store:
+        pst = store.setdefault("panel_update_state", {})
+        live_p = _live_update_state(pst, panel_cur)
+        pst["current"] = live_p["current"]
+        pst["available"] = live_p["available"]
+        xst = store.setdefault("xray_update_state", {})
+        live_x = _live_update_state(xst, xray_cur)
+        if xray_cur:
+            xst["current"] = live_x["current"]
+            xst["available"] = live_x["available"]
+
+
 def xray_update_banner() -> dict | None:
-    st = _load_store().get("xray_update_state") or {}
+    st = live_xray_update_state()
     if not st.get("available") or st.get("dismissed") == st.get("latest"):
         return None
     return st
@@ -3185,7 +3245,7 @@ def check_panel_update(force: bool = False) -> dict:
 
 
 def panel_update_banner() -> dict | None:
-    st = _load_store().get("panel_update_state") or {}
+    st = live_panel_update_state()
     if not st.get("available") or st.get("dismissed") == st.get("latest"):
         return None
     return st
@@ -3440,6 +3500,14 @@ def _startup():
     _ensure_base_path()
     _ensure_agent_sticky()
     _refresh_settings_cache()
+    try:
+        ops.ensure_xray_backup()
+    except Exception:
+        pass
+    try:
+        sync_update_versions()
+    except Exception:
+        pass
     if SLIM_NODE:
         print(f"[l2x] slim node boot v{panel_version()}", flush=True)
         try:
@@ -7557,7 +7625,7 @@ def xray_page(request: Request):
     ctx: dict[str, Any] = {}
     if tab == "core":
         ctx["releases"] = ops.xray_releases()
-        ctx["upd"] = store.get("xray_update_state") or {}
+        ctx["upd"] = live_xray_update_state()
         ctx["upd_cfg"] = store["settings"].get("xray_update") or {}
         ctx["xray_bak"] = ops.xray_backup_info()
     if tab == "template":
@@ -8649,6 +8717,8 @@ def settings_page(request: Request):
         ctx["certs"] = ops.list_certs()
     if tab == "system":
         ctx["bbr"] = ops.bbr_status()
+        store = dict(store)
+        store["panel_update_state"] = live_panel_update_state()
         ctx["store"] = store
         ctx["panel_releases"] = ops.panel_releases(20)
         try:

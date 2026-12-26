@@ -6,13 +6,13 @@
 <div class="card">
   <h3>Аутентификация</h3>
   <div class="small">Обязателен заголовок <code>Authorization: Bearer l2x_…</code> или <code>X-API-Key: l2x_…</code> (сессия панели <b>не</b> принимается). Без токена — <code>401</code>.</div>
-  <div class="small mt">База: <code>https://{{ public_host }}/panel/api/</code> (без секретного пути панели).</div>
+  <div class="small mt">База: <code>https://{{ public_host }}{{ bp }}/panel/api/</code> (секретный путь панели обязателен).</div>
   <div class="small mt">Ответ: <code>{"success": true, "msg": "", "obj": …}</code>; ошибка — <code>{"success": false, "msg": "…"}</code> с кодом 4xx.</div>
-<pre class="mt">curl -s -H "Authorization: Bearer $TOKEN" https://{{ public_host }}/panel/api/clients/list
+<pre class="mt">curl -s -H "Authorization: Bearer $TOKEN" https://{{ public_host }}{{ bp }}/panel/api/clients/list
 
 curl -s -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
   -d '{"email":"alice","limit_gb":50,"expire_at":"2026-12-31","group_ids":["g_xxx"]}' \
-  https://{{ public_host }}/panel/api/clients/add</pre>
+  https://{{ public_host }}{{ bp }}/panel/api/clients/add</pre>
 </div>
 <div class="card" style="padding:0">
   <table>
@@ -46,7 +46,7 @@ curl -s -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/
       ('GET', 'xray/config', 'Итоговый config.json'),
       ('GET', 'backup', 'Скачать zip-бэкап'),
     ] %}
-      <tr><td><span class="badge {% if m_ == 'GET' %}accent{% else %}warn{% endif %}">{{ m_ }}</span></td><td class="mono">/panel/api/{{ path }}</td><td class="small">{{ desc }}</td></tr>
+      <tr><td><span class="badge {% if m_ == 'GET' %}accent{% else %}warn{% endif %}">{{ m_ }}</span></td><td class="mono">{{ bp }}/panel/api/{{ path }}</td><td class="small">{{ desc }}</td></tr>
     {% endfor %}
     </tbody>
   </table>

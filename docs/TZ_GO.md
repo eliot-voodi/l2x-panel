@@ -63,7 +63,7 @@
 Admin ──HTTPS──► nginx ──► l2xpanel (:8090)
                               ├─ UI
                               ├─ /agent/* (Bearer)
-                              ├─ /panel/api/*
+                              ├─ /<base_path>/panel/api/*
                               └─ /sub/*, /health
 ```
 
@@ -120,7 +120,7 @@ web/ui/            # templates + static (embed.FS)
 ### 5.1. Auth и безопасность
 
 - Логин/пароль, cookie session, опциональный TOTP.
-- Секретный `base_path` панели; публичные только `/health`, `/sub/`, `/panel/api/`, ACME.
+- Секретный `base_path` панели; публичные только `/health`, `/sub/`, ACME. REST API — под `base_path`.
 - Rate-limit неудачных логинов.
 - Шифрование секретов outbound at rest.
 - API tokens; agent Bearer token (constant-time compare).

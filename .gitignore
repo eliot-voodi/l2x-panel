@@ -28,3 +28,5 @@ Thumbs.db
 
 # operational diagnostics — never publish hosts, IPs, or credentials
 /tools/logs/
+/tools/loadtest_online.py
+/scripts/debug_*.py

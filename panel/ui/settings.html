@@ -387,7 +387,7 @@
 {% elif tab == 'api' %}
 <div class="card">
   <div class="card-head"><h3>API-токены</h3><a class="btn ghost sm" href="{{ bp }}/api-docs">Документация API</a></div>
-  <div class="hint">Базовый URL: <code>https://{{ public_host }}/panel/api/…</code> (без секретного пути). Запросы <b>только</b> с <code>Authorization: Bearer …</code> или <code>X-API-Key</code> — без токена ответ 401. Старые токены без scopes = полный доступ; новые по умолчанию read+clients.</div>
+  <div class="hint">Базовый URL: <code>https://{{ public_host }}{{ bp }}/panel/api/…</code> (вместе с секретным путём панели). Запросы <b>только</b> с <code>Authorization: Bearer …</code> или <code>X-API-Key</code> — без токена ответ 401. Старые токены без scopes = полный доступ; новые по умолчанию read+clients.</div>
   {% if new_token %}
   <div class="card" style="background:var(--ok-soft);border-color:var(--ok)">
     <b>Новый токен — сохраните сейчас, больше он не будет показан:</b>

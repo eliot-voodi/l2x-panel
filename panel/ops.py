@@ -875,6 +875,24 @@ def _xray_bin_version(path: Path) -> str:
     return ""
 
 
+def ensure_xray_backup() -> dict:
+    """Keep a local xray.bak of the running binary so rollback works before the first panel update."""
+    backup = XRAY_BIN.with_suffix(".bak")
+    meta = XRAY_BIN.with_suffix(".bak.version")
+    if backup.is_file():
+        return xray_backup_info()
+    if not XRAY_BIN.is_file():
+        return {"ok": False, "exists": False, "version": "", "path": str(backup)}
+    try:
+        shutil.copy2(XRAY_BIN, backup)
+        os.chmod(backup, 0o755)
+        ver = _xray_bin_version(XRAY_BIN)
+        meta.write_text(ver or "", encoding="utf-8")
+    except OSError as exc:
+        return {"ok": False, "exists": False, "version": "", "path": str(backup), "error": str(exc)}
+    return xray_backup_info()
+
+
 def xray_backup_info() -> dict:
     """Info about the previous binary saved as xray.bak during the last install."""
     backup = XRAY_BIN.with_suffix(".bak")

@@ -31,10 +31,12 @@
 ### Базовый URL
 
 ```
-http://<host>/panel/api/
+http://<host>/<base_path>/panel/api/
 ```
 
-`<host>` — адрес панели (IP или домен). Путь `/panel/api/` **не зависит** от секретного пути панели (Settings → Panel → base path): API, подписки и `/health` всегда доступны по корню.
+`<host>` — адрес панели (IP или домен). `<base_path>` — секретный путь из Settings → Panel. API доступен только вместе с этим путём. Подписки (`/sub/`) и `/health` остаются на корне. Запрос `/panel/api/` без секретного пути закрыт.
+
+В примерах ниже `HOST` уже содержит секретный путь, например `http://203.0.113.10/panelpath`.
 
 ### Аутентификация
 
@@ -44,7 +46,9 @@ API принимает любой из способов:
 |---|---|
 | Bearer-токен | `Authorization: Bearer l2x_xxxxxxxx` |
 | Заголовок API-ключа | `X-API-Key: l2x_xxxxxxxx` |
-| Сессия панели | cookie `session` после входа в веб-интерфейс |
+| Query-параметр | `?token=l2x_xxxxxxxx` (только для простых GET) |
+
+Cookie сессии панели для REST API не принимается.
 
 Токены создаются в **Settings → API** (кнопка «Создать токен»). Полное значение показывается один раз; в базе хранится только SHA-256 хеш. Удалённый токен перестаёт работать сразу.
 
@@ -204,7 +208,7 @@ POST-запросы должны иметь `Content-Type: application/json`. Е
 
 ## Эндпоинты
 
-Все пути ниже указаны относительно `/panel/api/`.
+Все пути ниже указаны относительно `/<base_path>/panel/api/`.
 
 | Метод | Путь | Описание |
 |---|---|---|
@@ -590,7 +594,7 @@ Content-Type: application/json
 ```python
 import requests
 
-HOST = "http://203.0.113.10"
+HOST = "http://203.0.113.10/panelpath"
 s = requests.Session()
 s.headers["Authorization"] = "Bearer l2x_xxxxxxxx"
 
@@ -613,7 +617,7 @@ for c in api("GET", "clients/list"):
 ### JavaScript (Node 18+)
 
 ```js
-const HOST = "http://203.0.113.10";
+const HOST = "http://203.0.113.10/panelpath";
 const TOKEN = "l2x_xxxxxxxx";
 
 async function api(method, path, body) {
@@ -637,7 +641,7 @@ console.log(client.sub_url);
 #!/usr/bin/env bash
 # usage: extend.sh <email> <days>
 set -euo pipefail
-HOST=http://203.0.113.10
+HOST=http://203.0.113.10/panelpath
 TOKEN=l2x_xxxxxxxx
 EMAIL=$1; DAYS=$2
 

@@ -8,7 +8,7 @@
 а трафик уходит в интернет через выбранный outbound (WireGuard, WARP, NordVPN, PIA, node) или напрямую.
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
-![Version](https://img.shields.io/badge/version-1.6.4-cyan)
+![Version](https://img.shields.io/badge/version-2.8.50-cyan)
 ![Python](https://img.shields.io/badge/python-3.10%2B-blue)
 ![Xray-core](https://img.shields.io/badge/Xray--core-26.x-purple)
 ![Platform](https://img.shields.io/badge/platform-Debian%20%7C%20Ubuntu-orange)
@@ -232,11 +232,11 @@ Xray — только `127.0.0.1`. nginx `:443` (`/etc/nginx/l2x/`): Reality/TLS
 ```bash
 TOKEN=l2x_xxxxxxxx   # Settings → API → Создать токен
 
-curl -s -H "Authorization: Bearer $TOKEN" http://203.0.113.10/panel/api/clients/list
+curl -s -H "Authorization: Bearer $TOKEN" http://203.0.113.10/panelpath/panel/api/clients/list
 
 curl -s -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
   -d '{"email":"alice","limit_gb":50,"expire_at":"2026-12-31","outbound":"lb_least_ping","limit_hwid":3}' \
-  http://203.0.113.10/panel/api/clients/add
+  http://203.0.113.10/panelpath/panel/api/clients/add
 ```
 
 ## CLI `l2x`
@@ -315,7 +315,7 @@ l2x-panel/
 ## Безопасность
 
 - Сразу после установки смените пароль и включите 2FA (**Settings → Security**).
-- Задайте секретный путь панели (**Settings → Panel**): страница входа будет доступна только по `http://IP/<путь>/`. Подписки и API продолжат работать по корню.
+- Задайте секретный путь панели (**Settings → Panel**): страница входа и REST API доступны только по `http://IP/<путь>/`. Подписки и `/health` остаются на корне.
 - API-токены хранятся только в виде хеша; создавайте отдельный токен для каждой интеграции.
 - Ограничьте доступ к порту 80 с панелью файрволом, если она нужна только вам, или используйте HTTPS-listener на 2053.
 
