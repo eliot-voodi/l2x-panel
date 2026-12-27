@@ -6663,8 +6663,8 @@ def _outbound_info(config: dict) -> str:
     srv = (s.get("vnext") or s.get("servers") or [None])[0]
     if isinstance(srv, dict) and srv.get("address"):
         return f"{proto} {srv['address']}:{srv.get('port', '')}"
-    if s.get("address") and s.get("port"):
-        return f"{proto} {s['address']}:{s['port']}"
+    if s.get("address"):
+        return f"{proto} {s['address']}:{s.get('port', '')}"
     peer = (s.get("peers") or [None])[0]
     if isinstance(peer, dict) and peer.get("endpoint"):
         return f"{proto} {peer['endpoint']}"

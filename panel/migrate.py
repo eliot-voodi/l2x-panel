@@ -1509,6 +1509,8 @@ def _outbound_info_simple(config: dict) -> str:
     srv = (s.get("vnext") or s.get("servers") or [None])[0]
     if isinstance(srv, dict) and srv.get("address"):
         return f"{proto} {srv['address']}:{srv.get('port', '')}"
+    if s.get("address"):
+        return f"{proto} {s['address']}:{s.get('port', '')}"
     return proto
 
 

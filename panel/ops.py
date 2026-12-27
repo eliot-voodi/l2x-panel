@@ -916,10 +916,50 @@ def xray_backup_info() -> dict:
     }
 
 
+def _migrate_live_xray_config(log: list[str]) -> dict:
+    """Flatten nested outbound settings so Xray 26.12+ can load the live config."""
+    cfg_path = Path(os.environ.get("XRAY_CONFIG", "/etc/xray/config.json"))
+    if not cfg_path.is_file():
+        return {"ok": True}
+    try:
+        import protocols as P
+        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"не удалось прочитать {cfg_path}: {exc}"}
+    if not isinstance(raw, dict):
+        return {"ok": False, "error": f"{cfg_path}: ожидался JSON-объект"}
+    before = json.dumps(raw.get("outbounds"), ensure_ascii=False, sort_keys=True)
+    P.flatten_config_outbounds(raw)
+    after = json.dumps(raw.get("outbounds"), ensure_ascii=False, sort_keys=True)
+    if before == after:
+        return {"ok": True}
+    tmp = cfg_path.with_name(cfg_path.stem + ".flat.json")
+    tmp.write_text(json.dumps(raw, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    if XRAY_BIN.is_file():
+        check = _run([str(XRAY_BIN), "run", "-test", "-config", str(tmp)], 60)
+        if not check["ok"]:
+            tmp.unlink(missing_ok=True)
+            return {
+                "ok": False,
+                "error": "миграция outbound не проходит текущий xray -test:\n"
+                + (check["stderr"] or check["stdout"])[-1500:],
+            }
+    os.replace(tmp, cfg_path)
+    try:
+        os.chmod(cfg_path, 0o644)
+    except OSError:
+        pass
+    log.append("outbound settings flattened for Xray 26.12+")
+    return {"ok": True}
+
+
 def _activate_xray_binary(new_bin: Path, *, label: str) -> dict:
     """Replace live binary with new_bin (already executable), test config, restart."""
     cfg = os.environ.get("XRAY_CONFIG", "/etc/xray/config.json")
     log = [label]
+    migrated = _migrate_live_xray_config(log)
+    if not migrated.get("ok"):
+        return {"ok": False, "error": migrated.get("error") or "миграция конфига не удалась", "log": "\n".join(log)}
     if Path(cfg).exists():
         check = _run([str(new_bin), "run", "-test", "-config", cfg], 60)
         if not check["ok"]:
@@ -982,6 +1022,8 @@ def install_xray(version: str) -> dict:
     res = _activate_xray_binary(tmp, label=f"downloaded {version}")
     if res.get("ok"):
         res["version"] = version.lstrip("vV")
+    else:
+        tmp.unlink(missing_ok=True)
     return res
 
 

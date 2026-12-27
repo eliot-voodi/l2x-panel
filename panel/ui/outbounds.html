@@ -486,21 +486,18 @@
     if (v('send_through')) o.sendThrough = v('send_through');
     var addr = v('address'), port = num('port') || 443;
     if (p === 'vless') {
-      var u = { id: v('uuid'), encryption: v('vl_enc') || 'none' };
-      if (v('flow')) u.flow = v('flow');
-      s.vnext = [{ address: addr, port: port, users: [u] }];
+      s = { address: addr, port: port, id: v('uuid'), encryption: v('vl_enc') || 'none' };
+      if (v('flow')) s.flow = v('flow');
     } else if (p === 'vmess') {
-      s.vnext = [{ address: addr, port: port, users: [{ id: v('uuid'), security: v('vm_sec') }] }];
+      s = { address: addr, port: port, id: v('uuid'), security: v('vm_sec') };
     } else if (p === 'trojan') {
-      s.servers = [{ address: addr, port: port, password: v('password') }];
+      s = { address: addr, port: port, password: v('password') };
     } else if (p === 'shadowsocks') {
-      var ss = { address: addr, port: port, method: v('ss_method'), password: v('password') };
-      if (v('ss_uot')) ss.uot = true;
-      s.servers = [ss];
+      s = { address: addr, port: port, method: v('ss_method'), password: v('password') };
+      if (v('ss_uot')) s.uot = true;
     } else if (p === 'socks' || p === 'http') {
-      var srv = { address: addr, port: port };
-      if (v('user')) srv.users = [{ user: v('user'), pass: v('pass') }];
-      s.servers = [srv];
+      s = { address: addr, port: port };
+      if (v('user')) s.users = [{ user: v('user'), pass: v('pass') }];
     } else if (p === 'wireguard') {
       var peer = { publicKey: v('wg_pub'), endpoint: v('wg_endpoint'), allowedIPs: list(v('wg_allowed')) };
       if (v('wg_psk')) peer.preSharedKey = v('wg_psk');

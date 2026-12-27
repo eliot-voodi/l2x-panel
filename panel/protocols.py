@@ -1561,26 +1561,81 @@ def link_to_endpoint(link: str) -> dict:
 
 # ---------------------------------------------------------------- client-side Xray outbound
 
+_FLAT_VNEXT = ("vless", "vmess")
+_FLAT_SERVERS = ("trojan", "shadowsocks", "socks", "http")
+
+
+def flatten_proxy_outbound(ob: dict | None) -> dict | None:
+    """Rewrite nested vnext/servers outbounds to the flat settings Xray 26.12+ requires.
+
+    Xray 25.9.11–26.11.9 accepts both shapes, so the same config stays valid
+    before and after the core upgrade.
+    """
+    if not isinstance(ob, dict):
+        return ob
+    proto = str(ob.get("protocol") or "").strip().lower()
+    settings = ob.get("settings")
+    if not isinstance(settings, dict):
+        return ob
+    if proto in _FLAT_VNEXT and isinstance(settings.get("vnext"), list) and settings["vnext"]:
+        node = settings["vnext"][0] if isinstance(settings["vnext"][0], dict) else {}
+        users = node.get("users") if isinstance(node.get("users"), list) else []
+        user = users[0] if users and isinstance(users[0], dict) else {}
+        flat = {k: v for k, v in settings.items() if k != "vnext"}
+        if node.get("address") not in (None, ""):
+            flat["address"] = node.get("address")
+        if node.get("port") not in (None, ""):
+            flat["port"] = node.get("port")
+        flat.update(user)
+        ob["settings"] = flat
+    elif proto in _FLAT_SERVERS and isinstance(settings.get("servers"), list) and settings["servers"]:
+        srv = settings["servers"][0] if isinstance(settings["servers"][0], dict) else {}
+        flat = {k: v for k, v in settings.items() if k != "servers"}
+        flat.update(srv)
+        ob["settings"] = flat
+    return ob
+
+
+def flatten_config_outbounds(cfg: dict | None) -> dict | None:
+    if not isinstance(cfg, dict):
+        return cfg
+    outs = cfg.get("outbounds")
+    if isinstance(outs, list):
+        for ob in outs:
+            if isinstance(ob, dict):
+                flatten_proxy_outbound(ob)
+    return cfg
+
+
 def endpoint_to_xray_outbound(ep: dict, tag: str = "proxy") -> dict:
     proto = ep["protocol"]
     out: dict[str, Any] = {"tag": tag, "protocol": proto}
     if proto == "vless":
-        user = {"id": ep["uuid"], "encryption": ep.get("encryption") or "none"}
+        settings: dict[str, Any] = {
+            "address": ep["address"], "port": ep["port"],
+            "id": ep["uuid"], "encryption": ep.get("encryption") or "none",
+        }
         flow = client_vless_flow(ep.get("flow"))
         if flow:
-            user["flow"] = flow
-        out["settings"] = {"vnext": [{"address": ep["address"], "port": ep["port"], "users": [user]}]}
+            settings["flow"] = flow
+        out["settings"] = settings
     elif proto == "vmess":
-        out["settings"] = {"vnext": [{"address": ep["address"], "port": ep["port"], "users": [{"id": ep["uuid"], "security": "auto"}]}]}
+        out["settings"] = {
+            "address": ep["address"], "port": ep["port"],
+            "id": ep["uuid"], "security": "auto",
+        }
     elif proto == "trojan":
-        out["settings"] = {"servers": [{"address": ep["address"], "port": ep["port"], "password": ep["password"]}]}
+        out["settings"] = {"address": ep["address"], "port": ep["port"], "password": ep["password"]}
     elif proto == "shadowsocks":
-        out["settings"] = {"servers": [{"address": ep["address"], "port": ep["port"], "method": ep["method"], "password": ep["password"]}]}
+        out["settings"] = {
+            "address": ep["address"], "port": ep["port"],
+            "method": ep["method"], "password": ep["password"],
+        }
     elif proto in ("socks", "http"):
         srv: dict[str, Any] = {"address": ep["address"], "port": ep["port"]}
         if ep.get("user"):
             srv["users"] = [{"user": ep["user"], "pass": ep.get("password") or ""}]
-        out["settings"] = {"servers": [srv]}
+        out["settings"] = srv
     elif proto == "wireguard":
         reserved = ep.get("reserved")
         if isinstance(reserved, str) and reserved:
@@ -1917,7 +1972,7 @@ def render_sub_custom_json(
         return None
     if remark_s and not data.get("remarks"):
         data["remarks"] = remark_s
-    return data
+    return flatten_config_outbounds(data)
 
 
 def xray_client_config(ep: dict, extras: dict | None = None, *, doh_url: str = "", doh_in_tunnel: bool = False) -> dict:
@@ -1950,7 +2005,7 @@ def xray_client_config(ep: dict, extras: dict | None = None, *, doh_url: str = "
             ],
         },
     }
-    return apply_sub_json_extras(cfg, extras, ep=ep)
+    return flatten_config_outbounds(apply_sub_json_extras(cfg, extras, ep=ep))
 
 
 def xray_unified_client_config(
@@ -2070,7 +2125,7 @@ def xray_unified_client_config(
             },
         },
     }
-    return apply_sub_json_extras(cfg, extras, ep=ordered[0], proxy_tag=proxy_tags[0])
+    return flatten_config_outbounds(apply_sub_json_extras(cfg, extras, ep=ordered[0], proxy_tag=proxy_tags[0]))
 
 # ---------------------------------------------------------------- Clash / Mihomo
 

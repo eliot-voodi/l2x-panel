@@ -4921,6 +4921,8 @@ def build_config(store: dict) -> dict:
             pass
     # Legacy reverse{} is rejected by current Xray — never emit it (even via template patch)
     cfg.pop("reverse", None)
+    # Xray 26.12+ rejects nested vnext/servers; flat settings work on 26.11 and 26.12.
+    P.flatten_config_outbounds(cfg)
     return cfg
 
 
@@ -6436,6 +6438,7 @@ def test_outbound(store: dict, tag: str, url: str = "https://www.gstatic.com/gen
         "inbounds": [{"listen": "127.0.0.1", "port": port, "protocol": "socks", "settings": {"udp": False}}],
         "outbounds": outs,
     }
+    P.flatten_config_outbounds(cfg)
     path = Path(f"/tmp/l2x-obtest-{port}.json")
     path.write_text(json.dumps(cfg), encoding="utf-8")
     proc = subprocess.Popen([XRAY_BIN, "run", "-c", str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

@@ -197,15 +197,11 @@ def master_egress_outbound(store: dict, node: dict) -> dict | None:
             "protocol": "vless",
             "tag": MASTER_EGRESS_TAG,
             "settings": {
-                "vnext": [{
-                    "address": master_host,
-                    "port": 443,
-                    "users": [{
-                        "id": node["master_egress_uuid"],
-                        "encryption": "none",
-                        "flow": "",
-                    }],
-                }],
+                "address": master_host,
+                "port": 443,
+                "id": node["master_egress_uuid"],
+                "encryption": "none",
+                "flow": "",
             },
             "streamSettings": {
                 "network": "ws",
@@ -1243,11 +1239,9 @@ def tunnel_node_outbound_config(store: dict, node: dict) -> dict:
     return {
         "protocol": "socks",
         "settings": {
-            "servers": [{
-                "address": host,
-                "port": port,
-                "users": [{"user": aid, "pass": "l2x"}],
-            }],
+            "address": host,
+            "port": port,
+            "users": [{"user": aid, "pass": "l2x"}],
         },
         "streamSettings": {
             "sockopt": {"tcpCongestion": "bbr", "tcpNoDelay": True, "tcpFastOpen": True},
@@ -1921,11 +1915,11 @@ def node_outbound_config(node: dict) -> dict:
         "protocol": "vless",
         # packetEncoding xudp: Discord/voice UDP over the WS bridge (without it UDP is dropped)
         "settings": {
-            "vnext": [{
-                "address": domain,
-                "port": 443,
-                "users": [{"id": node["bridge_uuid"], "encryption": "none", "flow": ""}],
-            }],
+            "address": domain,
+            "port": 443,
+            "id": node["bridge_uuid"],
+            "encryption": "none",
+            "flow": "",
             "packetEncoding": "xudp",
         },
         "streamSettings": {
@@ -2127,18 +2121,14 @@ def outbound_enable_error(o: dict | None) -> str | None:
     settings = cfg.get("settings") if isinstance(cfg.get("settings"), dict) else {}
     if proto in ("vless", "vmess"):
         vnext = settings.get("vnext")
-        if not isinstance(vnext, list) or not vnext:
-            return f"{tag}: {proto} — пустой vnext (нет адреса сервера)"
-        first = vnext[0] if isinstance(vnext[0], dict) else {}
+        first = vnext[0] if isinstance(vnext, list) and vnext and isinstance(vnext[0], dict) else settings
         if not str(first.get("address") or "").strip():
-            return f"{tag}: {proto} — пустой address в vnext"
+            return f"{tag}: {proto} — пустой address"
     elif proto in ("trojan", "shadowsocks", "socks", "http"):
         servers = settings.get("servers")
-        if not isinstance(servers, list) or not servers:
-            return f"{tag}: {proto} — пустой servers"
-        first = servers[0] if isinstance(servers[0], dict) else {}
+        first = servers[0] if isinstance(servers, list) and servers and isinstance(servers[0], dict) else settings
         if not str(first.get("address") or first.get("addr") or "").strip():
-            return f"{tag}: {proto} — пустой address в servers"
+            return f"{tag}: {proto} — пустой address"
     elif proto == "wireguard":
         peers = settings.get("peers")
         if not isinstance(peers, list) or not peers:
